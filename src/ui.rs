@@ -1,0 +1,313 @@
+pub const INDEX_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>browserd — Zero-Leak Secret & Session Console</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --danger: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 860px; margin: 28px auto; padding: 0 16px; }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 20px;
+  }
+  h1 { font-size: 1.25rem; margin: 0; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    font-size: 0.78rem; border: 1px solid var(--border); background: #21262d;
+  }
+  .badge.ok { border-color: var(--ok); color: var(--ok); }
+  .badge.warn { border-color: var(--warn); color: var(--warn); }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 16px; margin-bottom: 18px;
+  }
+  .card h2 { font-size: 1rem; margin: 0 0 12px 0; color: var(--accent); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+  label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 4px; }
+  input, select, textarea {
+    width: 100%; padding: 8px 10px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    font-family: inherit; font-size: 0.9rem;
+  }
+  .row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+  .row > * { flex: 1; min-width: 160px; }
+  button {
+    padding: 8px 14px; border-radius: 6px; border: 1px solid var(--border);
+    background: #238636; color: #fff; font-weight: 600; cursor: pointer;
+    font-family: inherit; font-size: 0.88rem;
+  }
+  button.secondary { background: #21262d; color: var(--text); }
+  button.danger { background: #da3633; border-color: #f85149; padding: 4px 10px; font-size: 0.8rem; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .msg { padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; font-size: 0.86rem; display: none; }
+  .msg.ok { display: block; background: rgba(63,185,80,0.15); border: 1px solid var(--ok); color: var(--ok); }
+  .msg.err { display: block; background: rgba(248,81,73,0.15); border: 1px solid var(--danger); color: var(--danger); }
+  .stat { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; }
+  .stat .k { font-size: 0.75rem; color: var(--muted); }
+  .stat .v { font-size: 1.05rem; font-weight: 600; margin-top: 2px; }
+  .check-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 0.85rem; }
+  .check-row input { width: auto; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>browserd</h1>
+      <div style="font-size:0.8rem;color:var(--muted)">Zero-Leak Origin-Bound Secret &amp; TOTP Console</div>
+    </div>
+    <div id="healthBadge" class="badge">checking...</div>
+  </header>
+
+  <div id="flash" class="msg"></div>
+
+  <section class="card" id="authCard">
+    <h2>Admin Unlock</h2>
+    <p style="margin:0 0 10px 0;font-size:0.84rem;color:var(--muted)">
+      Enter your <span class="mono">BROWSERD_ADMIN_TOKEN</span>. Stored in <span class="mono">sessionStorage</span> only (never in URLs).
+    </p>
+    <div class="row">
+      <div>
+        <label for="tokenInput">Admin Bearer Token</label>
+        <input id="tokenInput" type="password" placeholder="Paste bearer token..." autocomplete="off" />
+      </div>
+      <div style="flex:0 0 auto">
+        <button id="unlockBtn" type="button">Unlock</button>
+        <button id="lockBtn" type="button" class="secondary hidden">Lock</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h2 style="margin:0">Daemon &amp; Engine Status</h2>
+      <button id="refreshBtn" type="button" class="secondary">Refresh</button>
+    </div>
+    <div class="grid">
+      <div class="stat"><div class="k">Version</div><div class="v mono" id="stVersion">—</div></div>
+      <div class="stat"><div class="k">Active Sessions</div><div class="v mono" id="stSessions">—</div></div>
+      <div class="stat"><div class="k">Tier-0 (HTTP/DOM)</div><div class="v mono" style="color:var(--ok)">ready</div></div>
+      <div class="stat"><div class="k">Tier-1 (Lightpanda)</div><div class="v mono" id="stLightpanda">—</div></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Add Origin-Bound Secret or TOTP</h2>
+    <form id="addForm">
+      <div class="row" style="margin-bottom:10px">
+        <div>
+          <label for="handle">Handle</label>
+          <input id="handle" required placeholder="e.g. github_pass or github_2fa" />
+        </div>
+        <div>
+          <label for="kind">Kind</label>
+          <select id="kind">
+            <option value="password">Password</option>
+            <option value="totp">TOTP (otpauth:// or Base32)</option>
+          </select>
+        </div>
+        <div>
+          <label for="ttl">TTL</label>
+          <select id="ttl">
+            <option value="900">15m</option>
+            <option value="3600" selected>1h</option>
+            <option value="86400">24h</option>
+            <option value="">never</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-bottom:10px">
+        <label for="value">Secret Value (Password, Base32 TOTP seed, or full <span class="mono">otpauth://</span> URI)</label>
+        <input id="value" type="password" required autocomplete="new-password" placeholder="Never shown again after saving" />
+      </div>
+      <div style="margin-bottom:10px">
+        <label for="origins">Allowed Origins (comma or newline separated, exact <span class="mono">scheme://host[:port]</span>)</label>
+        <input id="origins" required placeholder="https://github.com" />
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+        <label class="check-row"><input id="ephemeral" type="checkbox" /> Ephemeral (RAM only, not persisted to encrypted vault)</label>
+        <button type="submit">Store Secret</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Active Secrets (Metadata Only — Values Never Exposed)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Handle</th>
+          <th>Kind</th>
+          <th>Allowed Origins</th>
+          <th>Expires</th>
+          <th>Storage</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="secretsBody">
+        <tr><td colspan="6" style="color:var(--muted)">Loading...</td></tr>
+      </tbody>
+    </table>
+  </section>
+</div>
+
+<script>
+const TOKEN_KEY = "browserd_admin_token";
+const $ = (id) => document.getElementById(id);
+
+function getToken() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
+
+function flash(msg, isErr) {
+  const el = $("flash");
+  el.textContent = msg;
+  el.className = "msg " + (isErr ? "err" : "ok");
+  setTimeout(() => { el.className = "msg"; }, 5000);
+}
+
+function syncAuthUi() {
+  const has = !!getToken();
+  $("tokenInput").value = has ? "••••••••••••••••" : "";
+  $("tokenInput").disabled = has;
+  $("unlockBtn").classList.toggle("hidden", has);
+  $("lockBtn").classList.toggle("hidden", !has);
+}
+
+$("unlockBtn").addEventListener("click", async () => {
+  const tok = $("tokenInput").value.trim();
+  if (!tok) { flash("Enter an admin bearer token first.", true); return; }
+  const resp = await fetch("/admin/status", { headers: { Authorization: "Bearer " + tok } });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    flash("Authentication failed: " + (err.error || resp.status), true);
+    return;
+  }
+  sessionStorage.setItem(TOKEN_KEY, tok);
+  syncAuthUi();
+  flash("Admin console unlocked.", false);
+  refreshAll();
+});
+
+$("lockBtn").addEventListener("click", () => {
+  sessionStorage.removeItem(TOKEN_KEY);
+  syncAuthUi();
+  flash("Admin token cleared from sessionStorage.", false);
+});
+
+async function refreshAll() {
+  try {
+    const h = await fetch("/health").then(r => r.json());
+    $("healthBadge").textContent = "online • v" + (h.version || "?");
+    $("healthBadge").className = "badge ok";
+    $("stVersion").textContent = h.version || "—";
+    $("stSessions").textContent = String(h.sessions ?? "—");
+    const lp = h.lightpanda || {};
+    $("stLightpanda").textContent = lp.mode === "remote"
+      ? ("remote (" + (lp.active_sessions || 0) + " active)")
+      : (lp.running ? ("active (" + (lp.active_sessions || 0) + " sessions)") : "idle (0 MB)");
+  } catch (e) {
+    $("healthBadge").textContent = "offline";
+    $("healthBadge").className = "badge warn";
+  }
+
+  try {
+    const data = await fetch("/secrets").then(r => r.json());
+    const list = data.secrets || [];
+    const tbody = $("secretsBody");
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No active secrets stored.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = "";
+    for (const s of list) {
+      const tr = document.createElement("tr");
+      const exp = s.expires_at ? new Date(s.expires_at).toLocaleString() : "never";
+      tr.innerHTML = `
+        <td class="mono"></td>
+        <td><span class="badge"></span></td>
+        <td class="mono"></td>
+        <td></td>
+        <td></td>
+        <td><button type="button" class="danger">Revoke</button></td>
+      `;
+      tr.children[0].textContent = s.handle;
+      tr.children[1].firstChild.textContent = s.kind;
+      tr.children[2].textContent = (s.allowed_origins || []).join(", ");
+      tr.children[3].textContent = exp;
+      tr.children[4].textContent = s.ephemeral ? "RAM" : "Vault";
+      tr.children[5].firstChild.addEventListener("click", () => deleteSecret(s.handle));
+      tbody.appendChild(tr);
+    }
+  } catch (e) {
+    flash("Failed to load secrets list.", true);
+  }
+}
+
+async function deleteSecret(handle) {
+  const tok = getToken();
+  if (!tok) { flash("Unlock with admin token before revoking secrets.", true); return; }
+  const resp = await fetch("/admin/secrets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + tok },
+    body: JSON.stringify({ action: "delete", handle })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) { flash(data.error || "Delete failed", true); return; }
+  flash("Revoked secret '" + handle + "'.", false);
+  refreshAll();
+}
+
+$("addForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const tok = getToken();
+  if (!tok) { flash("Unlock with admin token first.", true); return; }
+  const handle = $("handle").value.trim();
+  const kind = $("kind").value;
+  let value = $("value").value.trim();
+  const origins = $("origins").value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+  const ttlRaw = $("ttl").value;
+  const ttl_secs = ttlRaw ? parseInt(ttlRaw, 10) : null;
+  const ephemeral = $("ephemeral").checked;
+
+  const resp = await fetch("/admin/secrets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + tok },
+    body: JSON.stringify({ action: "put", handle, kind, value, allowed_origins: origins, ttl_secs, ephemeral })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) { flash(data.error || "Failed to store secret", true); return; }
+  $("value").value = "";
+  flash("Stored secret '" + handle + "' (" + kind + ").", false);
+  refreshAll();
+});
+
+$("refreshBtn").addEventListener("click", refreshAll);
+syncAuthUi();
+refreshAll();
+</script>
+</body>
+</html>
+"##;

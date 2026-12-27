@@ -189,15 +189,19 @@ impl SecretBroker {
             }
         }
 
-        if kind == SecretKind::Totp {
-            // Validate Base32 seed eagerly
-            decode_totp_seed(&value)?;
-        }
+        let normalized_value = if kind == SecretKind::Totp {
+            // Accept either raw Base32 seed OR full `otpauth://totp/...?...secret=BASE32...` URI
+            let seed = extract_totp_seed(&value)?;
+            decode_totp_seed(&seed)?;
+            seed
+        } else {
+            value
+        };
 
         let entry = SecretEntry {
             handle: handle.clone(),
             kind,
-            value,
+            value: normalized_value,
             allowed_origins: canonical_origins,
             expires_at,
             ephemeral,
@@ -450,6 +454,24 @@ pub fn canonical_origin_str(raw: &str) -> Result<String> {
     let parsed = Url::parse(raw)
         .map_err(|e| BrowserError::InvalidUrl(format!("invalid origin '{raw}': {e}")))?;
     canonical_origin(&parsed)
+}
+
+/// Extract a Base32 TOTP seed from either a raw Base32 string or an `otpauth://totp/...?secret=...` URI.
+pub fn extract_totp_seed(input: &str) -> Result<String> {
+    let trimmed = input.trim();
+    if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| BrowserError::Vault(format!("invalid otpauth URI: {e}")))?;
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("secret") && !v.trim().is_empty() {
+                return Ok(v.trim().to_string());
+            }
+        }
+        return Err(BrowserError::Vault(
+            "otpauth URI is missing required 'secret' query parameter".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn decode_totp_seed(seed: &str) -> Result<Vec<u8>> {

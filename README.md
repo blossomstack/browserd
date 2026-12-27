@@ -58,10 +58,12 @@ cargo run --release -- --bind 127.0.0.1:8787
 cargo run --release -- --mcp-stdio
 ```
 
-### REST API
+### REST API & Web UI
 
+- `GET /ui` — Embedded zero-build secret-sharing & status web console (admin bearer token stored only in `sessionStorage`)
 - `GET /health`
-- `POST /sessions` (optional `{ "profile": "my-profile" }`) → `{ "session_id": "..." }`
+- `GET /admin/status` (Bearer-protected)
+- `POST /sessions` (optional `{ "profile": "my-profile", "engine": "auto"|"http"|"lightpanda" }`) → `{ "session_id": "..." }`
 - `DELETE /sessions/{id}`
 - `POST /sessions/{id}/navigate` `{ "url": "https://example.com" }`
 - `GET /sessions/{id}/snapshot`
@@ -72,6 +74,30 @@ cargo run --release -- --mcp-stdio
 - `GET /sessions/{id}/cookies`
 - `GET /secrets` → returns handles, kind, `allowed_origins`, and expiry (**never values**)
 - `POST /admin/secrets` (requires `Authorization: Bearer <BROWSERD_ADMIN_TOKEN>`)
+
+### CLI Subcommands
+
+```bash
+# Health check
+browserd health --url http://homelab2.local:8420
+
+# Share a password or TOTP secret (value can also be piped via stdin)
+browserd secret add \
+  --url http://homelab2.local:8420 \
+  --handle gh_pass \
+  --origin https://github.com \
+  --ttl 1h
+
+# List secret handles (never shows values)
+browserd secret list --url http://homelab2.local:8420
+
+# Revoke a secret
+browserd secret delete --url http://homelab2.local:8420 --handle gh_pass
+```
+
+### Docker Compose Deployment (`deploy/`)
+
+`deploy/docker-compose.yml` runs `browserd` (bound strictly to LAN port `8420`) alongside `lightpanda/browser:latest` on an internal Docker bridge network (`ws://lightpanda:9222`, never exposed to LAN), with an encrypted persistent `/data` volume.
 
 ### MCP Tools (`POST /mcp` or `--mcp-stdio`)
 

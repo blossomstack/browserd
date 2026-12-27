@@ -4,7 +4,7 @@ use std::time::{Duration as StdDuration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
@@ -16,10 +16,11 @@ use uuid::Uuid;
 
 use crate::backend::{BrowserBackend, HybridBackend};
 use crate::cdp::LightpandaProcessManager;
-use crate::config::Config;
+use crate::config::{Config, EngineMode};
 use crate::error::{BrowserError, Result};
 use crate::secrets::{SecretBroker, SecretKind};
 use crate::session_jar::SessionJar;
+use crate::ui;
 
 pub type SharedBackend = Arc<Mutex<Box<dyn BrowserBackend>>>;
 
@@ -73,6 +74,14 @@ impl AppState {
     }
 
     pub async fn create_session_with_profile(&self, profile: Option<String>) -> Result<String> {
+        self.create_session_with_options(profile, None).await
+    }
+
+    pub async fn create_session_with_options(
+        &self,
+        profile: Option<String>,
+        engine: Option<EngineMode>,
+    ) -> Result<String> {
         let (jar, persistence) = match profile {
             Some(name) => {
                 let pass = self.profile_passphrase.clone().ok_or_else(|| {
@@ -91,11 +100,12 @@ impl AppState {
         };
 
         let id = Uuid::new_v4().to_string();
-        let backend: Box<dyn BrowserBackend> = Box::new(HybridBackend::new(
+        let backend: Box<dyn BrowserBackend> = Box::new(HybridBackend::with_engine_override(
             Arc::clone(&self.config),
             Arc::clone(&self.lp_manager),
             jar,
             persistence,
+            engine,
         ));
         let mut sessions = self.sessions.write().await;
         sessions.insert(
@@ -175,6 +185,7 @@ pub fn spawn_idle_reaper(state: AppState) -> tokio::task::JoinHandle<()> {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/ui", get(ui_handler))
         .route("/health", get(health_handler))
         .route("/sessions", post(create_session_handler))
         .route("/sessions/{id}", delete(close_session_handler))
@@ -187,8 +198,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/cookies", get(cookies_handler))
         .route("/secrets", get(list_secrets_handler))
         .route("/admin/secrets", post(admin_secrets_handler))
+        .route("/admin/status", get(admin_status_handler))
         .route("/mcp", post(mcp_http_handler))
         .with_state(state)
+}
+
+async fn ui_handler() -> Html<&'static str> {
+    Html(ui::INDEX_HTML)
 }
 
 fn scrubbed_json<T: Serialize>(state: &AppState, status: StatusCode, payload: &T) -> Response {
@@ -205,6 +221,7 @@ fn scrubbed_error(state: &AppState, err: BrowserError) -> Response {
 
 async fn health_handler(State(state): State<AppState>) -> Response {
     let count = state.sessions.read().await.len();
+    let lp = state.lp_manager.status_summary().await;
     scrubbed_json(
         &state,
         StatusCode::OK,
@@ -212,7 +229,33 @@ async fn health_handler(State(state): State<AppState>) -> Response {
             "status": "ok",
             "service": "browserd",
             "version": env!("CARGO_PKG_VERSION"),
-            "sessions": count
+            "sessions": count,
+            "default_engine": state.config.defaults.engine,
+            "lightpanda": lp
+        }),
+    )
+}
+
+async fn admin_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+    let count = state.sessions.read().await.len();
+    let lp = state.lp_manager.status_summary().await;
+    let secret_count = state.secrets.list_metadata().len();
+    scrubbed_json(
+        &state,
+        StatusCode::OK,
+        &json!({
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
+            "sessions": count,
+            "secrets": secret_count,
+            "default_engine": state.config.defaults.engine,
+            "lightpanda": lp
         }),
     )
 }
@@ -221,14 +264,19 @@ async fn health_handler(State(state): State<AppState>) -> Response {
 struct CreateSessionReq {
     #[serde(default)]
     profile: Option<String>,
+    #[serde(default)]
+    engine: Option<EngineMode>,
 }
 
 async fn create_session_handler(
     State(state): State<AppState>,
     req: Option<Json<CreateSessionReq>>,
 ) -> Response {
-    let profile = req.and_then(|Json(r)| r.profile);
-    match state.create_session_with_profile(profile).await {
+    let (profile, engine) = match req {
+        Some(Json(r)) => (r.profile, r.engine),
+        None => (None, None),
+    };
+    match state.create_session_with_options(profile, engine).await {
         Ok(session_id) => scrubbed_json(
             &state,
             StatusCode::CREATED,
@@ -684,7 +732,10 @@ async fn dispatch_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result
                 .get("profile")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let sid = state.create_session_with_profile(profile).await?;
+            let engine: Option<EngineMode> = args
+                .get("engine")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let sid = state.create_session_with_options(profile, engine).await?;
             Ok(json!({ "session_id": sid }))
         }
         "session_close" => {

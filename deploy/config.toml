@@ -1,0 +1,20 @@
+[server]
+bind = "0.0.0.0:8420"
+data_dir = "/data"
+idle_timeout_secs = 300
+
+[lightpanda]
+# Connects over the internal Docker bridge network ONLY (never exposed to LAN)
+cdp_endpoint = "ws://lightpanda:9222"
+startup_timeout_ms = 5000
+idle_timeout_secs = 300
+
+[defaults]
+engine = "auto"
+user_agent = "browserd/0.1 (AI-Agent)"
+timeout_ms = 20000
+max_redirects = 10
+block_resource_types = ["image", "font", "media"]
+
+[defaults.extra_headers]
+Accept-Language = "en-US,en;q=0.9"
