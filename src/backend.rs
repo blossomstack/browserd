@@ -472,6 +472,7 @@ pub struct HybridBackend {
     tier0: Tier0HttpBackend,
     tier1: Option<LightpandaBackend>,
     active_tier: ActiveTier,
+    engine_override: Option<EngineMode>,
     profile: Option<ProfilePersistence>,
 }
 
@@ -481,6 +482,16 @@ impl HybridBackend {
         lp_manager: Arc<LightpandaProcessManager>,
         session_jar: Arc<SessionJar>,
         profile: Option<(PathBuf, String, String)>,
+    ) -> Self {
+        Self::with_engine_override(config, lp_manager, session_jar, profile, None)
+    }
+
+    pub fn with_engine_override(
+        config: Arc<Config>,
+        lp_manager: Arc<LightpandaProcessManager>,
+        session_jar: Arc<SessionJar>,
+        profile: Option<(PathBuf, String, String)>,
+        engine_override: Option<EngineMode>,
     ) -> Self {
         let tier0 = Tier0HttpBackend::with_jar(Arc::clone(&config), Arc::clone(&session_jar));
         let profile = profile.map(|(data_dir, profile_name, passphrase)| ProfilePersistence {
@@ -495,6 +506,7 @@ impl HybridBackend {
             tier0,
             tier1: None,
             active_tier: ActiveTier::Tier0,
+            engine_override,
             profile,
         }
     }
@@ -526,6 +538,9 @@ impl HybridBackend {
     }
 
     fn resolve_engine_for_url(&self, raw_url: &str) -> EngineMode {
+        if let Some(ov) = self.engine_override {
+            return ov;
+        }
         let parsed = Url::parse(raw_url).ok().or_else(|| {
             self.current_url().and_then(|base| base.join(raw_url).ok())
         });

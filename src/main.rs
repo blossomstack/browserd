@@ -1,18 +1,24 @@
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use browserd::config::Config;
-use browserd::secrets::SecretBroker;
+use browserd::secrets::{SecretBroker, SecretKind};
 use browserd::server::{build_router, run_mcp_stdio, spawn_idle_reaper, AppState};
 
 #[derive(Debug, Parser)]
-#[command(name = "browserd", version, about = "Lightweight zero-Chromium browser-use daemon for AI agents")]
+#[command(
+    name = "browserd",
+    version,
+    about = "Lightweight zero-Chromium browser-use daemon & CLI for AI agents"
+)]
 struct Cli {
-    /// Path to config.toml
+    /// Path to config.toml (server mode)
     #[arg(short, long, env = "BROWSERD_CONFIG")]
     config: Option<PathBuf>,
 
@@ -28,18 +34,231 @@ struct Cli {
     #[arg(long, env = "BROWSERD_VAULT_PATH")]
     vault_path: Option<PathBuf>,
 
-    /// Passphrase for encrypted secret vault
+    /// Passphrase for encrypted secret vault & named session profiles
     #[arg(long, env = "BROWSERD_VAULT_PASSPHRASE")]
     vault_passphrase: Option<String>,
 
     /// Run MCP JSON-RPC 2.0 server over stdin/stdout instead of HTTP
     #[arg(long)]
     mcp_stdio: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Check health and engine status of a running browserd instance
+    Health {
+        #[arg(long, env = "BROWSERD_URL", default_value = "http://127.0.0.1:8420")]
+        url: String,
+    },
+    /// Manage origin-bound secrets on a running browserd instance
+    Secret {
+        #[command(subcommand)]
+        action: SecretCommands,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSecretKind {
+    Password,
+    Totp,
+}
+
+impl From<CliSecretKind> for SecretKind {
+    fn from(k: CliSecretKind) -> Self {
+        match k {
+            CliSecretKind::Password => SecretKind::Password,
+            CliSecretKind::Totp => SecretKind::Totp,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum SecretCommands {
+    /// Add or update an origin-bound password or TOTP secret
+    Add {
+        #[arg(long, env = "BROWSERD_URL", default_value = "http://127.0.0.1:8420")]
+        url: String,
+
+        /// Secret handle (e.g. github_pass)
+        #[arg(long)]
+        handle: String,
+
+        /// Secret kind: password or totp
+        #[arg(long, value_enum, default_value = "password")]
+        kind: CliSecretKind,
+
+        /// Allowed origin (repeatable, e.g. --origin https://github.com)
+        #[arg(long = "origin", required = true)]
+        origins: Vec<String>,
+
+        /// Secret value (password, Base32 seed, or otpauth:// URI). If omitted, reads from stdin.
+        #[arg(long)]
+        value: Option<String>,
+
+        /// Optional TTL (e.g. 15m, 1h, 24h, 3600, or never)
+        #[arg(long)]
+        ttl: Option<String>,
+
+        /// Store in RAM only (not persisted to encrypted vault)
+        #[arg(long)]
+        ephemeral: bool,
+
+        /// Admin bearer token (or set BROWSERD_ADMIN_TOKEN)
+        #[arg(long, env = "BROWSERD_ADMIN_TOKEN")]
+        token: Option<String>,
+    },
+    /// List active secret handles and allowed origins (never shows values)
+    List {
+        #[arg(long, env = "BROWSERD_URL", default_value = "http://127.0.0.1:8420")]
+        url: String,
+    },
+    /// Delete/revoke a secret by handle
+    Delete {
+        #[arg(long, env = "BROWSERD_URL", default_value = "http://127.0.0.1:8420")]
+        url: String,
+
+        /// Secret handle to delete
+        #[arg(long)]
+        handle: String,
+
+        /// Admin bearer token (or set BROWSERD_ADMIN_TOKEN)
+        #[arg(long, env = "BROWSERD_ADMIN_TOKEN")]
+        token: Option<String>,
+    },
+}
+
+fn parse_ttl_secs(raw: &str) -> anyhow::Result<Option<i64>> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "never" || s == "none" {
+        return Ok(None);
+    }
+    if let Some(m) = s.strip_suffix('m') {
+        return Ok(Some(m.parse::<i64>()? * 60));
+    }
+    if let Some(h) = s.strip_suffix('h') {
+        return Ok(Some(h.parse::<i64>()? * 3600));
+    }
+    if let Some(d) = s.strip_suffix('d') {
+        return Ok(Some(d.parse::<i64>()? * 86_400));
+    }
+    if let Some(sec) = s.strip_suffix('s') {
+        return Ok(Some(sec.parse::<i64>()?));
+    }
+    Ok(Some(s.parse::<i64>()?))
+}
+
+async fn run_cli_command(cmd: Commands) -> anyhow::Result<()> {
+    let client = reqwest::Client::new();
+    match cmd {
+        Commands::Health { url } => {
+            let base = url.trim_end_matches('/');
+            let resp = client.get(format!("{base}/health")).send().await?;
+            let status = resp.status();
+            let body: Value = resp.json().await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+            if !status.is_success() {
+                anyhow::bail!("health check failed with status {status}");
+            }
+        }
+        Commands::Secret { action } => match action {
+            SecretCommands::Add {
+                url,
+                handle,
+                kind,
+                origins,
+                value,
+                ttl,
+                ephemeral,
+                token,
+            } => {
+                let token = token.ok_or_else(|| {
+                    anyhow::anyhow!("missing admin token: pass --token or set BROWSERD_ADMIN_TOKEN")
+                })?;
+                let secret_value = match value {
+                    Some(v) => v,
+                    None => {
+                        let mut buf = String::new();
+                        std::io::stdin().read_to_string(&mut buf)?;
+                        let trimmed = buf.trim().to_string();
+                        if trimmed.is_empty() {
+                            anyhow::bail!("no secret value provided via --value or stdin");
+                        }
+                        trimmed
+                    }
+                };
+                let ttl_secs = match ttl {
+                    Some(ref t) => parse_ttl_secs(t)?,
+                    None => None,
+                };
+                let base = url.trim_end_matches('/');
+                let kind_val: SecretKind = kind.into();
+                let resp = client
+                    .post(format!("{base}/admin/secrets"))
+                    .bearer_auth(&token)
+                    .json(&json!({
+                        "action": "put",
+                        "handle": handle,
+                        "kind": kind_val,
+                        "value": secret_value,
+                        "allowed_origins": origins,
+                        "ttl_secs": ttl_secs,
+                        "ephemeral": ephemeral,
+                    }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body: Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&body)?);
+                if !status.is_success() {
+                    anyhow::bail!("secret add failed ({status})");
+                }
+            }
+            SecretCommands::List { url } => {
+                let base = url.trim_end_matches('/');
+                let resp = client.get(format!("{base}/secrets")).send().await?;
+                let status = resp.status();
+                let body: Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&body)?);
+                if !status.is_success() {
+                    anyhow::bail!("secret list failed ({status})");
+                }
+            }
+            SecretCommands::Delete { url, handle, token } => {
+                let token = token.ok_or_else(|| {
+                    anyhow::anyhow!("missing admin token: pass --token or set BROWSERD_ADMIN_TOKEN")
+                })?;
+                let base = url.trim_end_matches('/');
+                let resp = client
+                    .post(format!("{base}/admin/secrets"))
+                    .bearer_auth(&token)
+                    .json(&json!({
+                        "action": "delete",
+                        "handle": handle,
+                    }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body: Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&body)?);
+                if !status.is_success() {
+                    anyhow::bail!("secret delete failed ({status})");
+                }
+            }
+        },
+    }
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    if let Some(cmd) = cli.command {
+        return run_cli_command(cmd).await;
+    }
 
     // Always log to stderr so `--mcp-stdio` keeps stdout strictly JSON-RPC
     tracing_subscriber::fmt()

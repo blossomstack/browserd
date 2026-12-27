@@ -7,3 +7,4 @@ pub mod lightpanda;
 pub mod secrets;
 pub mod server;
 pub mod session_jar;
+pub mod ui;

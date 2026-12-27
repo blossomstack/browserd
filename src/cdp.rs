@@ -113,15 +113,27 @@ impl CdpClient {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_with_session(method, params, None).await
+    }
+
+    pub async fn call_with_session(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
 
-        let payload = json!({
+        let mut payload = json!({
             "id": id,
             "method": method,
             "params": params,
         });
+        if let Some(sid) = session_id {
+            payload["sessionId"] = Value::String(sid.to_string());
+        }
 
         {
             let mut sink = self.sink.lock().await;
@@ -314,6 +326,25 @@ impl LightpandaProcessManager {
         } else {
             false
         }
+    }
+
+    pub async fn status_summary(&self) -> Value {
+        let mut guard = self.state.lock().await;
+        let running = if let Some(ref mut child) = guard.child {
+            matches!(child.try_wait(), Ok(None))
+        } else {
+            false
+        };
+        let mode = if self.config.cdp_endpoint.is_some() {
+            "remote"
+        } else {
+            "local"
+        };
+        json!({
+            "mode": mode,
+            "running": running,
+            "active_sessions": guard.active_sessions,
+        })
     }
 
     pub async fn force_kill(&self) {

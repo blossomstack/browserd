@@ -1,0 +1,36 @@
+services:
+  lightpanda:
+    image: lightpanda/browser:latest
+    container_name: browserd-lightpanda
+    restart: unless-stopped
+    # Strictly internal to the Docker bridge network — NEVER exposed to LAN
+    expose:
+      - "9222"
+    command: ["lightpanda", "serve", "--host", "0.0.0.0", "--port", "9222", "--advertise-host", "lightpanda"]
+    networks:
+      - browserd-net
+
+  browserd:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: browserd
+    restart: unless-stopped
+    depends_on:
+      - lightpanda
+    env_file:
+      - ../.env
+    ports:
+      - "8420:8420"
+    volumes:
+      - browserd-data:/data
+      - ./config.toml:/etc/browserd/config.toml:ro
+    networks:
+      - browserd-net
+
+volumes:
+  browserd-data:
+
+networks:
+  browserd-net:
+    driver: bridge

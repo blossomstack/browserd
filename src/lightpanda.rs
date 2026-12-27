@@ -25,6 +25,7 @@ pub struct LightpandaBackend {
     lp_manager: Arc<LightpandaProcessManager>,
     session_jar: Arc<SessionJar>,
     client: Option<CdpClient>,
+    cdp_session_id: Option<String>,
     current_url: Option<Url>,
     current_snapshot: Option<DomSnapshot>,
     secret_filled_refs: HashSet<String>,
@@ -43,12 +44,20 @@ impl LightpandaBackend {
             lp_manager,
             session_jar,
             client: None,
+            cdp_session_id: None,
             current_url: None,
             current_snapshot: None,
             secret_filled_refs: HashSet::new(),
             configured_host: None,
             closed: false,
         }
+    }
+
+    async fn cdp_call(&self, method: &str, params: Value) -> Result<Value> {
+        let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
+        client
+            .call_with_session(method, params, self.cdp_session_id.as_deref())
+            .await
     }
 
     async fn ensure_connected(&mut self) -> Result<()> {
@@ -70,10 +79,45 @@ impl LightpandaBackend {
             }
         };
 
+        // Attach a flattened page target session (required by browser-level CDP endpoints like Lightpanda 1.0)
+        let mut cdp_session_id = None;
+        let ctx_id = client
+            .call("Target.createBrowserContext", json!({}))
+            .await
+            .ok()
+            .and_then(|v| {
+                v.get("browserContextId")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            });
+
+        let mut target_params = json!({ "url": "about:blank" });
+        if let Some(ref cid) = ctx_id {
+            target_params["browserContextId"] = Value::String(cid.clone());
+        }
+        if let Ok(target_res) = client.call("Target.createTarget", target_params).await {
+            if let Some(tid) = target_res.get("targetId").and_then(|v| v.as_str()) {
+                if let Ok(attach_res) = client
+                    .call(
+                        "Target.attachToTarget",
+                        json!({ "targetId": tid, "flatten": true }),
+                    )
+                    .await
+                {
+                    if let Some(sid) = attach_res.get("sessionId").and_then(|v| v.as_str()) {
+                        cdp_session_id = Some(sid.to_string());
+                    }
+                }
+            }
+        }
+
+        self.cdp_session_id = cdp_session_id;
+        self.client = Some(client);
+
         // Enable core CDP domains (best-effort if a lightweight server omits one)
-        let _ = client.call("Page.enable", json!({})).await;
-        let _ = client.call("Network.enable", json!({})).await;
-        let _ = client.call("Runtime.enable", json!({})).await;
+        let _ = self.cdp_call("Page.enable", json!({})).await;
+        let _ = self.cdp_call("Network.enable", json!({})).await;
+        let _ = self.cdp_call("Runtime.enable", json!({})).await;
 
         // Carry over existing cookies from SessionJar (e.g. from Tier-0 or encrypted profile)
         let cookies = self.session_jar.export_cookies();
@@ -91,12 +135,11 @@ impl LightpandaBackend {
                     })
                 })
                 .collect();
-            let _ = client
-                .call("Network.setCookies", json!({ "cookies": cdp_cookies }))
+            let _ = self
+                .cdp_call("Network.setCookies", json!({ "cookies": cdp_cookies }))
                 .await;
         }
 
-        self.client = Some(client);
         Ok(())
     }
 
@@ -107,11 +150,10 @@ impl LightpandaBackend {
         }
 
         let profile: EffectiveDomainProfile = self.config.resolve_domain(&host);
-        let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
 
         // User-Agent override
-        let _ = client
-            .call(
+        let _ = self
+            .cdp_call(
                 "Network.setUserAgentOverride",
                 json!({ "userAgent": profile.user_agent }),
             )
@@ -123,8 +165,8 @@ impl LightpandaBackend {
             for (k, v) in &profile.headers {
                 hdr_map.insert(k.clone(), Value::String(v.clone()));
             }
-            let _ = client
-                .call(
+            let _ = self
+                .cdp_call(
                     "Network.setExtraHTTPHeaders",
                     json!({ "headers": Value::Object(hdr_map) }),
                 )
@@ -133,8 +175,8 @@ impl LightpandaBackend {
 
         // Init scripts injected on document creation
         for script in &profile.init_scripts {
-            let _ = client
-                .call(
+            let _ = self
+                .cdp_call(
                     "Page.addScriptToEvaluateOnNewDocument",
                     json!({ "source": script }),
                 )
@@ -144,8 +186,8 @@ impl LightpandaBackend {
         // Resource type blocking via Network.setBlockedURLs
         let blocked_urls = resource_types_to_blocked_patterns(&profile.block_resource_types);
         if !blocked_urls.is_empty() {
-            let _ = client
-                .call("Network.setBlockedURLs", json!({ "urls": blocked_urls }))
+            let _ = self
+                .cdp_call("Network.setBlockedURLs", json!({ "urls": blocked_urls }))
                 .await;
         }
 
@@ -154,10 +196,10 @@ impl LightpandaBackend {
     }
 
     async fn sync_cookies_from_cdp(&self) {
-        let Some(ref client) = self.client else {
+        if self.client.is_none() {
             return;
-        };
-        if let Ok(res) = client.call("Network.getAllCookies", json!({})).await {
+        }
+        if let Ok(res) = self.cdp_call("Network.getAllCookies", json!({})).await {
             if let Some(arr) = res.get("cookies").and_then(|c| c.as_array()) {
                 let mut imported = Vec::with_capacity(arr.len());
                 for item in arr {
@@ -199,9 +241,8 @@ impl LightpandaBackend {
     }
 
     async fn eval_string(&self, expression: &str) -> Result<String> {
-        let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
-        let res = client
-            .call(
+        let res = self
+            .cdp_call(
                 "Runtime.evaluate",
                 json!({
                     "expression": expression,
@@ -238,14 +279,13 @@ impl LightpandaBackend {
         }
 
         // Fallback: DOM.getDocument + DOM.getOuterHTML
-        let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
-        let doc = client.call("DOM.getDocument", json!({ "depth": 1 })).await?;
+        let doc = self.cdp_call("DOM.getDocument", json!({ "depth": 1 })).await?;
         let node_id = doc
             .pointer("/root/nodeId")
             .and_then(|v| v.as_i64())
             .ok_or_else(|| BrowserError::Internal("DOM.getDocument missing root.nodeId".into()))?;
-        let outer = client
-            .call("DOM.getOuterHTML", json!({ "nodeId": node_id }))
+        let outer = self
+            .cdp_call("DOM.getOuterHTML", json!({ "nodeId": node_id }))
             .await?;
         Ok(outer
             .get("outerHTML")
@@ -375,10 +415,12 @@ impl BrowserBackend for LightpandaBackend {
         self.apply_domain_hooks(&target).await?;
         self.secret_filled_refs.clear();
 
-        let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
-        let mut events = client.subscribe();
-        client
-            .call("Page.navigate", json!({ "url": target.as_str() }))
+        let mut events = self
+            .client
+            .as_ref()
+            .ok_or(BrowserError::NoActivePage)?
+            .subscribe();
+        self.cdp_call("Page.navigate", json!({ "url": target.as_str() }))
             .await?;
 
         Self::wait_for_load_event(&mut events, 3_000).await;
