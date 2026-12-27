@@ -93,7 +93,17 @@ browserd secret list --url http://homelab2.local:8420
 
 # Revoke a secret
 browserd secret delete --url http://homelab2.local:8420 --handle gh_pass
+
+# Print scannable pairing QR code & URI for BrowserdKey iOS app
+browserd pair-url --url http://192.168.68.52:8420
 ```
+
+### BrowserdKey iOS Companion App & Mobile Chrome Share Extension (`ios/`)
+
+Open `ios/BrowserdKey.xcodeproj` in Xcode (generated via `cd ios && xcodegen generate`), select your Apple Developer team on both `BrowserdKey` and `BrowserdShareExtension` targets, and deploy to your iPhone.
+1. Run `browserd pair-url` (or on `homelab2`: `docker exec browserd browserd pair-url --url http://192.168.68.52:8420`) and scan the QR code in **Settings → Scan Pairing QR Code**.
+2. Enable Chrome passwords in **iOS Settings → General → AutoFill & Passwords → Chrome**.
+3. In Mobile Chrome on any login page, tap **Share → Share to browserd**, tap the Password field (Face ID AutoFill), and tap **Share to browserd**.
 
 ### Docker Compose Deployment (`deploy/`)
 
