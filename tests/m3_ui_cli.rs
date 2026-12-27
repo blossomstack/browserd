@@ -114,3 +114,78 @@ async fn ui_endpoint_admin_status_and_otpauth_totp() {
     // 6. Verify SecretKind serialization roundtrip
     assert_eq!(serde_json::to_string(&SecretKind::Totp).unwrap(), "\"totp\"");
 }
+
+#[tokio::test]
+async fn mcp_streamable_http_compliance() {
+    let cfg = Arc::new(Config::default());
+    let broker = Arc::new(SecretBroker::new_in_memory());
+    let state = AppState::new(cfg, broker, None);
+    let daemon = spawn_daemon(state).await;
+    let client = reqwest::Client::new();
+
+    // 1. initialize negotiates 2025-03-26 and 2025-06-18 (and defaults unknown to 2025-03-26)
+    for (requested, expected) in [
+        ("2025-03-26", "2025-03-26"),
+        ("2025-06-18", "2025-06-18"),
+        ("2024-11-05", "2024-11-05"),
+        ("2099-01-01", "2025-03-26"),
+    ] {
+        let resp = client
+            .post(format!("{daemon}/mcp"))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": requested }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["result"]["protocolVersion"], expected);
+    }
+
+    // 2. notifications/initialized (and any notification without id) -> 202 Accepted
+    let notif = client
+        .post(format!("{daemon}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif.status(), StatusCode::ACCEPTED);
+
+    // 3. Batch JSON-RPC array works cleanly
+    let batch = client
+        .post(format!("{daemon}/mcp"))
+        .json(&json!([
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "id": 10, "method": "ping", "params": {} }
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(batch.status(), StatusCode::OK);
+    let batch_body: Value = batch.json().await.unwrap();
+    assert_eq!(batch_body.as_array().unwrap().len(), 1);
+    assert_eq!(batch_body[0]["id"], 10);
+
+    // 4. GET /mcp -> 405 Method Not Allowed with Allow: POST, DELETE
+    let get_resp = client.get(format!("{daemon}/mcp")).send().await.unwrap();
+    assert_eq!(get_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        get_resp
+            .headers()
+            .get(reqwest::header::ALLOW)
+            .and_then(|v| v.to_str().ok()),
+        Some("POST, DELETE")
+    );
+
+    // 5. DELETE /mcp -> 204 No Content
+    let del_resp = client.delete(format!("{daemon}/mcp")).send().await.unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+}

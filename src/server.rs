@@ -199,7 +199,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/secrets", get(list_secrets_handler))
         .route("/admin/secrets", post(admin_secrets_handler))
         .route("/admin/status", get(admin_status_handler))
-        .route("/mcp", post(mcp_http_handler))
+        .route(
+            "/mcp",
+            post(mcp_http_handler)
+                .get(mcp_get_handler)
+                .delete(mcp_delete_handler),
+        )
         .with_state(state)
 }
 
@@ -564,13 +569,89 @@ pub struct JsonRpcError {
     pub message: String,
 }
 
+async fn mcp_get_handler() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(axum::http::header::ALLOW, "POST, DELETE")],
+    )
+        .into_response()
+}
+
+async fn mcp_delete_handler() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn mcp_http_handler(
     State(state): State<AppState>,
-    Json(req): Json<JsonRpcRequest>,
+    Json(payload): Json<Value>,
 ) -> Response {
-    match handle_mcp_request(&state, req).await {
-        Some(resp) => scrubbed_json(&state, StatusCode::OK, &resp),
-        None => StatusCode::NO_CONTENT.into_response(),
+    match payload {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return scrubbed_json(
+                    &state,
+                    StatusCode::BAD_REQUEST,
+                    &JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: Value::Null,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32600,
+                            message: "empty JSON-RPC batch".to_string(),
+                        }),
+                    },
+                );
+            }
+            let mut responses = Vec::new();
+            for item in items {
+                match serde_json::from_value::<JsonRpcRequest>(item) {
+                    Ok(req) => {
+                        tracing::info!(method = %req.method, "mcp request");
+                        if let Some(resp) = handle_mcp_request(&state, req).await {
+                            responses.push(resp);
+                        }
+                    }
+                    Err(e) => {
+                        responses.push(JsonRpcResponse {
+                            jsonrpc: "2.0",
+                            id: Value::Null,
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: -32600,
+                                message: format!("invalid request: {e}"),
+                            }),
+                        });
+                    }
+                }
+            }
+            if responses.is_empty() {
+                StatusCode::ACCEPTED.into_response()
+            } else {
+                scrubbed_json(&state, StatusCode::OK, &responses)
+            }
+        }
+        other => match serde_json::from_value::<JsonRpcRequest>(other) {
+            Ok(req) => {
+                tracing::info!(method = %req.method, "mcp request");
+                match handle_mcp_request(&state, req).await {
+                    Some(resp) => scrubbed_json(&state, StatusCode::OK, &resp),
+                    None => StatusCode::ACCEPTED.into_response(),
+                }
+            }
+            Err(e) => scrubbed_json(
+                &state,
+                StatusCode::BAD_REQUEST,
+                &JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: Value::Null,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32600,
+                        message: format!("invalid request: {e}"),
+                    }),
+                },
+            ),
+        },
     }
 }
 
@@ -614,8 +695,8 @@ pub async fn handle_mcp_request(
     state: &AppState,
     req: JsonRpcRequest,
 ) -> Option<JsonRpcResponse> {
-    // Notifications have no id
-    if req.method == "notifications/initialized" && req.id.is_none() {
+    // All JSON-RPC notifications have no id and MUST NOT receive a response body
+    if req.id.is_none() {
         return None;
     }
     let id = req.id.clone().unwrap_or(Value::Null);
@@ -633,16 +714,22 @@ pub async fn handle_mcp_request(
     }
 
     let outcome: std::result::Result<Value, JsonRpcError> = match req.method.as_str() {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {
-                "tools": {}
-            },
-            "serverInfo": {
-                "name": "browserd",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        })),
+        "initialize" => {
+            let negotiated = match req.params.get("protocolVersion").and_then(|v| v.as_str()) {
+                Some(v @ ("2025-06-18" | "2025-03-26" | "2024-11-05")) => v,
+                _ => "2025-03-26",
+            };
+            Ok(json!({
+                "protocolVersion": negotiated,
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "browserd",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
         "tools/call" => handle_mcp_tool_call(state, &req.params).await,
