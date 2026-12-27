@@ -1,6 +1,6 @@
 name: BrowserdKey
 options:
-  bundleIdPrefix: com.browserd
+  bundleIdPrefix: app.blossomstack
   deploymentTarget:
     iOS: "17.0"
   xcodeVersion: "16.0"
@@ -24,9 +24,12 @@ targets:
       path: Resources/App/Info.plist
     entitlements:
       path: Resources/App/BrowserdKey.entitlements
+      properties:
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)app.blossomstack.browserdkey"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.browserd.key
+        PRODUCT_BUNDLE_IDENTIFIER: app.blossomstack.browserdkey
         INFOPLIST_FILE: Resources/App/Info.plist
         GENERATE_INFOPLIST_FILE: NO
     dependencies:
@@ -44,9 +47,12 @@ targets:
       path: Resources/ShareExtension/Info.plist
     entitlements:
       path: Resources/ShareExtension/BrowserdShareExtension.entitlements
+      properties:
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)app.blossomstack.browserdkey"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.browserd.key.share
+        PRODUCT_BUNDLE_IDENTIFIER: app.blossomstack.browserdkey.share
         INFOPLIST_FILE: Resources/ShareExtension/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES

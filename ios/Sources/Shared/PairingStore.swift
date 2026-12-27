@@ -38,12 +38,13 @@ public enum TTLOption: String, CaseIterable, Identifiable {
 public final class PairingStore: ObservableObject {
     public static let shared = PairingStore()
 
-    public static let appGroupID = "group.com.browserd.key"
+    public static let appGroupID = "group.app.blossomstack.browserdkey"
     public static let defaultServerURL = "http://192.168.68.52:8420"
 
     private static let serverURLKey = "browserd_server_url"
-    private static let keychainService = "com.browserd.key"
-    private static let keychainAccount = "admin_token"
+    private static let keychainService = "app.blossomstack.browserdkey"
+    private static let keychainAccountToken = "admin_token"
+    private static let keychainAccountURL = "server_url"
     private static let fallbackTokenKey = "browserd_admin_token_fallback"
 
     @Published public var serverURL: String
@@ -52,10 +53,12 @@ public final class PairingStore: ObservableObject {
     private let defaults: UserDefaults
 
     public init() {
-        let suite = UserDefaults(suiteName: Self.appGroupID) ?? .standard
+        let suite = UserDefaults.standard
         self.defaults = suite
-        self.serverURL = suite.string(forKey: Self.serverURLKey) ?? Self.defaultServerURL
-        self.adminToken = Self.readTokenFromKeychain()
+        self.serverURL = Self.readKeychain(account: Self.keychainAccountURL)
+            ?? suite.string(forKey: Self.serverURLKey)
+            ?? Self.defaultServerURL
+        self.adminToken = Self.readKeychain(account: Self.keychainAccountToken)
             ?? suite.string(forKey: Self.fallbackTokenKey)
             ?? ""
     }
@@ -66,8 +69,10 @@ public final class PairingStore: ObservableObject {
     }
 
     public func reload() {
-        self.serverURL = defaults.string(forKey: Self.serverURLKey) ?? Self.defaultServerURL
-        self.adminToken = Self.readTokenFromKeychain()
+        self.serverURL = Self.readKeychain(account: Self.keychainAccountURL)
+            ?? defaults.string(forKey: Self.serverURLKey)
+            ?? Self.defaultServerURL
+        self.adminToken = Self.readKeychain(account: Self.keychainAccountToken)
             ?? defaults.string(forKey: Self.fallbackTokenKey)
             ?? ""
     }
@@ -80,9 +85,9 @@ public final class PairingStore: ObservableObject {
 
         let finalURL = cleanedURL.isEmpty ? Self.defaultServerURL : cleanedURL
         defaults.set(finalURL, forKey: Self.serverURLKey)
+        _ = Self.writeKeychain(value: finalURL, account: Self.keychainAccountURL)
 
-        if Self.writeTokenToKeychain(cleanedToken) {
-            // Also keep shared App Group in sync so unsigned Simulator builds share cleanly
+        if Self.writeKeychain(value: cleanedToken, account: Self.keychainAccountToken) {
             defaults.removeObject(forKey: Self.fallbackTokenKey)
         } else {
             defaults.set(cleanedToken, forKey: Self.fallbackTokenKey)
@@ -93,7 +98,7 @@ public final class PairingStore: ObservableObject {
     }
 
     public func clearToken() {
-        Self.deleteTokenFromKeychain()
+        Self.deleteKeychain(account: Self.keychainAccountToken)
         defaults.removeObject(forKey: Self.fallbackTokenKey)
         self.adminToken = ""
     }
@@ -185,28 +190,15 @@ public final class PairingStore: ObservableObject {
         return slug.isEmpty ? "site_2fa" : "\(slug)_2fa"
     }
 
-    // MARK: - Keychain Helpers
+    // MARK: - Keychain Helpers (uses shared keychain-access-groups automatically)
 
-    private static func writeTokenToKeychain(_ token: String) -> Bool {
-        guard let data = token.data(using: .utf8) else { return false }
-
-        // Try App Group shared keychain first, then fall back to standard keychain (Simulator)
-        if upsertKeychainItem(data: data, useAccessGroup: true) {
-            return true
-        }
-        return upsertKeychainItem(data: data, useAccessGroup: false)
-    }
-
-    private static func upsertKeychainItem(data: Data, useAccessGroup: Bool) -> Bool {
-        var query: [String: Any] = [
+    private static func writeKeychain(value: String, account: String) -> Bool {
+        guard let data = value.data(using: .utf8) else { return false }
+        let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
+            kSecAttrAccount as String: account,
         ]
-        if useAccessGroup {
-            query[kSecAttrAccessGroup as String] = appGroupID
-        }
-
         SecItemDelete(query as CFDictionary)
 
         var addQuery = query
@@ -217,25 +209,14 @@ public final class PairingStore: ObservableObject {
         return status == errSecSuccess
     }
 
-    private static func readTokenFromKeychain() -> String? {
-        if let val = queryKeychainItem(useAccessGroup: true) {
-            return val
-        }
-        return queryKeychainItem(useAccessGroup: false)
-    }
-
-    private static func queryKeychainItem(useAccessGroup: Bool) -> String? {
-        var query: [String: Any] = [
+    private static func readKeychain(account: String) -> String? {
+        let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
+            kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
-        if useAccessGroup {
-            query[kSecAttrAccessGroup as String] = appGroupID
-        }
-
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data else {
@@ -244,17 +225,12 @@ public final class PairingStore: ObservableObject {
         return String(data: data, encoding: .utf8)
     }
 
-    private static func deleteTokenFromKeychain() {
-        for useGroup in [true, false] {
-            var query: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: keychainService,
-                kSecAttrAccount as String: keychainAccount,
-            ]
-            if useGroup {
-                query[kSecAttrAccessGroup as String] = appGroupID
-            }
-            SecItemDelete(query as CFDictionary)
-        }
+    private static func deleteKeychain(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
     }
 }
