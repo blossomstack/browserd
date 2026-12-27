@@ -1,23 +1,37 @@
 [server]
 bind = "127.0.0.1:8787"
+data_dir = "./data"
+idle_timeout_secs = 300
 # admin_token = "change-me-or-set-BROWSERD_ADMIN_TOKEN"
 # vault_path = "./secrets.vault.json"
 # vault_passphrase = "change-me-or-set-BROWSERD_VAULT_PASSPHRASE"
 
+[lightpanda]
+binary = "lightpanda"
+# cdp_endpoint = "ws://lightpanda:9222"
+startup_timeout_ms = 5000
+idle_timeout_secs = 300
+
 [defaults]
-engine = "tier0"
-user_agent = "browserd/0.1 (AI-Agent)"
+engine = "auto" # "auto" | "http" | "lightpanda"
+user_agent = "browserd/0.2 (AI-Agent)"
 timeout_ms = 15000
 max_redirects = 10
+block_resource_types = ["image", "font", "media"]
 
-[defaults.headers]
+[defaults.extra_headers]
 Accept-Language = "en-US,en;q=0.9"
 
 [domains."github.com"]
-engine = "tier0"
+engine = "http"
 timeout_ms = 20000
 
+[domains."app.example.com"]
+engine = "lightpanda"
+block_resource_types = ["image", "font", "media", "stylesheet"]
+init_scripts = ["window.__browserd = true;"]
+
 [domains."*.internal.local"]
-engine = "tier0"
+engine = "auto"
 timeout_ms = 5000
 # proxy = "http://127.0.0.1:8080"

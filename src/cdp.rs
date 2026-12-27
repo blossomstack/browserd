@@ -1,0 +1,328 @@
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::stream::SplitSink;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+use crate::config::LightpandaConfig;
+use crate::error::{BrowserError, Result};
+
+type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+
+#[derive(Debug, Clone)]
+pub struct CdpEvent {
+    pub method: String,
+    pub params: Value,
+}
+
+/// Pure-Rust Chrome DevTools Protocol (CDP) client over WebSocket (`tokio-tungstenite`).
+pub struct CdpClient {
+    sink: Arc<Mutex<WsSink>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
+    events_tx: broadcast::Sender<CdpEvent>,
+    next_id: AtomicU64,
+    reader_handle: tokio::task::JoinHandle<()>,
+    timeout: Duration,
+}
+
+impl CdpClient {
+    /// Connect to a CDP WebSocket URL (e.g. `ws://127.0.0.1:9222/devtools/browser/...`)
+    /// or an HTTP debugging endpoint (`http://127.0.0.1:9222`) via `/json/version` discovery.
+    pub async fn connect(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let ws_url = resolve_cdp_ws_url(endpoint, timeout).await?;
+        let (ws_stream, _) = tokio::time::timeout(timeout, connect_async(&ws_url))
+            .await
+            .map_err(|_| BrowserError::Internal(format!("CDP connect timed out: {ws_url}")))?
+            .map_err(|e| BrowserError::Internal(format!("CDP WebSocket connect failed ({ws_url}): {e}")))?;
+
+        let (sink, mut stream) = ws_stream.split();
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, _) = broadcast::channel(128);
+
+        let pending_reader = Arc::clone(&pending);
+        let events_reader = events_tx.clone();
+
+        let reader_handle = tokio::spawn(async move {
+            while let Some(msg_res) = stream.next().await {
+                match msg_res {
+                    Ok(Message::Text(txt)) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(txt.as_ref()) {
+                            if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                                let tx = pending_reader.lock().await.remove(&id);
+                                if let Some(tx) = tx {
+                                    if let Some(err) = val.get("error") {
+                                        let msg = err
+                                            .get("message")
+                                            .and_then(|m| m.as_str())
+                                            .unwrap_or("unknown CDP error");
+                                        let _ = tx.send(Err(BrowserError::Internal(format!(
+                                            "CDP error: {msg}"
+                                        ))));
+                                    } else {
+                                        let res = val.get("result").cloned().unwrap_or(Value::Null);
+                                        let _ = tx.send(Ok(res));
+                                    }
+                                }
+                            } else if let Some(method) = val.get("method").and_then(|m| m.as_str())
+                            {
+                                let params = val.get("params").cloned().unwrap_or(Value::Null);
+                                let _ = events_reader.send(CdpEvent {
+                                    method: method.to_string(),
+                                    params,
+                                });
+                            }
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+
+            // Fail any in-flight requests if the socket closes unexpectedly
+            let mut guard = pending_reader.lock().await;
+            for (_, tx) in guard.drain() {
+                let _ = tx.send(Err(BrowserError::Internal(
+                    "CDP WebSocket connection closed".to_string(),
+                )));
+            }
+        });
+
+        Ok(Self {
+            sink: Arc::new(Mutex::new(sink)),
+            pending,
+            events_tx,
+            next_id: AtomicU64::new(1),
+            reader_handle,
+            timeout,
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let payload = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+
+        {
+            let mut sink = self.sink.lock().await;
+            sink.send(Message::Text(payload.to_string().into()))
+                .await
+                .map_err(|e| {
+                    BrowserError::Internal(format!("CDP send failed ({method}): {e}"))
+                })?;
+        }
+
+        tokio::time::timeout(self.timeout, rx)
+            .await
+            .map_err(|_| BrowserError::Internal(format!("CDP call timed out: {method}")))?
+            .map_err(|_| BrowserError::Internal(format!("CDP response channel closed: {method}")))?
+    }
+
+    pub async fn close(self) {
+        let _ = self.sink.lock().await.close().await;
+        self.reader_handle.abort();
+    }
+}
+
+async fn resolve_cdp_ws_url(endpoint: &str, timeout: Duration) -> Result<String> {
+    if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
+        return Ok(endpoint.to_string());
+    }
+    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+        let base = endpoint.trim_end_matches('/');
+        let client = reqwest::Client::builder().timeout(timeout).build()?;
+        if let Ok(resp) = client.get(format!("{base}/json/version")).send().await {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(ws) = v.get("webSocketDebuggerUrl").and_then(|s| s.as_str()) {
+                    return Ok(ws.to_string());
+                }
+            }
+        }
+        // Fallback: convert http(s):// to ws(s)://
+        return Ok(endpoint
+            .replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1));
+    }
+    Err(BrowserError::Config(format!(
+        "invalid CDP endpoint '{endpoint}': expected ws://, wss://, http://, or https://"
+    )))
+}
+
+struct ManagedProcess {
+    child: Option<Child>,
+    ws_url: Option<String>,
+    last_used: Instant,
+    active_sessions: usize,
+}
+
+/// Manages on-demand spawning and idle auto-reaping of the Tier-1 Lightpanda process.
+/// Guarantees 0 MB RAM at idle when using local spawning, or connects directly to a
+/// configured remote/Docker CDP endpoint (`config.lightpanda.cdp_endpoint`).
+pub struct LightpandaProcessManager {
+    config: LightpandaConfig,
+    state: Mutex<ManagedProcess>,
+}
+
+impl LightpandaProcessManager {
+    pub fn new(config: LightpandaConfig) -> Self {
+        Self {
+            config,
+            state: Mutex::new(ManagedProcess {
+                child: None,
+                ws_url: None,
+                last_used: Instant::now(),
+                active_sessions: 0,
+            }),
+        }
+    }
+
+    /// Acquire a CDP WebSocket endpoint, spawning `lightpanda serve` on demand if needed.
+    pub async fn acquire_endpoint(&self) -> Result<String> {
+        let mut guard = self.state.lock().await;
+        guard.last_used = Instant::now();
+
+        if let Some(ref remote) = self.config.cdp_endpoint {
+            guard.active_sessions += 1;
+            return Ok(remote.clone());
+        }
+
+        // Reuse existing local process if still alive
+        if let Some(ref mut child) = guard.child {
+            match child.try_wait() {
+                Ok(None) => {
+                    if let Some(url) = guard.ws_url.clone() {
+                        guard.active_sessions += 1;
+                        return Ok(url);
+                    }
+                }
+                _ => {
+                    guard.child = None;
+                    guard.ws_url = None;
+                }
+            }
+        }
+
+        // Pick a free ephemeral port on 127.0.0.1
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| BrowserError::Internal(format!("failed to bind ephemeral port: {e}")))?;
+            listener
+                .local_addr()
+                .map_err(|e| BrowserError::Internal(format!("local_addr failed: {e}")))?
+                .port()
+        };
+
+        let mut cmd = Command::new(&self.config.binary);
+        cmd.args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
+            .args(&self.config.extra_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let child = cmd.spawn().map_err(|e| {
+            BrowserError::Internal(format!(
+                "failed to spawn Lightpanda binary '{}': {e} (install lightpanda or set [lightpanda].cdp_endpoint)",
+                self.config.binary
+            ))
+        })?;
+
+        let addr = format!("127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_millis(self.config.startup_timeout_ms);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if TcpStream::connect(&addr).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        if !ready {
+            let mut c = child;
+            let _ = c.kill().await;
+            return Err(BrowserError::Internal(format!(
+                "Lightpanda failed to listen on {addr} within {} ms",
+                self.config.startup_timeout_ms
+            )));
+        }
+
+        let ws_url = format!("ws://{addr}");
+        guard.child = Some(child);
+        guard.ws_url = Some(ws_url.clone());
+        guard.active_sessions += 1;
+        guard.last_used = Instant::now();
+        tracing::info!("spawned Lightpanda on demand at {ws_url}");
+        Ok(ws_url)
+    }
+
+    pub async fn touch(&self) {
+        let mut guard = self.state.lock().await;
+        guard.last_used = Instant::now();
+    }
+
+    pub async fn release_session(&self) {
+        let mut guard = self.state.lock().await;
+        guard.active_sessions = guard.active_sessions.saturating_sub(1);
+        guard.last_used = Instant::now();
+    }
+
+    /// Reap an idle spawned Lightpanda process if no sessions are active and idle_timeout_secs has elapsed.
+    /// Returns `true` if a process was reaped.
+    pub async fn reap_if_idle(&self) -> bool {
+        let mut guard = self.state.lock().await;
+        if guard.active_sessions > 0 || guard.child.is_none() {
+            return false;
+        }
+        let idle_limit = Duration::from_secs(self.config.idle_timeout_secs);
+        if guard.last_used.elapsed() < idle_limit {
+            return false;
+        }
+        if let Some(mut child) = guard.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        guard.ws_url = None;
+        tracing::info!("reaped idle Lightpanda process (0 MB idle RAM)");
+        true
+    }
+
+    pub async fn has_running_process(&self) -> bool {
+        let mut guard = self.state.lock().await;
+        if let Some(ref mut child) = guard.child {
+            matches!(child.try_wait(), Ok(None))
+        } else {
+            false
+        }
+    }
+
+    pub async fn force_kill(&self) {
+        let mut guard = self.state.lock().await;
+        if let Some(mut child) = guard.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        guard.ws_url = None;
+        guard.active_sessions = 0;
+    }
+}

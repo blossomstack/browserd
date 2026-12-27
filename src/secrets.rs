@@ -148,6 +148,11 @@ impl SecretBroker {
         })
     }
 
+    /// Return the configured vault passphrase (if any), used to encrypt persistent session profiles.
+    pub fn encryption_passphrase(&self) -> Option<&str> {
+        self.vault.as_ref().map(|v| v.passphrase.as_str())
+    }
+
     /// Add or update a secret entry.
     /// Every secret MUST have at least one valid `allowed_origins` entry.
     pub fn put_secret(
@@ -497,15 +502,8 @@ fn derive_vault_key(passphrase: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>
     Ok(key)
 }
 
-fn save_vault_entries(path: &Path, passphrase: &str, entries: &[SecretEntry]) -> Result<()> {
-    let payload = VaultPayload {
-        entries: entries.to_vec(),
-    };
-    let plaintext = Zeroizing::new(
-        serde_json::to_vec(&payload)
-            .map_err(|e| BrowserError::Vault(format!("serialize vault failed: {e}")))?,
-    );
-
+/// Encrypt arbitrary plaintext bytes using Argon2id + AES-256-GCM (random salt & nonce).
+pub fn encrypt_bytes(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     let mut salt = [0u8; 16];
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut salt);
@@ -515,8 +513,8 @@ fn save_vault_entries(path: &Path, passphrase: &str, entries: &[SecretEntry]) ->
     let cipher = Aes256Gcm::new_from_slice(key.as_ref())
         .map_err(|e| BrowserError::Vault(format!("cipher init failed: {e}")))?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_slice())
-        .map_err(|e| BrowserError::Vault(format!("vault encryption failed: {e}")))?;
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|e| BrowserError::Vault(format!("encryption failed: {e}")))?;
 
     let envelope = VaultEnvelope {
         version: 1,
@@ -524,8 +522,53 @@ fn save_vault_entries(path: &Path, passphrase: &str, entries: &[SecretEntry]) ->
         nonce: B64_STD.encode(nonce_bytes),
         ciphertext: B64_STD.encode(ciphertext),
     };
-    let encoded = serde_json::to_vec_pretty(&envelope)
-        .map_err(|e| BrowserError::Vault(format!("encode vault envelope failed: {e}")))?;
+    serde_json::to_vec_pretty(&envelope)
+        .map_err(|e| BrowserError::Vault(format!("encode envelope failed: {e}")))
+}
+
+/// Decrypt an Argon2id + AES-256-GCM envelope produced by `encrypt_bytes`.
+pub fn decrypt_bytes(encoded: &[u8], passphrase: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let envelope: VaultEnvelope = serde_json::from_slice(encoded)
+        .map_err(|e| BrowserError::Vault(format!("invalid encrypted envelope: {e}")))?;
+    if envelope.version != 1 {
+        return Err(BrowserError::Vault(format!(
+            "unsupported envelope version: {}",
+            envelope.version
+        )));
+    }
+
+    let salt = B64_STD
+        .decode(&envelope.salt)
+        .map_err(|e| BrowserError::Vault(format!("invalid salt: {e}")))?;
+    let nonce_bytes = B64_STD
+        .decode(&envelope.nonce)
+        .map_err(|e| BrowserError::Vault(format!("invalid nonce: {e}")))?;
+    let ciphertext = B64_STD
+        .decode(&envelope.ciphertext)
+        .map_err(|e| BrowserError::Vault(format!("invalid ciphertext: {e}")))?;
+
+    let key = derive_vault_key(passphrase, &salt)?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref())
+        .map_err(|e| BrowserError::Vault(format!("cipher init failed: {e}")))?;
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_slice())
+        .map_err(|_| {
+            BrowserError::Vault(
+                "decryption failed (wrong passphrase or corrupted file)".to_string(),
+            )
+        })?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+fn save_vault_entries(path: &Path, passphrase: &str, entries: &[SecretEntry]) -> Result<()> {
+    let payload = VaultPayload {
+        entries: entries.to_vec(),
+    };
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&payload)
+            .map_err(|e| BrowserError::Vault(format!("serialize vault failed: {e}")))?,
+    );
+    let encoded = encrypt_bytes(plaintext.as_slice(), passphrase)?;
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -553,38 +596,7 @@ fn save_vault_entries(path: &Path, passphrase: &str, entries: &[SecretEntry]) ->
 fn load_vault_entries(path: &Path, passphrase: &str) -> Result<Vec<SecretEntry>> {
     let raw = std::fs::read(path)
         .map_err(|e| BrowserError::Vault(format!("read vault file failed: {e}")))?;
-    let envelope: VaultEnvelope = serde_json::from_slice(&raw)
-        .map_err(|e| BrowserError::Vault(format!("invalid vault envelope: {e}")))?;
-    if envelope.version != 1 {
-        return Err(BrowserError::Vault(format!(
-            "unsupported vault version: {}",
-            envelope.version
-        )));
-    }
-
-    let salt = B64_STD
-        .decode(&envelope.salt)
-        .map_err(|e| BrowserError::Vault(format!("invalid vault salt: {e}")))?;
-    let nonce_bytes = B64_STD
-        .decode(&envelope.nonce)
-        .map_err(|e| BrowserError::Vault(format!("invalid vault nonce: {e}")))?;
-    let ciphertext = B64_STD
-        .decode(&envelope.ciphertext)
-        .map_err(|e| BrowserError::Vault(format!("invalid vault ciphertext: {e}")))?;
-
-    let key = derive_vault_key(passphrase, &salt)?;
-    let cipher = Aes256Gcm::new_from_slice(key.as_ref())
-        .map_err(|e| BrowserError::Vault(format!("cipher init failed: {e}")))?;
-    let plaintext = Zeroizing::new(
-        cipher
-            .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_slice())
-            .map_err(|_| {
-                BrowserError::Vault(
-                    "vault decryption failed (wrong passphrase or corrupted file)".to_string(),
-                )
-            })?,
-    );
-
+    let plaintext = decrypt_bytes(&raw, passphrase)?;
     let payload: VaultPayload = serde_json::from_slice(&plaintext)
         .map_err(|e| BrowserError::Vault(format!("corrupted vault payload: {e}")))?;
     Ok(payload.entries)

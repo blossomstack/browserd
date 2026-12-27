@@ -7,7 +7,7 @@ use tracing_subscriber::EnvFilter;
 
 use browserd::config::Config;
 use browserd::secrets::SecretBroker;
-use browserd::server::{build_router, run_mcp_stdio, AppState};
+use browserd::server::{build_router, run_mcp_stdio, spawn_idle_reaper, AppState};
 
 #[derive(Debug, Parser)]
 #[command(name = "browserd", version, about = "Lightweight zero-Chromium browser-use daemon for AI agents")]
@@ -57,20 +57,22 @@ async fn main() -> anyhow::Result<()> {
         .vault_passphrase
         .or_else(|| cfg.server.vault_passphrase.clone());
 
-    let broker = match (vault_path, vault_passphrase) {
-        (Some(path), Some(pass)) => SecretBroker::open_vault(path, pass)?,
+    let broker = match (&vault_path, &vault_passphrase) {
+        (Some(path), Some(pass)) => SecretBroker::open_vault(path.clone(), pass.clone())?,
         (Some(_), None) => {
             anyhow::bail!("vault_path is set but vault_passphrase (or BROWSERD_VAULT_PASSPHRASE) is missing");
         }
         _ => SecretBroker::new_in_memory(),
     };
 
-    let state = AppState::new(Arc::new(cfg), Arc::new(broker), admin_token);
+    let state = AppState::new(Arc::new(cfg), Arc::new(broker), admin_token)
+        .with_profile_passphrase(vault_passphrase);
 
     if cli.mcp_stdio {
         tracing::info!("starting browserd in MCP stdio mode");
         run_mcp_stdio(state).await?;
     } else {
+        let _reaper = spawn_idle_reaper(state.clone());
         let app = build_router(state);
         let listener = TcpListener::bind(&bind_addr).await?;
         tracing::info!("browserd listening on http://{bind_addr}");

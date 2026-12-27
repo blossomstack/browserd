@@ -5,10 +5,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{BrowserError, Result};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineMode {
+    Auto,
+    #[serde(alias = "tier0")]
+    Http,
+    #[serde(alias = "tier1", alias = "cdp")]
+    Lightpanda,
+}
+
+impl Default for EngineMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub server: ServerConfig,
+    pub lightpanda: LightpandaConfig,
     pub defaults: DefaultsConfig,
     pub domains: HashMap<String, DomainProfile>,
 }
@@ -17,6 +34,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server: ServerConfig::default(),
+            lightpanda: LightpandaConfig::default(),
             defaults: DefaultsConfig::default(),
             domains: HashMap::new(),
         }
@@ -30,6 +48,10 @@ pub struct ServerConfig {
     pub admin_token: Option<String>,
     pub vault_path: Option<PathBuf>,
     pub vault_passphrase: Option<String>,
+    /// Directory where encrypted named session profiles (`profiles/<name>.enc`) are stored.
+    pub data_dir: PathBuf,
+    /// Idle session timeout in seconds before automatic reaping (default 300s).
+    pub idle_timeout_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -39,6 +61,36 @@ impl Default for ServerConfig {
             admin_token: None,
             vault_path: None,
             vault_passphrase: None,
+            data_dir: PathBuf::from("./data"),
+            idle_timeout_secs: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightpandaConfig {
+    /// Path or binary name for on-demand local spawning (default: "lightpanda").
+    pub binary: String,
+    /// Optional external/Docker CDP WebSocket endpoint (e.g., "ws://lightpanda:9222").
+    /// When set, browserd connects directly instead of spawning a local process.
+    pub cdp_endpoint: Option<String>,
+    /// Startup wait timeout in milliseconds when spawning local lightpanda.
+    pub startup_timeout_ms: u64,
+    /// Idle timeout in seconds before reaping an idle spawned lightpanda process (default 300s).
+    pub idle_timeout_secs: u64,
+    /// Extra CLI arguments passed to `lightpanda serve`.
+    pub extra_args: Vec<String>,
+}
+
+impl Default for LightpandaConfig {
+    fn default() -> Self {
+        Self {
+            binary: "lightpanda".to_string(),
+            cdp_endpoint: None,
+            startup_timeout_ms: 5_000,
+            idle_timeout_secs: 300,
+            extra_args: Vec::new(),
         }
     }
 }
@@ -46,23 +98,28 @@ impl Default for ServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DefaultsConfig {
-    pub engine: String,
+    pub engine: EngineMode,
     pub user_agent: String,
     pub timeout_ms: u64,
     pub max_redirects: usize,
+    #[serde(alias = "extra_headers")]
     pub headers: HashMap<String, String>,
     pub proxy: Option<String>,
+    pub init_scripts: Vec<String>,
+    pub block_resource_types: Vec<String>,
 }
 
 impl Default for DefaultsConfig {
     fn default() -> Self {
         Self {
-            engine: "tier0".to_string(),
-            user_agent: "browserd/0.1 (AI-Agent; +https://github.com/browserd)".to_string(),
+            engine: EngineMode::Auto,
+            user_agent: "browserd/0.2 (AI-Agent; +https://github.com/browserd)".to_string(),
             timeout_ms: 15_000,
             max_redirects: 10,
             headers: HashMap::new(),
             proxy: None,
+            init_scripts: Vec::new(),
+            block_resource_types: Vec::new(),
         }
     }
 }
@@ -70,21 +127,26 @@ impl Default for DefaultsConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DomainProfile {
-    pub engine: Option<String>,
+    pub engine: Option<EngineMode>,
     pub user_agent: Option<String>,
     pub timeout_ms: Option<u64>,
+    #[serde(alias = "extra_headers")]
     pub headers: HashMap<String, String>,
     pub proxy: Option<String>,
+    pub init_scripts: Vec<String>,
+    pub block_resource_types: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveDomainProfile {
-    pub engine: String,
+    pub engine: EngineMode,
     pub user_agent: String,
     pub timeout_ms: u64,
     pub max_redirects: usize,
     pub headers: Vec<(String, String)>,
     pub proxy: Option<String>,
+    pub init_scripts: Vec<String>,
+    pub block_resource_types: Vec<String>,
 }
 
 impl Config {
@@ -147,10 +209,24 @@ impl Config {
         let mut headers: Vec<(String, String)> = merged_headers.into_iter().collect();
         headers.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let mut init_scripts = self.defaults.init_scripts.clone();
+        if let Some(p) = matched {
+            init_scripts.extend(p.init_scripts.iter().cloned());
+        }
+
+        let mut block_resource_types = self.defaults.block_resource_types.clone();
+        if let Some(p) = matched {
+            for rt in &p.block_resource_types {
+                if !block_resource_types.contains(rt) {
+                    block_resource_types.push(rt.clone());
+                }
+            }
+        }
+
         EffectiveDomainProfile {
             engine: matched
-                .and_then(|p| p.engine.clone())
-                .unwrap_or_else(|| self.defaults.engine.clone()),
+                .and_then(|p| p.engine)
+                .unwrap_or(self.defaults.engine),
             user_agent: matched
                 .and_then(|p| p.user_agent.clone())
                 .unwrap_or_else(|| self.defaults.user_agent.clone()),
@@ -162,6 +238,8 @@ impl Config {
             proxy: matched
                 .and_then(|p| p.proxy.clone())
                 .or_else(|| self.defaults.proxy.clone()),
+            init_scripts,
+            block_resource_types,
         }
     }
 }
