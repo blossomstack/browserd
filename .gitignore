@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+Cargo.lock
+*.vault.json
+.env
+.DS_Store

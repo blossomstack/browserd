@@ -1,0 +1,65 @@
+use axum::http::StatusCode;
+use thiserror::Error;
+
+pub type Result<T> = std::result::Result<T, BrowserError>;
+
+#[derive(Debug, Error)]
+pub enum BrowserError {
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+
+    #[error("no active page loaded in session")]
+    NoActivePage,
+
+    #[error("element ref not found: {0}")]
+    ElementNotFound(String),
+
+    #[error("invalid action on element {ref_id}: {reason}")]
+    InvalidAction { ref_id: String, reason: String },
+
+    #[error("session not found: {0}")]
+    SessionNotFound(String),
+
+    #[error("security violation: {0}")]
+    SecurityViolation(String),
+
+    #[error("secret not found: {0}")]
+    SecretNotFound(String),
+
+    #[error("secret expired: {0}")]
+    SecretExpired(String),
+
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("vault error: {0}")]
+    Vault(String),
+
+    #[error("config error: {0}")]
+    Config(String),
+
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl BrowserError {
+    pub fn status_code(&self) -> StatusCode {
+        match self {
+            Self::InvalidUrl(_) | Self::NoActivePage | Self::InvalidAction { .. } => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::ElementNotFound(_) | Self::SessionNotFound(_) | Self::SecretNotFound(_) => {
+                StatusCode::NOT_FOUND
+            }
+            Self::SecurityViolation(_) | Self::SecretExpired(_) => StatusCode::FORBIDDEN,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Http(_) => StatusCode::BAD_GATEWAY,
+            Self::Vault(_) | Self::Config(_) | Self::Internal(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    }
+}
