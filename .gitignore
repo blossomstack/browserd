@@ -4,3 +4,5 @@ Cargo.lock
 *.vault.json
 .env
 .DS_Store
+xcuserdata/
+*.xcuserstate

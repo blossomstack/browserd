@@ -141,8 +141,12 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         </div>
       </div>
       <div style="margin-bottom:10px">
+        <label for="pasteUrl">Quick Paste Page URL (auto-fills Origin &amp; Handle)</label>
+        <input id="pasteUrl" type="url" placeholder="Paste any URL e.g. https://github.com/login" autocomplete="off" />
+      </div>
+      <div style="margin-bottom:10px">
         <label for="value">Secret Value (Password, Base32 TOTP seed, or full <span class="mono">otpauth://</span> URI)</label>
-        <input id="value" type="password" required autocomplete="new-password" placeholder="Never shown again after saving" />
+        <input id="value" type="password" required autocomplete="current-password" placeholder="Tap AutoFill or paste secret (never shown again)" />
       </div>
       <div style="margin-bottom:10px">
         <label for="origins">Allowed Origins (comma or newline separated, exact <span class="mono">scheme://host[:port]</span>)</label>
@@ -302,6 +306,31 @@ $("addForm").addEventListener("submit", async (e) => {
   $("value").value = "";
   flash("Stored secret '" + handle + "' (" + kind + ").", false);
   refreshAll();
+});
+
+function deriveOriginAndHandle(rawUrl, kind) {
+  try {
+    const candidate = rawUrl.includes("://") ? rawUrl.trim() : ("https://" + rawUrl.trim());
+    const u = new URL(candidate);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    const isDefaultPort = (u.protocol === "http:" && u.port === "80") || (u.protocol === "https:" && u.port === "443");
+    const origin = u.protocol + "//" + u.hostname.toLowerCase() + (u.port && !isDefaultPort ? (":" + u.port) : "");
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    const slug = host.replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "site";
+    const suffix = kind === "totp" ? "2fa" : "pass";
+    return { origin, handle: slug + "_" + suffix };
+  } catch (_) {
+    return null;
+  }
+}
+
+$("pasteUrl").addEventListener("input", () => {
+  const derived = deriveOriginAndHandle($("pasteUrl").value, $("kind").value);
+  if (!derived) return;
+  $("origins").value = derived.origin;
+  if (!$("handle").value || /_(pass|2fa)$/.test($("handle").value)) {
+    $("handle").value = derived.handle;
+  }
 });
 
 $("refreshBtn").addEventListener("click", refreshAll);

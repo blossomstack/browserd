@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use qrcode::render::unicode;
+use qrcode::QrCode;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -57,6 +59,16 @@ enum Commands {
     Secret {
         #[command(subcommand)]
         action: SecretCommands,
+    },
+    /// Print a browserd://pair URI and scannable terminal QR code for BrowserdKey iOS
+    #[command(alias = "pair-qr")]
+    PairUrl {
+        #[arg(long, env = "BROWSERD_URL", default_value = "http://192.168.68.52:8420")]
+        url: String,
+
+        /// Admin bearer token (or set BROWSERD_ADMIN_TOKEN)
+        #[arg(long, env = "BROWSERD_ADMIN_TOKEN")]
+        token: Option<String>,
     },
 }
 
@@ -153,6 +165,25 @@ fn parse_ttl_secs(raw: &str) -> anyhow::Result<Option<i64>> {
 async fn run_cli_command(cmd: Commands) -> anyhow::Result<()> {
     let client = reqwest::Client::new();
     match cmd {
+        Commands::PairUrl { url, token } => {
+            let token = token.ok_or_else(|| {
+                anyhow::anyhow!("missing admin token: pass --token or set BROWSERD_ADMIN_TOKEN")
+            })?;
+            let clean_url = url.trim().trim_end_matches('/');
+            let uri = format!(
+                "browserd://pair?url={}&token={}",
+                urlencoding::encode(clean_url),
+                urlencoding::encode(token.trim())
+            );
+            let code = QrCode::new(uri.as_bytes())?;
+            let rendered = code
+                .render::<unicode::Dense1x2>()
+                .dark_color(unicode::Dense1x2::Light)
+                .light_color(unicode::Dense1x2::Dark)
+                .build();
+            println!("{rendered}\n");
+            println!("Pairing URI (scan with BrowserdKey iOS):\n{uri}");
+        }
         Commands::Health { url } => {
             let base = url.trim_end_matches('/');
             let resp = client.get(format!("{base}/health")).send().await?;
