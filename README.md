@@ -5,20 +5,24 @@ A lightweight, **zero-Chromium**, first-principles browser-use daemon in **Rust*
 ## Core Design Principles
 
 - **Zero Chromium, zero pixel rendering, zero noVNC takeover:** Purely structured semantic interaction for AI agents.
-- **Lightweight:** Single compiled Rust binary with `reqwest` (`rustls-tls`) + `scraper` (`html5ever`) + `axum`.
-- **Pluggable `BrowserBackend` trait:**
-  - **Tier 0 (M1):** Native Rust HTTP + DOM + per-session cookie jar (`Tier0HttpBackend`).
-  - **Tier 1 (M2):** Lightpanda CDP backend for JS-heavy apps.
-  - **Custom engines:** Implement `BrowserBackend` and route per-domain via `config.toml`.
+- **Lightweight:** Single compiled Rust binary with `reqwest` (`rustls-tls`) + `scraper` (`html5ever`) + `tokio-tungstenite` (pure Rust CDP) + `axum`.
+- **Two-Tier Pluggable `BrowserBackend`:**
+  - **Tier 0 (`http`):** Native Rust HTTP + DOM + per-session cookie jar (~5 MB RAM, ~50 ms fetches).
+  - **Tier 1 (`lightpanda`):** Zig+V8 CDP over WebSocket directly from Rust (zero Node/Python dependency), with **on-demand process spawn + idle auto-reaper** (0 MB RAM when idle) or remote/Docker CDP endpoint (`ws://lightpanda:9222`).
+  - **Automatic Escalation (`auto`):** Starts on fast Tier-0; automatically escalates to Tier-1 when a page is an unhydrated SPA shell (e.g., `<div id="root"></div>` or `<noscript>Enable JavaScript</noscript>`) and carries cookies over seamlessly.
 - **Zero-Leak Origin-Bound Secret & TOTP Broker:** Users store passwords and TOTP seeds; the LLM **never** sees plaintext and prompt injection cannot exfiltrate them to another origin.
+- **Encrypted Persistent Session Profiles:** Named profiles (`profiles/<name>.enc`) encrypted with Argon2id + AES-256-GCM survive restarts and seamlessly hand off cookies between Tier-0 and Tier-1.
 
 ## Architecture
 
 ```text
 src/
-├── main.rs        # CLI entrypoint (HTTP/MCP server + --mcp-stdio mode)
-├── config.rs      # config.toml loader & per-domain profile resolver (engine, UA, headers, proxy, timeouts)
-├── backend.rs     # BrowserBackend trait + Tier0HttpBackend (reqwest + rustls + cookie jar)
+├── main.rs        # CLI entrypoint (HTTP/MCP server + idle reaper + --mcp-stdio mode)
+├── config.rs      # config.toml loader & per-domain profile resolver (engine, UA, headers, init_scripts, block_resource_types, proxy)
+├── backend.rs     # BrowserBackend trait, Tier0HttpBackend, HybridBackend (auto Tier-0 -> Tier-1 escalation)
+├── cdp.rs         # Pure-Rust WebSocket CDP client (tokio-tungstenite) + LightpandaProcessManager (on-demand spawn + idle reaper)
+├── lightpanda.rs  # Tier-1 LightpandaBackend implementing BrowserBackend over CDP
+├── session_jar.rs # Shared Tier-0/Tier-1 cookie jar + encrypted profile persistence (<data_dir>/profiles/<name>.enc)
 ├── distiller.rs   # Semantic DOM Distiller -> compact @1/@2 action tree + clean readable text
 ├── secrets.rs     # Argon2id + AES-256-GCM vault, 3-guard origin check, RFC 6238 TOTP, SecretScrubber
 ├── server.rs      # Axum REST API + MCP JSON-RPC 2.0 (/mcp & --mcp-stdio) + admin secret endpoint
@@ -27,12 +31,12 @@ src/
 
 ## Security Model (Zero-Leak Secret & TOTP Broker)
 
-1. **Encrypted at rest:** Persistent secrets are encrypted with **Argon2id** key derivation (random 16-byte salt) + **AES-256-GCM** (random 12-byte nonce), written atomically with `0600` permissions. Ephemeral in-memory secrets support automatic TTL expiry.
-2. **3-Guard Origin-Bound Injection (`fill_secret`):**
+1. **Encrypted at rest:** Persistent secrets and named session profiles (`profiles/<name>.enc`) are encrypted with **Argon2id** key derivation (random 16-byte salt) + **AES-256-GCM** (random 12-byte nonce), written atomically with `0600` permissions.
+2. **3-Guard Origin-Bound Injection (`fill_secret` — enforced identically on Tier-0 AND Tier-1 CDP):**
    - **Guard 1:** Secret exists and is not expired.
    - **Guard 2:** Current page origin (`scheme://host[:port]`) matches the secret's `allowed_origins`.
    - **Guard 3:** If the target input is inside a `<form>`, the resolved `<form action>` origin **also** matches `allowed_origins` (blocks `<form action="https://evil.com/steal">` even on a same-origin page).
-3. **Built-in RFC 6238 TOTP:** `kind: "totp"` entries compute live 6-digit HMAC-SHA1 codes on the fly inside the broker—no human 2FA takeover required.
+3. **Built-in RFC 6238 TOTP:** `kind: "totp"` entries compute live 6-digit HMAC-SHA1 codes on the fly inside the broker.
 4. **DOM Snapshot Redaction:** `distiller.rs` **never** emits `.value` for `type="password"` inputs or any input populated via `fill_secret`.
 5. **Outbound `SecretScrubber`:** Every REST and MCP response (plus error messages) scrubs active secret values (and live TOTP codes) across **raw**, **URL-encoded**, and **Base64-encoded** forms, replacing them with `[REDACTED]`.
 
@@ -57,7 +61,7 @@ cargo run --release -- --mcp-stdio
 ### REST API
 
 - `GET /health`
-- `POST /sessions` → `{ "session_id": "..." }`
+- `POST /sessions` (optional `{ "profile": "my-profile" }`) → `{ "session_id": "..." }`
 - `DELETE /sessions/{id}`
 - `POST /sessions/{id}/navigate` `{ "url": "https://example.com" }`
 - `GET /sessions/{id}/snapshot`
@@ -67,17 +71,7 @@ cargo run --release -- --mcp-stdio
 - `POST /sessions/{id}/submit` `{ "ref": "@4" }`
 - `GET /sessions/{id}/cookies`
 - `GET /secrets` → returns handles, kind, `allowed_origins`, and expiry (**never values**)
-- `POST /admin/secrets` (requires `Authorization: Bearer <BROWSERD_ADMIN_TOKEN>`):
-  ```json
-  {
-    "action": "put",
-    "handle": "github_pass",
-    "kind": "password",
-    "value": "my-password",
-    "allowed_origins": ["https://github.com"],
-    "ephemeral": false
-  }
-  ```
+- `POST /admin/secrets` (requires `Authorization: Bearer <BROWSERD_ADMIN_TOKEN>`)
 
 ### MCP Tools (`POST /mcp` or `--mcp-stdio`)
 

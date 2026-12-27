@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration as StdDuration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -13,45 +14,110 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
-use crate::backend::{BrowserBackend, Tier0HttpBackend};
+use crate::backend::{BrowserBackend, HybridBackend};
+use crate::cdp::LightpandaProcessManager;
 use crate::config::Config;
 use crate::error::{BrowserError, Result};
 use crate::secrets::{SecretBroker, SecretKind};
+use crate::session_jar::SessionJar;
 
 pub type SharedBackend = Arc<Mutex<Box<dyn BrowserBackend>>>;
+
+struct SessionRecord {
+    backend: SharedBackend,
+    last_activity: Arc<Mutex<Instant>>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub secrets: Arc<SecretBroker>,
-    pub sessions: Arc<RwLock<HashMap<String, SharedBackend>>>,
+    pub lp_manager: Arc<LightpandaProcessManager>,
+    sessions: Arc<RwLock<HashMap<String, SessionRecord>>>,
     pub admin_token: Option<String>,
+    profile_passphrase: Option<String>,
 }
 
 impl AppState {
-    pub fn new(config: Arc<Config>, secrets: Arc<SecretBroker>, admin_token: Option<String>) -> Self {
+    pub fn new(
+        config: Arc<Config>,
+        secrets: Arc<SecretBroker>,
+        admin_token: Option<String>,
+    ) -> Self {
+        let lp_manager = Arc::new(LightpandaProcessManager::new(config.lightpanda.clone()));
+        let profile_passphrase = secrets
+            .encryption_passphrase()
+            .map(str::to_string)
+            .or_else(|| config.server.vault_passphrase.clone());
         Self {
             config,
             secrets,
+            lp_manager,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             admin_token,
+            profile_passphrase,
         }
     }
 
+    pub fn with_profile_passphrase(mut self, passphrase: Option<String>) -> Self {
+        if passphrase.is_some() {
+            self.profile_passphrase = passphrase;
+        }
+        self
+    }
+
     pub async fn create_session(&self) -> String {
+        self.create_session_with_profile(None)
+            .await
+            .expect("in-memory session creation cannot fail")
+    }
+
+    pub async fn create_session_with_profile(&self, profile: Option<String>) -> Result<String> {
+        let (jar, persistence) = match profile {
+            Some(name) => {
+                let pass = self.profile_passphrase.clone().ok_or_else(|| {
+                    BrowserError::Config(
+                        "named encrypted profiles require vault_passphrase (or BROWSERD_VAULT_PASSPHRASE)"
+                            .to_string(),
+                    )
+                })?;
+                let loaded = SessionJar::load_profile(&self.config.server.data_dir, &name, &pass)?;
+                (
+                    Arc::new(loaded),
+                    Some((self.config.server.data_dir.clone(), name, pass)),
+                )
+            }
+            None => (Arc::new(SessionJar::new()), None),
+        };
+
         let id = Uuid::new_v4().to_string();
-        let backend: Box<dyn BrowserBackend> = Box::new(Tier0HttpBackend::new(Arc::clone(&self.config)));
+        let backend: Box<dyn BrowserBackend> = Box::new(HybridBackend::new(
+            Arc::clone(&self.config),
+            Arc::clone(&self.lp_manager),
+            jar,
+            persistence,
+        ));
         let mut sessions = self.sessions.write().await;
-        sessions.insert(id.clone(), Arc::new(Mutex::new(backend)));
-        id
+        sessions.insert(
+            id.clone(),
+            SessionRecord {
+                backend: Arc::new(Mutex::new(backend)),
+                last_activity: Arc::new(Mutex::new(Instant::now())),
+            },
+        );
+        Ok(id)
     }
 
     pub async fn get_session(&self, id: &str) -> Result<SharedBackend> {
-        let sessions = self.sessions.read().await;
-        sessions
-            .get(id)
-            .cloned()
-            .ok_or_else(|| BrowserError::SessionNotFound(id.to_string()))
+        let (backend, last_activity) = {
+            let sessions = self.sessions.read().await;
+            let rec = sessions
+                .get(id)
+                .ok_or_else(|| BrowserError::SessionNotFound(id.to_string()))?;
+            (Arc::clone(&rec.backend), Arc::clone(&rec.last_activity))
+        };
+        *last_activity.lock().await = Instant::now();
+        Ok(backend)
     }
 
     pub async fn close_session(&self, id: &str) -> Result<()> {
@@ -59,13 +125,52 @@ impl AppState {
             let mut sessions = self.sessions.write().await;
             sessions.remove(id)
         };
-        let Some(sess) = removed else {
+        let Some(rec) = removed else {
             return Err(BrowserError::SessionNotFound(id.to_string()));
         };
-        let mut guard = sess.lock().await;
+        let mut guard = rec.backend.lock().await;
         guard.close().await?;
         Ok(())
     }
+
+    pub async fn session_count(&self) -> usize {
+        self.sessions.read().await.len()
+    }
+
+    /// Reap sessions idle longer than `config.server.idle_timeout_secs` and
+    /// reap any idle spawned Lightpanda process. Returns number of reaped sessions.
+    pub async fn reap_idle(&self) -> usize {
+        let timeout = StdDuration::from_secs(self.config.server.idle_timeout_secs);
+        let mut expired_ids = Vec::new();
+        {
+            let sessions = self.sessions.read().await;
+            for (id, rec) in sessions.iter() {
+                if rec.last_activity.lock().await.elapsed() >= timeout {
+                    expired_ids.push(id.clone());
+                }
+            }
+        }
+        let mut reaped = 0;
+        for id in expired_ids {
+            if self.close_session(&id).await.is_ok() {
+                tracing::info!("reaped idle browserd session {id}");
+                reaped += 1;
+            }
+        }
+        self.lp_manager.reap_if_idle().await;
+        reaped
+    }
+}
+
+/// Spawn a background task that periodically reaps idle sessions and Lightpanda processes.
+pub fn spawn_idle_reaper(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(StdDuration::from_secs(15));
+        loop {
+            interval.tick().await;
+            state.reap_idle().await;
+        }
+    })
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -112,13 +217,25 @@ async fn health_handler(State(state): State<AppState>) -> Response {
     )
 }
 
-async fn create_session_handler(State(state): State<AppState>) -> Response {
-    let session_id = state.create_session().await;
-    scrubbed_json(
-        &state,
-        StatusCode::CREATED,
-        &json!({ "session_id": session_id }),
-    )
+#[derive(Deserialize, Default)]
+struct CreateSessionReq {
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+async fn create_session_handler(
+    State(state): State<AppState>,
+    req: Option<Json<CreateSessionReq>>,
+) -> Response {
+    let profile = req.and_then(|Json(r)| r.profile);
+    match state.create_session_with_profile(profile).await {
+        Ok(session_id) => scrubbed_json(
+            &state,
+            StatusCode::CREATED,
+            &json!({ "session_id": session_id }),
+        ),
+        Err(e) => scrubbed_error(&state, e),
+    }
 }
 
 async fn close_session_handler(
@@ -563,7 +680,11 @@ async fn handle_mcp_tool_call(
 async fn dispatch_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result<Value> {
     match name {
         "session_create" => {
-            let sid = state.create_session().await;
+            let profile = args
+                .get("profile")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let sid = state.create_session_with_profile(profile).await?;
             Ok(json!({ "session_id": sid }))
         }
         "session_close" => {
@@ -643,8 +764,17 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "session_create",
-            "description": "Create a new isolated browserd session with its own cookie jar and state.",
-            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+            "description": "Create a new isolated browserd session with its own cookie jar (and optional encrypted persistent profile).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "profile": {
+                        "type": "string",
+                        "description": "Optional named encrypted profile (persisted to <data_dir>/profiles/<name>.enc)"
+                    }
+                },
+                "required": []
+            }
         },
         {
             "name": "session_close",

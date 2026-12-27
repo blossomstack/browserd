@@ -1,19 +1,22 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Proxy};
 use serde::{Deserialize, Serialize};
 use url::Url;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{Config, EffectiveDomainProfile};
+use crate::cdp::LightpandaProcessManager;
+use crate::config::{Config, EffectiveDomainProfile, EngineMode};
 use crate::distiller::{distill_html, DomSnapshot, ElementKind};
 use crate::error::{BrowserError, Result};
+use crate::lightpanda::LightpandaBackend;
 use crate::secrets::{canonical_origin, SecretBroker};
+use crate::session_jar::SessionJar;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CookieInfo {
@@ -23,8 +26,8 @@ pub struct CookieInfo {
 
 /// Pluggable browser engine abstraction.
 /// - Tier 0: `Tier0HttpBackend` (native Rust reqwest + rustls + scraper/html5ever)
-/// - Tier 1 (M2): Lightpanda CDP backend
-/// - Future: any custom headless/hybrid engine
+/// - Tier 1: `LightpandaBackend` (Zig+V8 CDP over WebSocket)
+/// - Hybrid: `HybridBackend` (automatic Tier-0 -> Tier-1 escalation + encrypted profile jar)
 #[async_trait]
 pub trait BrowserBackend: Send + Sync {
     async fn navigate(&mut self, url: &str) -> Result<DomSnapshot>;
@@ -44,67 +47,11 @@ pub trait BrowserBackend: Send + Sync {
     fn current_origin(&self) -> Option<String>;
 }
 
-/// Per-session cookie jar wrapping `reqwest::cookie::Jar` while tracking cookie names/domains.
-struct SessionCookieJar {
-    inner: Jar,
-    names: RwLock<HashSet<(String, String)>>,
-}
-
-impl SessionCookieJar {
-    fn new() -> Self {
-        Self {
-            inner: Jar::default(),
-            names: RwLock::new(HashSet::new()),
-        }
-    }
-
-    fn list_info(&self) -> Vec<CookieInfo> {
-        let guard = self.names.read().unwrap();
-        let mut list: Vec<CookieInfo> = guard
-            .iter()
-            .map(|(domain, name)| CookieInfo {
-                name: name.clone(),
-                domain: domain.clone(),
-            })
-            .collect();
-        list.sort_by(|a, b| a.domain.cmp(&b.domain).then_with(|| a.name.cmp(&b.name)));
-        list
-    }
-}
-
-impl CookieStore for SessionCookieJar {
-    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
-        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-        let collected: Vec<HeaderValue> = cookie_headers.cloned().collect();
-        {
-            let mut guard = self.names.write().unwrap();
-            for hv in &collected {
-                if let Ok(s) = hv.to_str() {
-                    if let Some(first_pair) = s.split(';').next() {
-                        if let Some((name, _)) = first_pair.split_once('=') {
-                            let name = name.trim();
-                            if !name.is_empty() {
-                                guard.insert((host.clone(), name.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut iter = collected.iter();
-        self.inner.set_cookies(&mut iter, url);
-    }
-
-    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
-        self.inner.cookies(url)
-    }
-}
-
 /// Tier-0 Native Rust HTTP + DOM + Cookie Jar backend.
 /// Zero Chromium, zero pixel rendering, ~5 MB RAM.
 pub struct Tier0HttpBackend {
     config: Arc<Config>,
-    cookie_jar: Arc<SessionCookieJar>,
+    cookie_jar: Arc<SessionJar>,
     current_url: Option<Url>,
     current_html: String,
     current_snapshot: Option<DomSnapshot>,
@@ -117,9 +64,13 @@ pub struct Tier0HttpBackend {
 
 impl Tier0HttpBackend {
     pub fn new(config: Arc<Config>) -> Self {
+        Self::with_jar(config, Arc::new(SessionJar::new()))
+    }
+
+    pub fn with_jar(config: Arc<Config>, cookie_jar: Arc<SessionJar>) -> Self {
         Self {
             config,
-            cookie_jar: Arc::new(SessionCookieJar::new()),
+            cookie_jar,
             current_url: None,
             current_html: String::new(),
             current_snapshot: None,
@@ -133,6 +84,10 @@ impl Tier0HttpBackend {
 
     pub fn history(&self) -> &[String] {
         &self.history
+    }
+
+    pub fn current_html(&self) -> &str {
+        &self.current_html
     }
 
     fn clear_field_state(&mut self) {
@@ -490,5 +445,255 @@ impl BrowserBackend for Tier0HttpBackend {
         self.current_url
             .as_ref()
             .and_then(|u| canonical_origin(u).ok())
+    }
+}
+
+// ============================================================================
+// Hybrid Tier-0 -> Tier-1 Auto-Escalating Backend + Encrypted Profile Persistence
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTier {
+    Tier0,
+    Tier1,
+}
+
+struct ProfilePersistence {
+    data_dir: PathBuf,
+    profile_name: String,
+    passphrase: Zeroizing<String>,
+}
+
+/// Automatic Tier-0 (HTTP) -> Tier-1 (Lightpanda CDP) router sharing one encrypted `SessionJar`.
+pub struct HybridBackend {
+    config: Arc<Config>,
+    lp_manager: Arc<LightpandaProcessManager>,
+    session_jar: Arc<SessionJar>,
+    tier0: Tier0HttpBackend,
+    tier1: Option<LightpandaBackend>,
+    active_tier: ActiveTier,
+    profile: Option<ProfilePersistence>,
+}
+
+impl HybridBackend {
+    pub fn new(
+        config: Arc<Config>,
+        lp_manager: Arc<LightpandaProcessManager>,
+        session_jar: Arc<SessionJar>,
+        profile: Option<(PathBuf, String, String)>,
+    ) -> Self {
+        let tier0 = Tier0HttpBackend::with_jar(Arc::clone(&config), Arc::clone(&session_jar));
+        let profile = profile.map(|(data_dir, profile_name, passphrase)| ProfilePersistence {
+            data_dir,
+            profile_name,
+            passphrase: Zeroizing::new(passphrase),
+        });
+        Self {
+            config,
+            lp_manager,
+            session_jar,
+            tier0,
+            tier1: None,
+            active_tier: ActiveTier::Tier0,
+            profile,
+        }
+    }
+
+    pub fn active_tier(&self) -> ActiveTier {
+        self.active_tier
+    }
+
+    fn ensure_tier1(&mut self) -> &mut LightpandaBackend {
+        if self.tier1.is_none() {
+            self.tier1 = Some(LightpandaBackend::new(
+                Arc::clone(&self.config),
+                Arc::clone(&self.lp_manager),
+                Arc::clone(&self.session_jar),
+            ));
+        }
+        self.tier1.as_mut().unwrap()
+    }
+
+    fn save_profile_if_enabled(&self) {
+        if let Some(ref p) = self.profile {
+            if let Err(e) =
+                self.session_jar
+                    .save_profile(&p.data_dir, &p.profile_name, p.passphrase.as_str())
+            {
+                tracing::warn!("failed to persist encrypted profile '{}': {e}", p.profile_name);
+            }
+        }
+    }
+
+    fn resolve_engine_for_url(&self, raw_url: &str) -> EngineMode {
+        let parsed = Url::parse(raw_url).ok().or_else(|| {
+            self.current_url().and_then(|base| base.join(raw_url).ok())
+        });
+        let host = parsed
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .unwrap_or("");
+        self.config.resolve_domain(host).engine
+    }
+}
+
+/// Heuristic detecting unhydrated client-rendered SPA shells that require Tier-1 JS execution.
+pub fn looks_like_spa_shell(html: &str, snap: &DomSnapshot) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let visible_len = snap.text.trim().len();
+    let has_interactive = !snap.elements.is_empty() || !snap.forms.is_empty();
+
+    if has_interactive {
+        return false;
+    }
+
+    // Check 1: <noscript> warning about JavaScript with minimal visible content
+    if lower.contains("<noscript")
+        && (lower.contains("enable javascript")
+            || lower.contains("requires javascript")
+            || lower.contains("javascript is required")
+            || lower.contains("turn on javascript"))
+        && visible_len < 160
+    {
+        return true;
+    }
+
+    // Check 2: Empty SPA mount point (<div id="root"></div>, <div id="app"></div>, __next) + <script
+    let has_mount_point = lower.contains(r#"id="root""#)
+        || lower.contains(r#"id='root'"#)
+        || lower.contains(r#"id="app""#)
+        || lower.contains(r#"id='app'"#)
+        || lower.contains(r#"id="__next""#)
+        || lower.contains(r#"id="__nuxt""#);
+    if has_mount_point && lower.contains("<script") && visible_len < 80 {
+        return true;
+    }
+
+    false
+}
+
+#[async_trait]
+impl BrowserBackend for HybridBackend {
+    async fn navigate(&mut self, url: &str) -> Result<DomSnapshot> {
+        let engine = self.resolve_engine_for_url(url);
+        let snap = match engine {
+            EngineMode::Lightpanda => {
+                self.active_tier = ActiveTier::Tier1;
+                self.ensure_tier1().navigate(url).await?
+            }
+            EngineMode::Http => {
+                self.active_tier = ActiveTier::Tier0;
+                self.tier0.navigate(url).await?
+            }
+            EngineMode::Auto => {
+                let t0_snap = self.tier0.navigate(url).await?;
+                if looks_like_spa_shell(self.tier0.current_html(), &t0_snap) {
+                    let final_url = self
+                        .tier0
+                        .current_url()
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| url.to_string());
+                    tracing::info!(
+                        "SPA shell detected at {final_url}; escalating Tier-0 -> Tier-1 (Lightpanda)"
+                    );
+                    self.active_tier = ActiveTier::Tier1;
+                    self.ensure_tier1().navigate(&final_url).await?
+                } else {
+                    self.active_tier = ActiveTier::Tier0;
+                    t0_snap
+                }
+            }
+        };
+        self.save_profile_if_enabled();
+        Ok(snap)
+    }
+
+    async fn snapshot(&self) -> Result<DomSnapshot> {
+        match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.snapshot().await,
+            ActiveTier::Tier1 => self
+                .tier1
+                .as_ref()
+                .ok_or(BrowserError::NoActivePage)?
+                .snapshot()
+                .await,
+        }
+    }
+
+    async fn click(&mut self, ref_id: &str) -> Result<DomSnapshot> {
+        let snap = match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.click(ref_id).await?,
+            ActiveTier::Tier1 => self.ensure_tier1().click(ref_id).await?,
+        };
+        self.save_profile_if_enabled();
+        Ok(snap)
+    }
+
+    async fn fill(&mut self, ref_id: &str, value: &str) -> Result<()> {
+        match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.fill(ref_id, value).await,
+            ActiveTier::Tier1 => self.ensure_tier1().fill(ref_id, value).await,
+        }
+    }
+
+    async fn fill_secret(
+        &mut self,
+        ref_id: &str,
+        secret_handle: &str,
+        broker: &SecretBroker,
+    ) -> Result<()> {
+        match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.fill_secret(ref_id, secret_handle, broker).await,
+            ActiveTier::Tier1 => {
+                self.ensure_tier1()
+                    .fill_secret(ref_id, secret_handle, broker)
+                    .await
+            }
+        }
+    }
+
+    async fn submit(&mut self, ref_id: Option<&str>) -> Result<DomSnapshot> {
+        let snap = match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.submit(ref_id).await?,
+            ActiveTier::Tier1 => self.ensure_tier1().submit(ref_id).await?,
+        };
+        self.save_profile_if_enabled();
+        Ok(snap)
+    }
+
+    async fn cookies(&self) -> Result<Vec<CookieInfo>> {
+        match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.cookies().await,
+            ActiveTier::Tier1 => {
+                if let Some(ref t1) = self.tier1 {
+                    t1.cookies().await
+                } else {
+                    Ok(self.session_jar.list_info())
+                }
+            }
+        }
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        self.save_profile_if_enabled();
+        let _ = self.tier0.close().await;
+        if let Some(ref mut t1) = self.tier1 {
+            let _ = t1.close().await;
+        }
+        Ok(())
+    }
+
+    fn current_url(&self) -> Option<&Url> {
+        match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.current_url(),
+            ActiveTier::Tier1 => self.tier1.as_ref().and_then(|t| t.current_url()),
+        }
+    }
+
+    fn current_origin(&self) -> Option<String> {
+        match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.current_origin(),
+            ActiveTier::Tier1 => self.tier1.as_ref().and_then(|t| t.current_origin()),
+        }
     }
 }
