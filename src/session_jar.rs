@@ -37,6 +37,8 @@ fn default_path() -> String {
 struct ProfilePayload {
     version: u32,
     cookies: Vec<StoredCookie>,
+    #[serde(default)]
+    user_agent: Option<String>,
 }
 
 /// Shared session cookie jar implementing `reqwest::cookie::CookieStore`
@@ -44,6 +46,7 @@ struct ProfilePayload {
 pub struct SessionJar {
     inner: Jar,
     cookies: RwLock<HashMap<(String, String, String), StoredCookie>>,
+    user_agent: RwLock<Option<String>>,
 }
 
 impl Default for SessionJar {
@@ -57,7 +60,19 @@ impl SessionJar {
         Self {
             inner: Jar::default(),
             cookies: RwLock::new(HashMap::new()),
+            user_agent: RwLock::new(None),
         }
+    }
+
+    pub fn user_agent(&self) -> Option<String> {
+        self.user_agent.read().unwrap().clone()
+    }
+
+    pub fn set_user_agent(&self, ua: Option<String>) {
+        let cleaned = ua
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self.user_agent.write().unwrap() = cleaned;
     }
 
     /// Return non-sensitive cookie metadata (name + domain only).
@@ -140,6 +155,7 @@ impl SessionJar {
         let payload = ProfilePayload {
             version: 1,
             cookies: self.export_cookies(),
+            user_agent: self.user_agent(),
         };
         let plaintext = Zeroizing::new(
             serde_json::to_vec(&payload)
@@ -194,6 +210,7 @@ impl SessionJar {
         }
 
         jar.import_cookies(payload.cookies);
+        jar.set_user_agent(payload.user_agent);
         Ok(jar)
     }
 }
@@ -248,6 +265,188 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
 pub fn profile_file_path(data_dir: &Path, profile_name: &str) -> Result<PathBuf> {
     validate_profile_name(profile_name)?;
     Ok(data_dir.join("profiles").join(format!("{profile_name}.enc")))
+}
+
+#[derive(Deserialize)]
+struct JsonCookieInput {
+    name: String,
+    value: String,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    secure: Option<bool>,
+    #[serde(default, alias = "httpOnly")]
+    http_only: Option<bool>,
+    #[serde(default, alias = "expirationDate")]
+    expires: Option<f64>,
+}
+
+/// Parse cookies from any of 3 formats:
+/// 1. JSON array of cookie objects (Cookie-Editor / EditThisCookie / CDP)
+/// 2. Netscape `cookies.txt` tab-separated lines
+/// 3. Raw `Cookie:` header string (e.g. `cf_clearance=abc; sid=123`)
+pub fn parse_cookies_input(raw: &str, origin: &str) -> Result<Vec<StoredCookie>> {
+    let parsed_origin = Url::parse(origin.trim()).map_err(|e| {
+        BrowserError::InvalidUrl(format!("invalid origin '{origin}': {e}"))
+    })?;
+    let default_domain = parsed_origin
+        .host_str()
+        .ok_or_else(|| BrowserError::InvalidUrl(format!("origin '{origin}' has no host")))?
+        .to_ascii_lowercase();
+    let default_secure = parsed_origin.scheme().eq_ignore_ascii_case("https");
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BrowserError::InvalidAction {
+            ref_id: "cookies".to_string(),
+            reason: "cookie input is empty".to_string(),
+        });
+    }
+
+    // Format 1: JSON array
+    if trimmed.starts_with('[') {
+        let items: Vec<JsonCookieInput> = serde_json::from_str(trimmed).map_err(|e| {
+            BrowserError::InvalidAction {
+                ref_id: "cookies".to_string(),
+                reason: format!("invalid JSON cookie array: {e}"),
+            }
+        })?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let name = item.name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let domain = item
+                .domain
+                .as_deref()
+                .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| default_domain.clone());
+            let path = item
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .unwrap_or("/")
+                .to_string();
+            out.push(StoredCookie {
+                name,
+                value: item.value,
+                domain,
+                path,
+                secure: item.secure.unwrap_or(default_secure),
+                http_only: item.http_only.unwrap_or(false),
+                expires: item.expires.filter(|&e| e > 0.0).map(|e| e as i64),
+            });
+        }
+        if out.is_empty() {
+            return Err(BrowserError::InvalidAction {
+                ref_id: "cookies".to_string(),
+                reason: "JSON cookie array contained no valid cookies".to_string(),
+            });
+        }
+        return Ok(out);
+    }
+
+    // Format 2: Netscape cookies.txt (7 tab-separated columns)
+    let looks_netscape = trimmed.lines().any(|line| {
+        let l = line.trim();
+        !l.is_empty()
+            && (!l.starts_with('#') || l.starts_with("#HttpOnly_"))
+            && l.split('\t').count() >= 7
+    });
+    if looks_netscape {
+        let mut out = Vec::new();
+        for line in trimmed.lines() {
+            let mut l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            let mut http_only = false;
+            if let Some(rest) = l.strip_prefix("#HttpOnly_") {
+                http_only = true;
+                l = rest;
+            } else if l.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = l.split('\t').collect();
+            if cols.len() < 7 {
+                continue;
+            }
+            let domain = cols[0].trim().trim_start_matches('.').to_ascii_lowercase();
+            let path = cols[2].trim();
+            let secure = cols[3].trim().eq_ignore_ascii_case("true");
+            let expires = cols[4].trim().parse::<i64>().ok().filter(|&e| e > 0);
+            let name = cols[5].trim();
+            let value = cols[6].trim();
+            if name.is_empty() {
+                continue;
+            }
+            out.push(StoredCookie {
+                name: name.to_string(),
+                value: value.to_string(),
+                domain: if domain.is_empty() {
+                    default_domain.clone()
+                } else {
+                    domain
+                },
+                path: if path.is_empty() {
+                    "/".to_string()
+                } else {
+                    path.to_string()
+                },
+                secure,
+                http_only,
+                expires,
+            });
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+
+    // Format 3: Raw `Cookie:` header string (optional leading `Cookie:` prefix)
+    let stripped = trimmed
+        .strip_prefix("Cookie:")
+        .or_else(|| trimmed.strip_prefix("cookie:"))
+        .unwrap_or(trimmed)
+        .trim();
+
+    let mut out = Vec::new();
+    for pair in stripped.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            let name = k.trim();
+            let value = v.trim();
+            if !name.is_empty() {
+                out.push(StoredCookie {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                    domain: default_domain.clone(),
+                    path: "/".to_string(),
+                    secure: default_secure,
+                    http_only: false,
+                    expires: None,
+                });
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(BrowserError::InvalidAction {
+            ref_id: "cookies".to_string(),
+            reason: "could not parse any cookies (expected Cookie header, JSON array, or cookies.txt)"
+                .to_string(),
+        });
+    }
+
+    Ok(out)
 }
 
 fn parse_set_cookie(raw: &str, default_host: &str) -> Option<StoredCookie> {

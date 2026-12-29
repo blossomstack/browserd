@@ -150,12 +150,16 @@ impl LightpandaBackend {
         }
 
         let profile: EffectiveDomainProfile = self.config.resolve_domain(&host);
+        let effective_ua = self
+            .session_jar
+            .user_agent()
+            .unwrap_or_else(|| profile.user_agent.clone());
 
         // User-Agent override
         let _ = self
             .cdp_call(
                 "Network.setUserAgentOverride",
-                json!({ "userAgent": profile.user_agent }),
+                json!({ "userAgent": effective_ua }),
             )
             .await;
 
@@ -609,6 +613,42 @@ impl BrowserBackend for LightpandaBackend {
     async fn cookies(&self) -> Result<Vec<CookieInfo>> {
         self.sync_cookies_from_cdp().await;
         Ok(self.session_jar.list_info())
+    }
+
+    async fn import_cookies(
+        &mut self,
+        cookies: Vec<StoredCookie>,
+        user_agent: Option<String>,
+    ) -> Result<usize> {
+        let count = cookies.len();
+        self.session_jar.import_cookies(cookies.clone());
+        if let Some(ref ua) = user_agent {
+            self.session_jar.set_user_agent(Some(ua.clone()));
+            if self.client.is_some() {
+                let _ = self
+                    .cdp_call("Network.setUserAgentOverride", json!({ "userAgent": ua }))
+                    .await;
+            }
+        }
+        if self.client.is_some() && !cookies.is_empty() {
+            let cdp_cookies: Vec<Value> = cookies
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "name": c.name,
+                        "value": c.value,
+                        "domain": c.domain,
+                        "path": c.path,
+                        "secure": c.secure,
+                        "httpOnly": c.http_only,
+                    })
+                })
+                .collect();
+            let _ = self
+                .cdp_call("Network.setCookies", json!({ "cookies": cdp_cookies }))
+                .await;
+        }
+        Ok(count)
     }
 
     async fn close(&mut self) -> Result<()> {

@@ -16,7 +16,7 @@ use crate::distiller::{distill_html, DomSnapshot, ElementKind};
 use crate::error::{BrowserError, Result};
 use crate::lightpanda::LightpandaBackend;
 use crate::secrets::{canonical_origin, SecretBroker};
-use crate::session_jar::SessionJar;
+use crate::session_jar::{SessionJar, StoredCookie};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CookieInfo {
@@ -42,9 +42,17 @@ pub trait BrowserBackend: Send + Sync {
     ) -> Result<()>;
     async fn submit(&mut self, ref_id: Option<&str>) -> Result<DomSnapshot>;
     async fn cookies(&self) -> Result<Vec<CookieInfo>>;
+    async fn import_cookies(
+        &mut self,
+        cookies: Vec<StoredCookie>,
+        user_agent: Option<String>,
+    ) -> Result<usize>;
     async fn close(&mut self) -> Result<()>;
     fn current_url(&self) -> Option<&Url>;
     fn current_origin(&self) -> Option<String>;
+    fn profile_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Tier-0 Native Rust HTTP + DOM + Cookie Jar backend.
@@ -101,9 +109,13 @@ impl Tier0HttpBackend {
     fn build_client_for_url(&self, url: &Url) -> Result<(Client, HeaderMap)> {
         let host = url.host_str().unwrap_or("");
         let profile: EffectiveDomainProfile = self.config.resolve_domain(host);
+        let effective_ua = self
+            .cookie_jar
+            .user_agent()
+            .unwrap_or_else(|| profile.user_agent.clone());
 
         let mut builder = Client::builder()
-            .user_agent(&profile.user_agent)
+            .user_agent(&effective_ua)
             .timeout(Duration::from_millis(profile.timeout_ms))
             .redirect(reqwest::redirect::Policy::limited(profile.max_redirects))
             .cookie_provider(Arc::clone(&self.cookie_jar));
@@ -428,6 +440,19 @@ impl BrowserBackend for Tier0HttpBackend {
         Ok(self.cookie_jar.list_info())
     }
 
+    async fn import_cookies(
+        &mut self,
+        cookies: Vec<StoredCookie>,
+        user_agent: Option<String>,
+    ) -> Result<usize> {
+        let count = cookies.len();
+        self.cookie_jar.import_cookies(cookies);
+        if user_agent.is_some() {
+            self.cookie_jar.set_user_agent(user_agent);
+        }
+        Ok(count)
+    }
+
     async fn close(&mut self) -> Result<()> {
         self.clear_field_state();
         self.current_html.clear();
@@ -689,6 +714,23 @@ impl BrowserBackend for HybridBackend {
         }
     }
 
+    async fn import_cookies(
+        &mut self,
+        cookies: Vec<StoredCookie>,
+        user_agent: Option<String>,
+    ) -> Result<usize> {
+        let count = cookies.len();
+        self.session_jar.import_cookies(cookies.clone());
+        if user_agent.is_some() {
+            self.session_jar.set_user_agent(user_agent.clone());
+        }
+        if let Some(ref mut t1) = self.tier1 {
+            let _ = t1.import_cookies(cookies, user_agent).await;
+        }
+        self.save_profile_if_enabled();
+        Ok(count)
+    }
+
     async fn close(&mut self) -> Result<()> {
         self.save_profile_if_enabled();
         let _ = self.tier0.close().await;
@@ -710,5 +752,9 @@ impl BrowserBackend for HybridBackend {
             ActiveTier::Tier0 => self.tier0.current_origin(),
             ActiveTier::Tier1 => self.tier1.as_ref().and_then(|t| t.current_origin()),
         }
+    }
+
+    fn profile_name(&self) -> Option<&str> {
+        self.profile.as_ref().map(|p| p.profile_name.as_str())
     }
 }

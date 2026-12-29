@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -18,11 +18,27 @@ use crate::backend::{BrowserBackend, HybridBackend};
 use crate::cdp::LightpandaProcessManager;
 use crate::config::{Config, EngineMode};
 use crate::error::{BrowserError, Result};
-use crate::secrets::{SecretBroker, SecretKind};
-use crate::session_jar::SessionJar;
+use crate::secrets::{canonical_origin_str, SecretBroker, SecretKind};
+use crate::session_jar::{parse_cookies_input, SessionJar};
 use crate::ui;
 
 pub type SharedBackend = Arc<Mutex<Box<dyn BrowserBackend>>>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffRecord {
+    pub id: String,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    pub url: String,
+    pub origin: String,
+    pub reason: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported_count: Option<usize>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
 
 struct SessionRecord {
     backend: SharedBackend,
@@ -35,6 +51,7 @@ pub struct AppState {
     pub secrets: Arc<SecretBroker>,
     pub lp_manager: Arc<LightpandaProcessManager>,
     sessions: Arc<RwLock<HashMap<String, SessionRecord>>>,
+    handoffs: Arc<RwLock<HashMap<String, HandoffRecord>>>,
     pub admin_token: Option<String>,
     profile_passphrase: Option<String>,
 }
@@ -55,6 +72,7 @@ impl AppState {
             secrets,
             lp_manager,
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            handoffs: Arc::new(RwLock::new(HashMap::new())),
             admin_token,
             profile_passphrase,
         }
@@ -198,6 +216,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/cookies", get(cookies_handler))
         .route("/secrets", get(list_secrets_handler))
         .route("/admin/secrets", post(admin_secrets_handler))
+        .route("/admin/cookies", post(admin_cookies_handler))
+        .route("/admin/handoffs", get(admin_handoffs_list_handler))
+        .route("/admin/handoffs/{id}", delete(admin_handoffs_delete_handler))
         .route("/admin/status", get(admin_status_handler))
         .route(
             "/mcp",
@@ -539,6 +560,163 @@ async fn admin_secrets_handler(
     }
 }
 
+#[derive(Deserialize)]
+struct AdminCookiesReq {
+    origin: String,
+    /// Accepts either a raw string (`Cookie:` header, Netscape `cookies.txt`, or JSON string)
+    /// OR a direct JSON array of cookie objects.
+    cookies: Value,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    user_agent: Option<String>,
+    #[serde(default)]
+    handoff_id: Option<String>,
+}
+
+async fn admin_cookies_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminCookiesReq>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+
+    let raw_cookies = match req.cookies {
+        Value::String(s) => s,
+        Value::Array(_) => req.cookies.to_string(),
+        _ => {
+            return scrubbed_error(
+                &state,
+                BrowserError::InvalidAction {
+                    ref_id: "cookies".to_string(),
+                    reason: "cookies must be a string or JSON array".to_string(),
+                },
+            );
+        }
+    };
+
+    let canonical_origin = match canonical_origin_str(&req.origin) {
+        Ok(o) => o,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+
+    let parsed = match parse_cookies_input(&raw_cookies, &canonical_origin) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let imported_count = parsed.len();
+
+    // If handoff_id is given, inherit its session_id/profile if caller didn't override them
+    let mut target_session_id = req.session_id.filter(|s| !s.trim().is_empty());
+    let mut target_profile = req.profile.filter(|s| !s.trim().is_empty());
+    if let Some(ref hid) = req.handoff_id {
+        if let Some(rec) = state.handoffs.read().await.get(hid).cloned() {
+            if target_session_id.is_none() {
+                target_session_id = Some(rec.session_id);
+            }
+            if target_profile.is_none() {
+                target_profile = rec.profile;
+            }
+        }
+    }
+
+    let ua = req
+        .user_agent
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // 1. Inject into live session if specified
+    if let Some(ref sid) = target_session_id {
+        let sess = match state.get_session(sid).await {
+            Ok(s) => s,
+            Err(e) => return scrubbed_error(&state, e),
+        };
+        let mut guard = sess.lock().await;
+        if let Err(e) = guard.import_cookies(parsed.clone(), ua.clone()).await {
+            return scrubbed_error(&state, e);
+        }
+    }
+
+    // 2. Persist into encrypted named profile if specified
+    if let Some(ref prof_name) = target_profile {
+        let Some(ref pass) = state.profile_passphrase else {
+            return scrubbed_error(
+                &state,
+                BrowserError::Config(
+                    "named encrypted profiles require vault_passphrase (or BROWSERD_VAULT_PASSPHRASE)"
+                        .to_string(),
+                ),
+            );
+        };
+        let jar = match SessionJar::load_profile(&state.config.server.data_dir, prof_name, pass) {
+            Ok(j) => j,
+            Err(e) => return scrubbed_error(&state, e),
+        };
+        jar.import_cookies(parsed);
+        if ua.is_some() {
+            jar.set_user_agent(ua);
+        }
+        if let Err(e) = jar.save_profile(&state.config.server.data_dir, prof_name, pass) {
+            return scrubbed_error(&state, e);
+        }
+    }
+
+    // 3. Mark pending handoff as completed if specified
+    if let Some(ref hid) = req.handoff_id {
+        let mut guard = state.handoffs.write().await;
+        if let Some(rec) = guard.get_mut(hid) {
+            rec.status = "completed".to_string();
+            rec.imported_count = Some(imported_count);
+            rec.updated_at = Utc::now();
+        }
+    }
+
+    // SECURITY: Never echo cookie values back!
+    let mut resp = json!({
+        "ok": true,
+        "imported_count": imported_count,
+    });
+    if let Some(p) = target_profile {
+        resp["profile"] = Value::String(p);
+    }
+    if let Some(s) = target_session_id {
+        resp["session_id"] = Value::String(s);
+    }
+    if let Some(h) = req.handoff_id {
+        resp["handoff_id"] = Value::String(h);
+    }
+    scrubbed_json(&state, StatusCode::OK, &resp)
+}
+
+async fn admin_handoffs_list_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+    let guard = state.handoffs.read().await;
+    let mut items: Vec<HandoffRecord> = guard.values().cloned().collect();
+    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    scrubbed_json(&state, StatusCode::OK, &json!({ "handoffs": items }))
+}
+
+async fn admin_handoffs_delete_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+    let deleted = state.handoffs.write().await.remove(&id).is_some();
+    scrubbed_json(&state, StatusCode::OK, &json!({ "deleted": deleted }))
+}
+
 // ============================================================================
 // MCP JSON-RPC 2.0 Server (HTTP `/mcp` + `--mcp-stdio`)
 // ============================================================================
@@ -785,6 +963,8 @@ async fn handle_mcp_tool_call(
             | "fill_secret"
             | "submit"
             | "secret_list"
+            | "request_cookie_handoff"
+            | "handoff_status"
     ) {
         return Err(JsonRpcError {
             code: -32602,
@@ -884,6 +1064,60 @@ async fn dispatch_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result
         "secret_list" => {
             let list = state.secrets.list_metadata();
             Ok(json!({ "secrets": list }))
+        }
+        "request_cookie_handoff" => {
+            let sid = req_str(args, "session_id")?;
+            let reason = req_str(args, "reason")?;
+            let sess = state.get_session(sid).await?;
+            let guard = sess.lock().await;
+            let url = guard
+                .current_url()
+                .map(|u| u.to_string())
+                .ok_or(BrowserError::NoActivePage)?;
+            let origin = guard
+                .current_origin()
+                .ok_or(BrowserError::NoActivePage)?;
+            let profile = guard.profile_name().map(str::to_string);
+            drop(guard);
+
+            let now = Utc::now();
+            let id = Uuid::new_v4().to_string();
+            let record = HandoffRecord {
+                id: id.clone(),
+                session_id: sid.to_string(),
+                profile: profile.clone(),
+                url: url.clone(),
+                origin: origin.clone(),
+                reason: reason.to_string(),
+                status: "pending".to_string(),
+                imported_count: None,
+                created_at: now,
+                updated_at: now,
+            };
+            state.handoffs.write().await.insert(id.clone(), record);
+
+            Ok(json!({
+                "handoff_id": id,
+                "ui_url": "/ui#handoff",
+                "origin": origin,
+                "url": url,
+                "profile": profile,
+                "message": "Human verification required. Ask the user to open /ui#handoff, complete verification in their own browser, and paste their cookies."
+            }))
+        }
+        "handoff_status" => {
+            let hid = req_str(args, "handoff_id")?;
+            let guard = state.handoffs.read().await;
+            let rec = guard
+                .get(hid)
+                .ok_or_else(|| BrowserError::ElementNotFound(format!("handoff '{hid}'")))?;
+            Ok(json!({
+                "id": rec.id,
+                "status": rec.status,
+                "origin": rec.origin,
+                "imported_count": rec.imported_count,
+                "updated_at": rec.updated_at,
+            }))
         }
         _ => unreachable!(),
     }
@@ -998,6 +1232,29 @@ fn mcp_tool_definitions() -> Value {
             "name": "secret_list",
             "description": "List available secret handles, kinds, allowed_origins, and expiries (never returns plaintext values).",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "request_cookie_handoff",
+            "description": "Pause for human verification (e.g. CAPTCHA/Turnstile) by recording a pending cookie handoff request in /ui#handoff for the user.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "reason": { "type": "string", "description": "Short explanation of why human verification is needed" }
+                },
+                "required": ["session_id", "reason"]
+            }
+        },
+        {
+            "name": "handoff_status",
+            "description": "Check whether a pending cookie handoff has been completed by the user (never returns cookie values).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handoff_id": { "type": "string" }
+                },
+                "required": ["handoff_id"]
+            }
         }
     ])
 }
