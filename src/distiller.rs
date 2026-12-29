@@ -71,6 +71,12 @@ pub struct FormInfo {
     pub hidden_fields: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeInfo {
+    pub kind: String,
+    pub indicator: String,
+}
+
 /// Compact semantic DOM snapshot returned to AI agents.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomSnapshot {
@@ -81,6 +87,10 @@ pub struct DomSnapshot {
     pub forms: Vec<FormInfo>,
     pub tree: String,
     pub text: String,
+    /// Present when a human-verification / CAPTCHA gate is detected on the page.
+    /// Pure detection only — agents must pause and request human cookie handoff.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub challenge_detected: Option<ChallengeInfo>,
 }
 
 /// Internal distillation output containing the public snapshot plus default HTML values
@@ -134,6 +144,7 @@ pub fn distill_html(
 
     let tree = format_action_tree(&ctx.elements);
     let text = collapse_lines(&ctx.text_chunks);
+    let challenge_detected = detect_challenge(html, &title, &text);
 
     let snapshot = DomSnapshot {
         url: url.to_string(),
@@ -143,6 +154,7 @@ pub fn distill_html(
         forms: ctx.forms,
         tree,
         text,
+        challenge_detected,
     };
 
     DistillOutput {
@@ -522,6 +534,68 @@ fn format_action_tree(elements: &[InteractiveElement]) -> String {
         lines.push(parts.join(" "));
     }
     lines.join("\n")
+}
+
+/// Detect common human-verification / CAPTCHA gates cleanly.
+/// Pure detection and reporting only — never attempts to solve, click, or bypass.
+pub fn detect_challenge(html: &str, title: &str, text: &str) -> Option<ChallengeInfo> {
+    let html_l = html.to_ascii_lowercase();
+    let title_l = title.trim().to_ascii_lowercase();
+    let text_l = text.to_ascii_lowercase();
+
+    if html_l.contains("cf-turnstile") || html_l.contains("challenges.cloudflare.com/turnstile") {
+        return Some(ChallengeInfo {
+            kind: "cloudflare_turnstile".to_string(),
+            indicator: "cf-turnstile".to_string(),
+        });
+    }
+    if html_l.contains("cdn-cgi/challenge-platform") || html_l.contains("_cf_chl_opt") {
+        return Some(ChallengeInfo {
+            kind: "cloudflare_challenge".to_string(),
+            indicator: "cdn-cgi/challenge-platform".to_string(),
+        });
+    }
+    if title_l == "just a moment..."
+        || title_l.contains("attention required! | cloudflare")
+        || text_l.contains("performing security verification")
+    {
+        return Some(ChallengeInfo {
+            kind: "cloudflare_challenge".to_string(),
+            indicator: format!("title:{}", title.trim()),
+        });
+    }
+    if html_l.contains("g-recaptcha")
+        || html_l.contains("google.com/recaptcha/api.js")
+        || html_l.contains("recaptcha.net/recaptcha")
+    {
+        return Some(ChallengeInfo {
+            kind: "recaptcha".to_string(),
+            indicator: "g-recaptcha".to_string(),
+        });
+    }
+    if html_l.contains("h-captcha") || html_l.contains("js.hcaptcha.com/1/api.js") {
+        return Some(ChallengeInfo {
+            kind: "hcaptcha".to_string(),
+            indicator: "h-captcha".to_string(),
+        });
+    }
+    if html_l.contains("altcha-widget") {
+        return Some(ChallengeInfo {
+            kind: "altcha".to_string(),
+            indicator: "altcha-widget".to_string(),
+        });
+    }
+    if text_l.contains("verify you are human")
+        || text_l.contains("confirm you are human")
+        || text_l.contains("checking your browser")
+    {
+        return Some(ChallengeInfo {
+            kind: "human_verification".to_string(),
+            indicator: "text:verify you are human".to_string(),
+        });
+    }
+
+    None
 }
 
 fn collapse_ws(s: &str) -> String {

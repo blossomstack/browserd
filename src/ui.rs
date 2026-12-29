@@ -115,6 +115,46 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     </div>
   </section>
 
+  <section class="card" id="handoff">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h2 style="margin:0">Cookie Handoff (Human Verification)</h2>
+      <span class="badge" id="handoffCount">0 pending</span>
+    </div>
+    <p style="margin:0 0 12px 0;font-size:0.84rem;color:var(--muted)">
+      When an agent hits a CAPTCHA or Cloudflare Turnstile, open the site in your own browser, complete verification, and paste your cookies (<span class="mono">Cookie:</span> header, Cookie-Editor JSON, or <span class="mono">cookies.txt</span>).
+    </p>
+    <div id="handoffsList" style="margin-bottom:14px"></div>
+    <form id="cookieForm">
+      <input id="ckHandoffId" type="hidden" />
+      <div class="row" style="margin-bottom:10px">
+        <div>
+          <label for="ckOrigin">Target Origin</label>
+          <input id="ckOrigin" required placeholder="https://example.com" />
+        </div>
+        <div>
+          <label for="ckProfile">Profile (optional, persisted encrypted)</label>
+          <input id="ckProfile" placeholder="e.g. default" />
+        </div>
+        <div>
+          <label for="ckSession">Live Session ID (optional)</label>
+          <input id="ckSession" placeholder="auto-filled from handoff" />
+        </div>
+      </div>
+      <div style="margin-bottom:10px">
+        <label for="ckUserAgent">Browser User-Agent (auto-filled from your browser — crucial for <span class="mono">cf_clearance</span>)</label>
+        <input id="ckUserAgent" placeholder="Mozilla/5.0 ..." />
+      </div>
+      <div style="margin-bottom:10px">
+        <label for="ckCookies">Cookies (<span class="mono">Cookie:</span> header, JSON array, or Netscape <span class="mono">cookies.txt</span>)</label>
+        <textarea id="ckCookies" rows="3" required placeholder="cf_clearance=...; session=...   OR   [{&quot;name&quot;:&quot;...&quot;,&quot;value&quot;:&quot;...&quot;}]"></textarea>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="secondary" id="ckClearBtn">Clear</button>
+        <button type="submit">Import Cookies</button>
+      </div>
+    </form>
+  </section>
+
   <section class="card">
     <h2>Add Origin-Bound Secret or TOTP</h2>
     <form id="addForm">
@@ -268,7 +308,122 @@ async function refreshAll() {
   } catch (e) {
     flash("Failed to load secrets list.", true);
   }
+  await refreshHandoffs();
 }
+
+async function refreshHandoffs() {
+  const container = $("handoffsList");
+  const badge = $("handoffCount");
+  const tok = getToken();
+  if (!tok) {
+    badge.textContent = "unlock to view";
+    container.innerHTML = '<div style="font-size:0.82rem;color:var(--muted)">Unlock with your admin token above to view pending agent handoffs and import cookies.</div>';
+    return;
+  }
+  try {
+    const resp = await fetch("/admin/handoffs", { headers: { Authorization: "Bearer " + tok } });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const pending = (data.handoffs || []).filter(h => h.status === "pending");
+    badge.textContent = pending.length + " pending";
+    badge.className = pending.length ? "badge warn" : "badge";
+    if (!pending.length) {
+      container.innerHTML = '<div style="font-size:0.82rem;color:var(--muted)">No pending agent handoff requests. You can still import cookies manually below.</div>';
+      return;
+    }
+    container.innerHTML = "";
+    for (const h of pending) {
+      const box = document.createElement("div");
+      box.style.cssText = "border:1px solid var(--warn);background:rgba(210,153,34,0.08);border-radius:6px;padding:10px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap";
+      const info = document.createElement("div");
+      const titleEl = document.createElement("div");
+      titleEl.style.fontWeight = "600";
+      titleEl.textContent = h.origin + " — " + h.reason;
+      const metaEl = document.createElement("div");
+      metaEl.style.cssText = "font-size:0.78rem;color:var(--muted)";
+      metaEl.className = "mono";
+      metaEl.textContent = "session=" + h.session_id.slice(0, 8) + (h.profile ? (" profile=" + h.profile) : "");
+      info.appendChild(titleEl);
+      info.appendChild(metaEl);
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex;gap:6px;align-items:center";
+      const openLink = document.createElement("a");
+      openLink.href = h.url;
+      openLink.target = "_blank";
+      openLink.rel = "noopener noreferrer";
+      openLink.textContent = "Open Site";
+      openLink.style.cssText = "padding:5px 10px;border-radius:6px;border:1px solid var(--accent);color:var(--accent);text-decoration:none;font-size:0.82rem";
+
+      const fulfillBtn = document.createElement("button");
+      fulfillBtn.type = "button";
+      fulfillBtn.textContent = "Fulfill";
+      fulfillBtn.style.padding = "5px 10px";
+      fulfillBtn.addEventListener("click", () => {
+        $("ckHandoffId").value = h.id;
+        $("ckOrigin").value = h.origin;
+        $("ckProfile").value = h.profile || "";
+        $("ckSession").value = h.session_id || "";
+        $("ckUserAgent").value = navigator.userAgent || "";
+        $("ckCookies").focus();
+      });
+
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "danger";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.addEventListener("click", async () => {
+        await fetch("/admin/handoffs/" + encodeURIComponent(h.id), {
+          method: "DELETE",
+          headers: { Authorization: "Bearer " + tok }
+        });
+        refreshHandoffs();
+      });
+
+      actions.appendChild(openLink);
+      actions.appendChild(fulfillBtn);
+      actions.appendChild(dismissBtn);
+      box.appendChild(info);
+      box.appendChild(actions);
+      container.appendChild(box);
+    }
+  } catch (_) {}
+}
+
+$("ckUserAgent").value = navigator.userAgent || "";
+$("ckClearBtn").addEventListener("click", () => {
+  $("ckHandoffId").value = "";
+  $("ckOrigin").value = "";
+  $("ckProfile").value = "";
+  $("ckSession").value = "";
+  $("ckCookies").value = "";
+  $("ckUserAgent").value = navigator.userAgent || "";
+});
+
+$("cookieForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const tok = getToken();
+  if (!tok) { flash("Unlock with admin token first.", true); return; }
+  const payload = {
+    origin: $("ckOrigin").value.trim(),
+    cookies: $("ckCookies").value.trim(),
+    profile: $("ckProfile").value.trim() || null,
+    session_id: $("ckSession").value.trim() || null,
+    user_agent: $("ckUserAgent").value.trim() || null,
+    handoff_id: $("ckHandoffId").value.trim() || null,
+  };
+  const resp = await fetch("/admin/cookies", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + tok },
+    body: JSON.stringify(payload)
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) { flash(data.error || "Cookie import failed", true); return; }
+  $("ckCookies").value = "";
+  $("ckHandoffId").value = "";
+  flash("Imported " + data.imported_count + " cookie(s) cleanly (values never echoed).", false);
+  refreshHandoffs();
+});
 
 async function deleteSecret(handle) {
   const tok = getToken();
