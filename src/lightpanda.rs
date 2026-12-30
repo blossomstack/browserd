@@ -28,6 +28,7 @@ pub struct LightpandaBackend {
     cdp_session_id: Option<String>,
     current_url: Option<Url>,
     current_snapshot: Option<DomSnapshot>,
+    filled_values: HashMap<String, String>,
     secret_filled_refs: HashSet<String>,
     configured_host: Option<String>,
     closed: bool,
@@ -47,6 +48,7 @@ impl LightpandaBackend {
             cdp_session_id: None,
             current_url: None,
             current_snapshot: None,
+            filled_values: HashMap::new(),
             secret_filled_refs: HashSet::new(),
             configured_host: None,
             closed: false,
@@ -300,11 +302,48 @@ impl LightpandaBackend {
             .to_string())
     }
 
+    /// Read live non-secret `.value` properties from interactive DOM elements over CDP.
+    /// SECURITY: `type="password"` inputs are skipped inside JS so password values are never
+    /// transmitted back over CDP; `secret_filled_refs` are also excluded before distillation.
+    async fn fetch_live_input_values(&self) -> HashMap<String, String> {
+        let mut values = self.filled_values.clone();
+        let js = format!(
+            r#"(function() {{
+                const els = document.querySelectorAll({selector:?});
+                const out = {{}};
+                for (let i = 0; i < els.length; i++) {{
+                    const el = els[i];
+                    const tag = (el.tagName || "").toLowerCase();
+                    if (tag !== "input" && tag !== "textarea" && tag !== "select") continue;
+                    if (tag === "input" && (el.type || "").toLowerCase() === "password") continue;
+                    if (typeof el.value === "string" && el.value.length > 0) {{
+                        out["@" + (i + 1)] = el.value;
+                    }}
+                }}
+                return JSON.stringify(out);
+            }})()"#,
+            selector = INTERACTIVE_SELECTOR
+        );
+        if let Ok(raw) = self.eval_string(&js).await {
+            if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                for (k, v) in map {
+                    if !self.secret_filled_refs.contains(&k) {
+                        values.insert(k, v);
+                    }
+                }
+            }
+        }
+        for secret_ref in &self.secret_filled_refs {
+            values.remove(secret_ref);
+        }
+        values
+    }
+
     async fn refresh_live_snapshot(&mut self) -> Result<DomSnapshot> {
         if let Ok(href) = self.eval_string("window.location.href").await {
             if let Ok(parsed) = Url::parse(&href) {
                 if self.current_url.as_ref() != Some(&parsed) {
-                    // Page URL changed: reset secret-filled tracking for the new document
+                    self.filled_values.clear();
                     self.secret_filled_refs.clear();
                     self.current_url = Some(parsed);
                 }
@@ -312,7 +351,8 @@ impl LightpandaBackend {
         }
         let url = self.current_url.clone().ok_or(BrowserError::NoActivePage)?;
         let html = self.fetch_html().await?;
-        let distilled = distill_html(&url, &html, &HashMap::new(), &self.secret_filled_refs);
+        let live_values = self.fetch_live_input_values().await;
+        let distilled = distill_html(&url, &html, &live_values, &self.secret_filled_refs);
         self.current_snapshot = Some(distilled.snapshot.clone());
         Ok(distilled.snapshot)
     }
@@ -416,6 +456,7 @@ impl BrowserBackend for LightpandaBackend {
         };
 
         self.apply_domain_hooks(&target).await?;
+        self.filled_values.clear();
         self.secret_filled_refs.clear();
 
         let mut events = self
@@ -436,7 +477,8 @@ impl BrowserBackend for LightpandaBackend {
         if let Some(ref url) = self.current_url {
             if self.client.is_some() {
                 let html = self.fetch_html().await?;
-                let distilled = distill_html(url, &html, &HashMap::new(), &self.secret_filled_refs);
+                let live_values = self.fetch_live_input_values().await;
+                let distilled = distill_html(url, &html, &live_values, &self.secret_filled_refs);
                 return Ok(distilled.snapshot);
             }
         }
@@ -490,7 +532,14 @@ impl BrowserBackend for LightpandaBackend {
             });
         }
 
+        let is_password = el.is_password();
         self.inject_value_via_cdp(ref_id, value).await?;
+        if is_password {
+            self.filled_values.remove(ref_id);
+        } else {
+            self.filled_values
+                .insert(ref_id.to_string(), value.to_string());
+        }
         self.secret_filled_refs.remove(ref_id);
         let _ = self.refresh_live_snapshot().await;
         Ok(())
@@ -551,6 +600,7 @@ impl BrowserBackend for LightpandaBackend {
         )?;
 
         self.inject_value_via_cdp(ref_id, secret.expose()).await?;
+        self.filled_values.remove(ref_id);
         self.secret_filled_refs.insert(ref_id.to_string());
         let _ = self.refresh_live_snapshot().await;
         Ok(())
@@ -654,6 +704,7 @@ impl BrowserBackend for LightpandaBackend {
             client.close().await;
             self.lp_manager.release_session().await;
         }
+        self.filled_values.clear();
         self.secret_filled_refs.clear();
         self.current_snapshot = None;
         self.current_url = None;
