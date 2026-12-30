@@ -195,12 +195,13 @@ impl AppState {
         requested: Option<EngineMode>,
         action: &str,
     ) -> Result<(Option<EngineMode>, SessionEnginePolicy)> {
+        let (allow_http, allow_lightpanda) = client.concrete_engine_permissions();
         let policy = SessionEnginePolicy {
             client_name: client.name.clone(),
             profile: profile.map(str::to_string),
             mode: self.mcp_auth.mode(),
-            allow_http: client.allows_engine(EngineMode::Http),
-            allow_lightpanda: client.allows_engine(EngineMode::Lightpanda),
+            allow_http,
+            allow_lightpanda,
         };
 
         let resolved = match requested {
