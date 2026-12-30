@@ -409,3 +409,147 @@ async fn end_to_end_challenge_handoff_cookie_import_and_profile_ua_persistence()
         .unwrap()
         .contains("Welcome past the challenge!"));
 }
+
+#[tokio::test]
+async fn pending_handoffs_survive_restart_without_storing_cookies() {
+    let site_app = Router::new().route(
+        "/gated",
+        get(|| async {
+            Html(r#"<html><head><title>Just a moment...</title></head><body><div class="cf-turnstile"></div></body></html>"#)
+        }),
+    );
+    let site_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site_origin = format!("http://{}", site_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(site_listener, site_app).await.unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.defaults.engine = EngineMode::Http;
+
+    let client = reqwest::Client::new();
+
+    // Instance 1: create session + request handoff -> persists to <data_dir>/handoffs.json
+    let handoff_id = {
+        let state1 = AppState::new(
+            Arc::new(cfg.clone()),
+            Arc::new(SecretBroker::new_in_memory()),
+            Some(ADMIN_TOKEN.to_string()),
+        )
+        .with_profile_passphrase(Some("redeploy-pass".to_string()));
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let d1 = format!("http://{}", l1.local_addr().unwrap());
+        let srv1 = tokio::spawn(async move {
+            axum::serve(l1, build_router(state1)).await.unwrap();
+        });
+
+        let s: Value = client
+            .post(format!("{d1}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "session_create", "arguments": { "profile": "redeploy_prof" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = s["result"]["structuredContent"]["session_id"]
+            .as_str()
+            .unwrap();
+
+        let _ = client
+            .post(format!("{d1}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "navigate", "arguments": { "session_id": sid, "url": format!("{site_origin}/gated") } }
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let ho: Value = client
+            .post(format!("{d1}/mcp"))
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "request_cookie_handoff", "arguments": { "session_id": sid, "reason": "Turnstile" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        srv1.abort();
+        ho["result"]["structuredContent"]["handoff_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let handoffs_path = dir.path().join("handoffs.json");
+    assert!(handoffs_path.exists());
+
+    // Instance 2 (simulated redeploy): handoff is reloaded from disk and can be fulfilled!
+    let state2 = AppState::new(
+        Arc::new(cfg.clone()),
+        Arc::new(SecretBroker::new_in_memory()),
+        Some(ADMIN_TOKEN.to_string()),
+    )
+    .with_profile_passphrase(Some("redeploy-pass".to_string()));
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d2 = format!("http://{}", l2.local_addr().unwrap());
+    let srv2 = tokio::spawn(async move {
+        axum::serve(l2, build_router(state2)).await.unwrap();
+    });
+
+    let list: Value = client
+        .get(format!("{d2}/admin/handoffs"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["handoffs"][0]["id"], handoff_id);
+    assert_eq!(list["handoffs"][0]["status"], "pending");
+
+    // Fulfill after restart (old in-memory session is gone; persists into redeploy_prof)
+    let fulfill = client
+        .post(format!("{d2}/admin/cookies"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "origin": site_origin,
+            "cookies": format!("cf_clearance={CLEARANCE_VALUE}"),
+            "handoff_id": handoff_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fulfill.status(), StatusCode::OK);
+
+    // handoffs.json MUST NEVER contain cookie values
+    let persisted_raw = std::fs::read_to_string(&handoffs_path).unwrap();
+    assert!(!persisted_raw.contains(CLEARANCE_VALUE));
+    assert!(persisted_raw.contains("completed"));
+
+    // MCP handoff_status reflects completed
+    let st: Value = client
+        .post(format!("{d2}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "handoff_status", "arguments": { "handoff_id": handoff_id } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["result"]["structuredContent"]["status"], "completed");
+    srv2.abort();
+}

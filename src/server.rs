@@ -79,15 +79,22 @@ impl AppState {
             .encryption_passphrase()
             .map(str::to_string)
             .or_else(|| config.server.vault_passphrase.clone());
+        let loaded_handoffs = load_handoffs_from_disk(&config.server.data_dir);
         Self {
             config,
             secrets,
             lp_manager,
             mcp_auth,
             sessions: Arc::new(RwLock::new(HashMap::new())),
-            handoffs: Arc::new(RwLock::new(HashMap::new())),
+            handoffs: Arc::new(RwLock::new(loaded_handoffs)),
             admin_token,
             profile_passphrase,
+        }
+    }
+
+    fn persist_handoffs(&self, map: &HashMap<String, HandoffRecord>) {
+        if let Err(e) = save_handoffs_to_disk(&self.config.server.data_dir, map) {
+            tracing::warn!("failed to persist handoffs.json: {e}");
         }
     }
 
@@ -826,6 +833,7 @@ async fn admin_cookies_handler(
 
     // If handoff_id is given, inherit its session_id/profile if caller didn't override them
     let mut target_session_id = req.session_id.filter(|s| !s.trim().is_empty());
+    let explicit_session_id = target_session_id.is_some();
     let mut target_profile = req.profile.filter(|s| !s.trim().is_empty());
     if let Some(ref hid) = req.handoff_id {
         if let Some(rec) = state.handoffs.read().await.get(hid).cloned() {
@@ -843,15 +851,25 @@ async fn admin_cookies_handler(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // 1. Inject into live session if specified
+    // 1. Inject into live session if specified (gracefully skip if inherited from a persisted
+    //    handoff whose in-memory session expired across a restart, provided a profile is set).
     if let Some(ref sid) = target_session_id {
-        let sess = match state.get_session(sid).await {
-            Ok(s) => s,
+        match state.get_session(sid).await {
+            Ok(sess) => {
+                let mut guard = sess.lock().await;
+                if let Err(e) = guard.import_cookies(parsed.clone(), ua.clone()).await {
+                    return scrubbed_error(&state, e);
+                }
+            }
+            Err(BrowserError::SessionNotFound(_))
+                if !explicit_session_id && target_profile.is_some() =>
+            {
+                tracing::info!(
+                    session_id = %sid,
+                    "persisted handoff session no longer in memory after restart; persisting to profile only"
+                );
+            }
             Err(e) => return scrubbed_error(&state, e),
-        };
-        let mut guard = sess.lock().await;
-        if let Err(e) = guard.import_cookies(parsed.clone(), ua.clone()).await {
-            return scrubbed_error(&state, e);
         }
     }
 
@@ -887,6 +905,7 @@ async fn admin_cookies_handler(
             rec.imported_count = Some(imported_count);
             rec.updated_at = Utc::now();
         }
+        state.persist_handoffs(&guard);
     }
 
     // SECURITY: Never echo cookie values back!
@@ -927,8 +946,69 @@ async fn admin_handoffs_delete_handler(
     if let Err(e) = verify_admin_auth(&state, &headers) {
         return scrubbed_error(&state, e);
     }
-    let deleted = state.handoffs.write().await.remove(&id).is_some();
+    let deleted = {
+        let mut guard = state.handoffs.write().await;
+        let removed = guard.remove(&id).is_some();
+        if removed {
+            state.persist_handoffs(&guard);
+        }
+        removed
+    };
     scrubbed_json(&state, StatusCode::OK, &json!({ "deleted": deleted }))
+}
+
+fn handoffs_file_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("handoffs.json")
+}
+
+fn load_handoffs_from_disk(data_dir: &std::path::Path) -> HashMap<String, HandoffRecord> {
+    let path = handoffs_file_path(data_dir);
+    if !path.exists() {
+        return HashMap::new();
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("failed to read {}: {e}", path.display());
+            return HashMap::new();
+        }
+    };
+    match serde_json::from_str::<Vec<HandoffRecord>>(&raw) {
+        Ok(list) => list.into_iter().map(|r| (r.id.clone(), r)).collect(),
+        Err(e) => {
+            tracing::warn!("failed to parse {}: {e}", path.display());
+            HashMap::new()
+        }
+    }
+}
+
+/// Atomically persist handoff metadata (NEVER cookie values) to `<data_dir>/handoffs.json`.
+fn save_handoffs_to_disk(
+    data_dir: &std::path::Path,
+    map: &HashMap<String, HandoffRecord>,
+) -> Result<()> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| BrowserError::Internal(format!("create data_dir failed: {e}")))?;
+
+    let mut list: Vec<&HandoffRecord> = map.values().collect();
+    list.sort_by_key(|h| std::cmp::Reverse(h.created_at));
+    let encoded = serde_json::to_vec_pretty(&list)
+        .map_err(|e| BrowserError::Internal(format!("serialize handoffs failed: {e}")))?;
+
+    let path = handoffs_file_path(data_dir);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, encoded)
+        .map_err(|e| BrowserError::Internal(format!("write handoffs temp file failed: {e}")))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| BrowserError::Internal(format!("atomic rename handoffs.json failed: {e}")))?;
+    Ok(())
 }
 
 // ============================================================================
@@ -1400,7 +1480,11 @@ async fn dispatch_mcp_tool(
                 created_at: now,
                 updated_at: now,
             };
-            state.handoffs.write().await.insert(id.clone(), record);
+            {
+                let mut guard = state.handoffs.write().await;
+                guard.insert(id.clone(), record);
+                state.persist_handoffs(&guard);
+            }
 
             Ok(json!({
                 "handoff_id": id,
