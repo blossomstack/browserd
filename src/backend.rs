@@ -612,11 +612,7 @@ pub fn looks_like_spa_shell(html: &str, snap: &DomSnapshot) -> bool {
         || lower.contains(r#"id='app'"#)
         || lower.contains(r#"id="__next""#)
         || lower.contains(r#"id="__nuxt""#);
-    if has_mount_point && lower.contains("<script") && visible_len < 80 {
-        return true;
-    }
-
-    false
+    has_mount_point && lower.contains("<script") && visible_len < 80
 }
 
 #[async_trait]
