@@ -991,7 +991,7 @@ fn save_handoffs_to_disk(
         .map_err(|e| BrowserError::Internal(format!("create data_dir failed: {e}")))?;
 
     let mut list: Vec<&HandoffRecord> = map.values().collect();
-    list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    list.sort_by_key(|h| std::cmp::Reverse(h.created_at));
     let encoded = serde_json::to_vec_pretty(&list)
         .map_err(|e| BrowserError::Internal(format!("serialize handoffs failed: {e}")))?;
 
