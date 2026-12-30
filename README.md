@@ -96,7 +96,43 @@ browserd secret delete --url http://homelab2.local:8420 --handle gh_pass
 
 # Print scannable pairing QR code & URI for BrowserdKey iOS app
 browserd pair-url --url http://192.168.68.52:8420
+
+# Generate a per-client /mcp bearer token and its SHA-256 hash + config snippets
+browserd token-gen --name marketing --profile blossomstack-marketing
 ```
+
+### `/mcp` Per-Client Authentication & Profile Allowlists
+
+`/mcp` supports per-client bearer tokens with profile allowlists and a three-state rollout switch (`mode = "off" | "log" | "enforce"`, or env `BROWSERD_MCP_AUTH`):
+- **`off`**: No auth check on `/mcp` (local dev default).
+- **`log`**: Validates bearer tokens and profile allowlists, logs violations (`client` and `profile` only — **never** tokens) as warnings, and allows requests through for zero-downtime rollout.
+- **`enforce`**: Rejects unauthenticated `/mcp` requests with **`401 Unauthorized`** and denies any profile, session, cookie handoff, or secret outside the client's `allowed_profiles` with **`403 Forbidden`**.
+
+Tokens are stored only as SHA-256 hashes (`sha256:<64-hex>`) and compared in constant time. Configure clients either in `config.toml`:
+
+```toml
+[mcp]
+mode = "log" # switch to "enforce" after all callers send tokens
+
+[[mcp.clients]]
+name = "marketing"
+token_sha256 = "sha256:<64-hex-from-token-gen>"
+allowed_profiles = ["blossomstack-marketing"]
+
+[[mcp.clients]]
+name = "admin"
+token_sha256 = "sha256:<64-hex-from-token-gen>"
+allowed_profiles = ["*"]
+```
+
+or via environment variables (ideal for `/stack-env/browserd.env`):
+
+```bash
+BROWSERD_MCP_AUTH=log
+BROWSERD_MCP_CLIENTS='[{"name":"marketing","token_sha256":"sha256:...","allowed_profiles":["blossomstack-marketing"]}]'
+```
+
+The existing `/admin/*` endpoints continue to use `BROWSERD_ADMIN_TOKEN`.
 
 ### BrowserdKey iOS Companion App & Mobile Chrome Share Extension (`ios/`)
 

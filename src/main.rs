@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use browserd::config::Config;
+use browserd::auth::generate_bearer_token;
+use browserd::config::{Config, McpAuthMode, McpClientConfig};
 use browserd::secrets::{SecretBroker, SecretKind};
 use browserd::server::{build_router, run_mcp_stdio, spawn_idle_reaper, AppState};
 
@@ -39,6 +40,14 @@ struct Cli {
     /// Passphrase for encrypted secret vault & named session profiles
     #[arg(long, env = "BROWSERD_VAULT_PASSPHRASE")]
     vault_passphrase: Option<String>,
+
+    /// `/mcp` auth mode override: off | log | enforce
+    #[arg(long, env = "BROWSERD_MCP_AUTH")]
+    mcp_auth: Option<String>,
+
+    /// JSON array of MCP client configs (`[{"name":...,"token_sha256":...,"allowed_profiles":[...]}]`)
+    #[arg(long, env = "BROWSERD_MCP_CLIENTS")]
+    mcp_clients: Option<String>,
 
     /// Run MCP JSON-RPC 2.0 server over stdin/stdout instead of HTTP
     #[arg(long)]
@@ -73,6 +82,16 @@ enum Commands {
         /// Admin bearer token (or set BROWSERD_ADMIN_TOKEN)
         #[arg(long, env = "BROWSERD_ADMIN_TOKEN")]
         token: Option<String>,
+    },
+    /// Generate a random `/mcp` client bearer token and its SHA-256 hash + config snippets
+    TokenGen {
+        /// Logical client name (e.g. "marketing", "admin")
+        #[arg(long)]
+        name: String,
+
+        /// Allowed profile name (repeatable; use "*" for unrestricted)
+        #[arg(long = "profile", default_value = "*")]
+        profiles: Vec<String>,
     },
 }
 
@@ -122,6 +141,10 @@ enum SecretCommands {
         #[arg(long)]
         ephemeral: bool,
 
+        /// Optional profile scope for MCP client allowlists
+        #[arg(long)]
+        profile: Option<String>,
+
         /// Admin bearer token (or set BROWSERD_ADMIN_TOKEN)
         #[arg(long, env = "BROWSERD_ADMIN_TOKEN")]
         token: Option<String>,
@@ -169,6 +192,28 @@ fn parse_ttl_secs(raw: &str) -> anyhow::Result<Option<i64>> {
 async fn run_cli_command(cmd: Commands) -> anyhow::Result<()> {
     let client = reqwest::Client::new();
     match cmd {
+        Commands::TokenGen { name, profiles } => {
+            let (token, hash) = generate_bearer_token();
+            let env_entry = json!([{
+                "name": name,
+                "token_sha256": hash,
+                "allowed_profiles": profiles,
+            }]);
+            println!("Plaintext token (give to client; NEVER commit to git):\n  {token}\n");
+            println!("SHA-256 hash (safe for config.toml / env):\n  {hash}\n");
+            println!("config.toml snippet:");
+            println!("  [mcp]");
+            println!("  mode = \"log\"  # switch to \"enforce\" after all callers send tokens\n");
+            println!("  [[mcp.clients]]");
+            println!("  name = \"{name}\"");
+            println!("  token_sha256 = \"{hash}\"");
+            println!("  allowed_profiles = {profiles:?}\n");
+            println!("BROWSERD_MCP_CLIENTS env snippet:");
+            println!(
+                "  BROWSERD_MCP_CLIENTS='{}'",
+                serde_json::to_string(&env_entry)?
+            );
+        }
         Commands::PairUrl { url, token } => {
             let token = token.ok_or_else(|| {
                 anyhow::anyhow!("missing admin token: pass --token or set BROWSERD_ADMIN_TOKEN")
@@ -207,6 +252,7 @@ async fn run_cli_command(cmd: Commands) -> anyhow::Result<()> {
                 value,
                 ttl,
                 ephemeral,
+                profile,
                 token,
             } => {
                 let token = token.ok_or_else(|| {
@@ -241,6 +287,7 @@ async fn run_cli_command(cmd: Commands) -> anyhow::Result<()> {
                         "allowed_origins": origins,
                         "ttl_secs": ttl_secs,
                         "ephemeral": ephemeral,
+                        "profile": profile,
                     }))
                     .send()
                     .await?;
@@ -303,7 +350,23 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let cfg = Config::load_optional(cli.config.as_deref())?;
+    let mut cfg = Config::load_optional(cli.config.as_deref())?;
+    if let Some(ref mode_raw) = cli.mcp_auth {
+        cfg.mcp.mode = match mode_raw.trim().to_ascii_lowercase().as_str() {
+            "off" => McpAuthMode::Off,
+            "log" => McpAuthMode::Log,
+            "enforce" => McpAuthMode::Enforce,
+            other => anyhow::bail!("invalid BROWSERD_MCP_AUTH '{other}': expected off|log|enforce"),
+        };
+    }
+    if let Some(ref clients_raw) = cli.mcp_clients {
+        let trimmed = clients_raw.trim();
+        if !trimmed.is_empty() {
+            let parsed: Vec<McpClientConfig> = serde_json::from_str(trimmed)
+                .map_err(|e| anyhow::anyhow!("invalid BROWSERD_MCP_CLIENTS JSON: {e}"))?;
+            cfg.mcp.clients = parsed;
+        }
+    }
     let bind_addr = cli.bind.unwrap_or_else(|| cfg.server.bind.clone());
     let admin_token = cli.admin_token.or_else(|| cfg.server.admin_token.clone());
     let vault_path = cli.vault_path.or_else(|| cfg.server.vault_path.clone());

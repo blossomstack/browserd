@@ -38,6 +38,8 @@ pub struct SecretMetadata {
     pub allowed_origins: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 /// Wrapper for resolved secret plaintext that zeroizes on drop and never logs its value.
@@ -68,6 +70,8 @@ struct SecretEntry {
     expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
     ephemeral: bool,
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 impl Drop for SecretEntry {
@@ -84,6 +88,7 @@ impl SecretEntry {
             allowed_origins: self.allowed_origins.clone(),
             expires_at: self.expires_at,
             ephemeral: self.ephemeral,
+            profile: self.profile.clone(),
         }
     }
 
@@ -164,6 +169,29 @@ impl SecretBroker {
         expires_at: Option<DateTime<Utc>>,
         ephemeral: bool,
     ) -> Result<SecretMetadata> {
+        self.put_secret_for_profile(
+            handle,
+            kind,
+            value,
+            allowed_origins,
+            expires_at,
+            ephemeral,
+            None,
+        )
+    }
+
+    /// Add or update a secret entry optionally scoped to a named profile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_secret_for_profile(
+        &self,
+        handle: String,
+        kind: SecretKind,
+        value: String,
+        allowed_origins: Vec<String>,
+        expires_at: Option<DateTime<Utc>>,
+        ephemeral: bool,
+        profile: Option<String>,
+    ) -> Result<SecretMetadata> {
         let handle = normalize_handle(&handle).0.to_string();
         if handle.is_empty() {
             return Err(BrowserError::SecurityViolation(
@@ -198,6 +226,10 @@ impl SecretBroker {
             value
         };
 
+        let clean_profile = profile
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+
         let entry = SecretEntry {
             handle: handle.clone(),
             kind,
@@ -205,6 +237,7 @@ impl SecretBroker {
             allowed_origins: canonical_origins,
             expires_at,
             ephemeral,
+            profile: clean_profile,
         };
         let meta = entry.metadata();
 
@@ -228,6 +261,16 @@ impl SecretBroker {
             self.persist_locked(&guard)?;
         }
         Ok(removed)
+    }
+
+    /// Look up non-sensitive metadata for a single handle (normalizing `$secret:` / `$totp:` prefixes).
+    pub fn get_metadata(&self, handle: &str) -> Option<SecretMetadata> {
+        let (norm, _) = normalize_handle(handle);
+        let guard = self.entries.read().unwrap();
+        guard
+            .get(norm)
+            .filter(|e| !e.is_expired())
+            .map(SecretEntry::metadata)
     }
 
     /// List non-sensitive metadata for all non-expired secrets.

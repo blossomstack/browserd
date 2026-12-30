@@ -5,9 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{BrowserError, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[derive(Default)]
 pub enum EngineMode {
     #[default]
     Auto,
@@ -17,14 +16,54 @@ pub enum EngineMode {
     Lightpanda,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-#[derive(Default)]
 pub struct Config {
     pub server: ServerConfig,
+    pub mcp: McpConfig,
     pub lightpanda: LightpandaConfig,
     pub defaults: DefaultsConfig,
     pub domains: HashMap<String, DomainProfile>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpAuthMode {
+    #[default]
+    Off,
+    Log,
+    Enforce,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// `/mcp` authentication mode:
+    /// - `"off"` (default when no clients configured): no auth check on `/mcp`.
+    /// - `"log"`: evaluate tokens & profile allowlists, log violations (client & profile only, never tokens), and allow requests through for safe rollout.
+    /// - `"enforce"`: reject unauthenticated `/mcp` with 401 and disallowed profiles/resources with 403.
+    #[serde(alias = "mcp_auth")]
+    pub mode: McpAuthMode,
+    /// Per-client hashed bearer tokens and profile allowlists.
+    /// Can also be supplied via `BROWSERD_MCP_CLIENTS` env var (JSON array).
+    pub clients: Vec<McpClientConfig>,
+}
+
+impl McpConfig {
+    pub fn effective_mode(&self) -> McpAuthMode {
+        self.mode
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpClientConfig {
+    /// Logical client name (e.g. "marketing", "admin").
+    pub name: String,
+    /// Hex-encoded SHA-256 hash of the client's bearer token (optional "sha256:" prefix).
+    pub token_sha256: String,
+    /// Allowed named profiles for this client. Use ["*"] for unrestricted access.
+    #[serde(default)]
+    pub allowed_profiles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
