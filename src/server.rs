@@ -2,14 +2,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
+use axum::extract::ConnectInfo;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
@@ -370,13 +372,31 @@ struct CreateSessionReq {
 
 async fn create_session_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     req: Option<Json<CreateSessionReq>>,
 ) -> Response {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
     let (profile, engine) = match req {
         Some(Json(r)) => (r.profile, r.engine),
         None => (None, None),
     };
-    match state.create_session_with_options(profile, engine).await {
+    if let Err(e) = state.mcp_auth.enforce_or_log(
+        &client,
+        profile.as_deref(),
+        "rest_session_create",
+        client.check_profile(profile.as_deref()),
+    ) {
+        return scrubbed_error(&state, e);
+    }
+    let owner = (state.mcp_auth.mode() != McpAuthMode::Off).then(|| client.name.clone());
+    match state
+        .create_session_for_client(profile, engine, owner)
+        .await
+    {
         Ok(session_id) => scrubbed_json(
             &state,
             StatusCode::CREATED,
@@ -386,8 +406,17 @@ async fn create_session_handler(
     }
 }
 
-async fn close_session_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.close_session(&id).await {
+async fn close_session_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<String>,
+) -> Response {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    match state.close_session_for_client(&id, &client).await {
         Ok(()) => scrubbed_json(&state, StatusCode::OK, &json!({ "ok": true })),
         Err(e) => scrubbed_error(&state, e),
     }
@@ -400,10 +429,16 @@ struct NavigateReq {
 
 async fn navigate_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
     Json(req): Json<NavigateReq>,
 ) -> Response {
-    let sess = match state.get_session(&id).await {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let sess = match state.get_session_for_client(&id, &client).await {
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
@@ -414,8 +449,17 @@ async fn navigate_handler(
     }
 }
 
-async fn snapshot_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let sess = match state.get_session(&id).await {
+async fn snapshot_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<String>,
+) -> Response {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let sess = match state.get_session_for_client(&id, &client).await {
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
@@ -434,10 +478,16 @@ struct ClickReq {
 
 async fn click_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
     Json(req): Json<ClickReq>,
 ) -> Response {
-    let sess = match state.get_session(&id).await {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let sess = match state.get_session_for_client(&id, &client).await {
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
@@ -457,10 +507,16 @@ struct FillReq {
 
 async fn fill_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
     Json(req): Json<FillReq>,
 ) -> Response {
-    let sess = match state.get_session(&id).await {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let sess = match state.get_session_for_client(&id, &client).await {
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
@@ -480,13 +536,29 @@ struct FillSecretReq {
 
 async fn fill_secret_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
     Json(req): Json<FillSecretReq>,
 ) -> Response {
-    let sess = match state.get_session(&id).await {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let sess = match state.get_session_for_client(&id, &client).await {
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
+    if let Some(meta) = state.secrets.get_metadata(&req.secret_handle) {
+        if let Err(e) = state.mcp_auth.enforce_or_log(
+            &client,
+            meta.profile.as_deref(),
+            "rest_fill_secret",
+            client.check_secret(&meta),
+        ) {
+            return scrubbed_error(&state, e);
+        }
+    }
     let mut guard = sess.lock().await;
     match guard
         .fill_secret(&req.ref_id, &req.secret_handle, &state.secrets)
@@ -505,10 +577,16 @@ struct SubmitReq {
 
 async fn submit_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
     req: Option<Json<SubmitReq>>,
 ) -> Response {
-    let sess = match state.get_session(&id).await {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let sess = match state.get_session_for_client(&id, &client).await {
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
@@ -520,11 +598,35 @@ async fn submit_handler(
     }
 }
 
-async fn cookies_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let sess = match state.get_session(&id).await {
+async fn cookies_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<String>,
+) -> Response {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let sess = match state.get_session_for_client(&id, &client).await {
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
+    // Raw cookie export is the most sensitive read: unrestricted clients only.
+    let all_check = if client.allows_all() {
+        Ok(())
+    } else {
+        Err(BrowserError::Forbidden(format!(
+            "client '{}' may not export session cookies",
+            client.name
+        )))
+    };
+    if let Err(e) = state
+        .mcp_auth
+        .enforce_or_log(&client, None, "rest_cookies", all_check)
+    {
+        return scrubbed_error(&state, e);
+    }
     let guard = sess.lock().await;
     match guard.cookies().await {
         Ok(cookies) => scrubbed_json(&state, StatusCode::OK, &json!({ "cookies": cookies })),
@@ -532,8 +634,16 @@ async fn cookies_handler(State(state): State<AppState>, Path(id): Path<String>) 
     }
 }
 
-async fn list_secrets_handler(State(state): State<AppState>) -> Response {
-    let secrets = state.secrets.list_metadata();
+async fn list_secrets_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let secrets = visible_secrets(&state, &client);
     scrubbed_json(&state, StatusCode::OK, &json!({ "secrets": secrets }))
 }
 
@@ -555,6 +665,50 @@ enum AdminSecretReq {
     Delete {
         handle: String,
     },
+}
+
+/// Secret metadata visible to `client`: filtered in enforce mode, full list
+/// (with a violation log) in log mode.
+fn visible_secrets(
+    state: &AppState,
+    client: &McpClientIdentity,
+) -> Vec<crate::secrets::SecretMetadata> {
+    let all = state.secrets.list_metadata();
+    match state.mcp_auth.mode() {
+        McpAuthMode::Enforce => all
+            .into_iter()
+            .filter(|m| client.allows_secret(m))
+            .collect(),
+        McpAuthMode::Log => {
+            let disallowed = all.iter().filter(|m| !client.allows_secret(m)).count();
+            if disallowed > 0 {
+                tracing::warn!(
+                    client = %client.name,
+                    profile = "<secret_list>",
+                    disallowed_count = disallowed,
+                    mode = "log",
+                    "mcp authz violation: secret_list exposed secrets outside allowlist (allowed in log mode)"
+                );
+            }
+            all
+        }
+        McpAuthMode::Off => all,
+    }
+}
+
+/// Identity for the REST API: the admin token is an unrestricted identity;
+/// otherwise the same per-client bearer auth (and mode) as `/mcp`.
+fn rest_client(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Result<McpClientIdentity> {
+    if state.admin_token.is_some() && verify_admin_auth(state, headers).is_ok() {
+        return Ok(McpClientIdentity::admin());
+    }
+    state
+        .mcp_auth
+        .authenticate_from(headers, peer.map(|Extension(ConnectInfo(a))| a))
 }
 
 fn verify_admin_auth(state: &AppState, headers: &HeaderMap) -> Result<()> {
@@ -828,9 +982,13 @@ async fn mcp_delete_handler(State(state): State<AppState>, headers: HeaderMap) -
 async fn mcp_http_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let client = match state.mcp_auth.authenticate(&headers) {
+    let client = match state
+        .mcp_auth
+        .authenticate_from(&headers, peer.map(|Extension(ConnectInfo(a))| a))
+    {
         Ok(c) => c,
         Err(e) => return scrubbed_error(&state, e),
     };
@@ -1199,27 +1357,7 @@ async fn dispatch_mcp_tool(
             Ok(serde_json::to_value(snap).unwrap())
         }
         "secret_list" => {
-            let all = state.secrets.list_metadata();
-            let list = match state.mcp_auth.mode() {
-                McpAuthMode::Enforce => all
-                    .into_iter()
-                    .filter(|m| client.allows_secret(m))
-                    .collect(),
-                McpAuthMode::Log => {
-                    let disallowed = all.iter().filter(|m| !client.allows_secret(m)).count();
-                    if disallowed > 0 {
-                        tracing::warn!(
-                            client = %client.name,
-                            profile = "<secret_list>",
-                            disallowed_count = disallowed,
-                            mode = "log",
-                            "mcp authz violation: secret_list exposed secrets outside allowlist (allowed in log mode)"
-                        );
-                    }
-                    all
-                }
-                McpAuthMode::Off => all,
-            };
+            let list = visible_secrets(state, client);
             Ok(json!({ "secrets": list }))
         }
         "request_cookie_handoff" => {

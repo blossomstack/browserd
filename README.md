@@ -134,6 +134,13 @@ BROWSERD_MCP_CLIENTS='[{"name":"marketing","token_sha256":"sha256:...","allowed_
 
 The existing `/admin/*` endpoints continue to use `BROWSERD_ADMIN_TOKEN`.
 
+Allowlist details:
+- `allowed_profiles` entries are globs (`*` matches any run of characters): `["cnmedia-*"]`, `["*"]`.
+- `allow_ephemeral = true` lets a restricted client open sessions with no named profile (fresh cookie jar). Without it, a restricted client must name an allowed profile.
+- Sessions and handoffs belong to the client that created them. Restricted clients can't touch another client's resources or ownerless ones (stdio/`off`-mode).
+- The REST API (`/sessions*`, `/secrets`) uses the same mode and client tokens as `/mcp`, and also accepts the admin token as an unrestricted identity (Web UI/CLI). `GET /sessions/{id}/cookies` needs an unrestricted identity (`*` or admin). `/health` and `/ui` stay open; `/admin/*` still requires the admin token.
+- Log-mode violations log client, reason, peer IP, `X-Forwarded-For` and User-Agent, never tokens.
+
 ### BrowserdKey iOS Companion App & Mobile Chrome Share Extension (`ios/`)
 
 Open `ios/BrowserdKey.xcodeproj` in Xcode (generated via `cd ios && xcodegen generate`), select your Apple Developer team on both `BrowserdKey` and `BrowserdShareExtension` targets, and deploy to your iPhone.

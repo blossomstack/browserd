@@ -60,11 +60,13 @@ async fn mcp_auth_enforce_mode_blocks_unauth_and_enforces_profile_allowlist() {
             name: "marketing".to_string(),
             token_sha256: mkt_hash,
             allowed_profiles: vec!["blossomstack-marketing".to_string()],
+            allow_ephemeral: false,
         },
         McpClientConfig {
             name: "admin".to_string(),
             token_sha256: adm_hash,
             allowed_profiles: vec!["*".to_string()],
+            allow_ephemeral: false,
         },
     ];
 
@@ -359,6 +361,7 @@ async fn mcp_auth_log_mode_allows_through_without_blocking() {
         name: "marketing".to_string(),
         token_sha256: mkt_hash,
         allowed_profiles: vec!["blossomstack-marketing".to_string()],
+        allow_ephemeral: false,
     }];
 
     let daemon = spawn_daemon(cfg, Arc::new(SecretBroker::new_in_memory())).await;
@@ -391,4 +394,137 @@ async fn mcp_auth_log_mode_allows_through_without_blocking() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[test]
+fn glob_allowlists_and_ephemeral_sessions() {
+    use browserd::auth::{glob_match, McpClientIdentity};
+    assert!(glob_match("cnmedia-*", "cnmedia-wechat"));
+    assert!(glob_match("*", "anything"));
+    assert!(glob_match("a*c*e", "abcde"));
+    assert!(!glob_match("cnmedia-*", "blossomstack-marketing"));
+    assert!(!glob_match("cnmedia-*", "cnmedia"));
+    assert!(!glob_match("exact", "exact2"));
+
+    let c = McpClientIdentity {
+        name: "cnmedia".into(),
+        allowed_profiles: vec!["cnmedia-*".into()],
+        allow_ephemeral: false,
+    };
+    assert!(c.check_profile(Some("cnmedia-x")).is_ok());
+    assert!(c.check_profile(Some("google-ai-ultra")).is_err());
+    assert!(c.check_profile(None).is_err());
+    let e = McpClientIdentity {
+        allow_ephemeral: true,
+        ..c.clone()
+    };
+    assert!(e.check_profile(None).is_ok());
+    // Restricted clients never touch ownerless or foreign resources.
+    assert!(c.check_owner(None).is_err());
+    assert!(c.check_owner(Some("random")).is_err());
+    assert!(c.check_owner(Some("cnmedia")).is_ok());
+}
+
+#[tokio::test]
+async fn rest_api_is_behind_the_same_auth_as_mcp() {
+    let (mkt_token, mkt_hash) = generate_bearer_token();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.defaults.engine = EngineMode::Http;
+    cfg.mcp.mode = McpAuthMode::Enforce;
+    cfg.mcp.clients = vec![McpClientConfig {
+        name: "marketing".to_string(),
+        token_sha256: mkt_hash,
+        allowed_profiles: vec!["blossomstack-marketing".to_string()],
+        allow_ephemeral: true,
+    }];
+    let daemon = spawn_daemon(cfg, Arc::new(SecretBroker::new_in_memory())).await;
+    let http = reqwest::Client::new();
+
+    // No token: every REST route that touches sessions/secrets is 401.
+    let st = |r: reqwest::Response| r.status();
+    assert_eq!(
+        st(http
+            .post(format!("{daemon}/sessions"))
+            .json(&json!({"profile":"google-ai-ultra"}))
+            .send()
+            .await
+            .unwrap()),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        st(http.get(format!("{daemon}/secrets")).send().await.unwrap()),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        st(http
+            .get(format!("{daemon}/sessions/x/cookies"))
+            .send()
+            .await
+            .unwrap()),
+        StatusCode::UNAUTHORIZED
+    );
+    // /health stays open.
+    assert_eq!(
+        st(http.get(format!("{daemon}/health")).send().await.unwrap()),
+        StatusCode::OK
+    );
+
+    // Marketing: foreign profile 403, ephemeral session OK, but no cookie export.
+    let bearer = format!("Bearer {mkt_token}");
+    assert_eq!(
+        st(http
+            .post(format!("{daemon}/sessions"))
+            .header("Authorization", &bearer)
+            .json(&json!({"profile":"google-ai-ultra"}))
+            .send()
+            .await
+            .unwrap()),
+        StatusCode::FORBIDDEN
+    );
+    let created: Value = http
+        .post(format!("{daemon}/sessions"))
+        .header("Authorization", &bearer)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["session_id"]
+        .as_str()
+        .expect("ephemeral session")
+        .to_string();
+    assert_eq!(
+        st(http
+            .get(format!("{daemon}/sessions/{sid}/cookies"))
+            .header("Authorization", &bearer)
+            .send()
+            .await
+            .unwrap()),
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin token: unrestricted on REST (UI/CLI), can export and close it.
+    let admin = "Bearer admin-secret-tok";
+    assert_eq!(
+        st(http
+            .get(format!("{daemon}/sessions/{sid}/cookies"))
+            .header("Authorization", admin)
+            .send()
+            .await
+            .unwrap()),
+        StatusCode::OK
+    );
+    assert_eq!(
+        st(http
+            .delete(format!("{daemon}/sessions/{sid}"))
+            .header("Authorization", admin)
+            .send()
+            .await
+            .unwrap()),
+        StatusCode::OK
+    );
 }

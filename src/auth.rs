@@ -84,6 +84,31 @@ pub fn generate_bearer_token() -> (String, String) {
 pub struct McpClientIdentity {
     pub name: String,
     pub allowed_profiles: Vec<String>,
+    /// May create/use sessions with no named profile (ephemeral cookie jar).
+    pub allow_ephemeral: bool,
+}
+
+/// Glob match where `*` matches any run of characters (including none).
+pub fn glob_match(pattern: &str, value: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == value;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !value.starts_with(first) || value.len() < first.len() + last.len() {
+        return false;
+    }
+    let mut rest = &value[first.len()..value.len() - last.len()];
+    if !value.ends_with(last) {
+        return false;
+    }
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
 }
 
 impl McpClientIdentity {
@@ -91,7 +116,20 @@ impl McpClientIdentity {
         Self {
             name: "local".to_string(),
             allowed_profiles: vec!["*".to_string()],
+            allow_ephemeral: true,
         }
+    }
+
+    /// Identity for REST callers presenting the admin token.
+    pub fn admin() -> Self {
+        Self {
+            name: "admin".to_string(),
+            ..Self::unrestricted()
+        }
+    }
+
+    pub fn allows_profile(&self, profile: &str) -> bool {
+        self.allowed_profiles.iter().any(|a| glob_match(a, profile))
     }
 
     pub fn allows_all(&self) -> bool {
@@ -103,11 +141,12 @@ impl McpClientIdentity {
             return Ok(());
         }
         match profile {
-            Some(p) if self.allowed_profiles.iter().any(|a| a == p) => Ok(()),
+            Some(p) if self.allows_profile(p) => Ok(()),
             Some(p) => Err(BrowserError::Forbidden(format!(
                 "client '{}' is not allowed to access profile '{}'",
                 self.name, p
             ))),
+            None if self.allow_ephemeral => Ok(()),
             None => Err(BrowserError::Forbidden(format!(
                 "client '{}' must specify an allowed profile ({:?})",
                 self.name, self.allowed_profiles
@@ -121,7 +160,7 @@ impl McpClientIdentity {
         }
         meta.profile
             .as_deref()
-            .map(|p| self.allowed_profiles.iter().any(|a| a == p))
+            .map(|p| self.allows_profile(p))
             .unwrap_or(false)
     }
 
@@ -140,15 +179,16 @@ impl McpClientIdentity {
         if self.allows_all() {
             return Ok(());
         }
-        if let Some(o) = owner {
-            if o != self.name {
-                return Err(BrowserError::Forbidden(format!(
-                    "client '{}' cannot access resource owned by '{}'",
-                    self.name, o
-                )));
-            }
+        // Restricted clients may only touch resources they own; ownerless
+        // resources (created via stdio/off mode) are admin-only.
+        match owner {
+            Some(o) if o == self.name => Ok(()),
+            other => Err(BrowserError::Forbidden(format!(
+                "client '{}' cannot access resource owned by '{}'",
+                self.name,
+                other.unwrap_or("<none>")
+            ))),
         }
-        Ok(())
     }
 }
 
@@ -157,6 +197,7 @@ struct CompiledClient {
     name: String,
     token_hash: [u8; 32],
     allowed_profiles: Vec<String>,
+    allow_ephemeral: bool,
 }
 
 #[derive(Clone)]
@@ -179,6 +220,7 @@ impl McpAuthorizer {
                 name: c.name.trim().to_string(),
                 token_hash,
                 allowed_profiles: c.allowed_profiles.clone(),
+                allow_ephemeral: c.allow_ephemeral,
             });
         }
         Ok(Self {
@@ -197,6 +239,15 @@ impl McpAuthorizer {
     ///   and returns an `"unauthenticated"` identity that logs policy violations without blocking.
     /// - `Enforce`: rejects missing/invalid bearer token with `401 Unauthorized`.
     pub fn authenticate(&self, headers: &HeaderMap) -> Result<McpClientIdentity> {
+        self.authenticate_from(headers, None)
+    }
+
+    /// Like [`authenticate`], with the TCP peer for violation logs (never the token).
+    pub fn authenticate_from(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Result<McpClientIdentity> {
         if self.mode == McpAuthMode::Off {
             return Ok(McpClientIdentity::unrestricted());
         }
@@ -204,15 +255,32 @@ impl McpAuthorizer {
         let auth_result = self.verify_bearer(headers);
         match (self.mode, auth_result) {
             (_, Ok(identity)) => Ok(identity),
-            (McpAuthMode::Log, Err(_)) => {
+            (McpAuthMode::Log, Err(e)) => {
+                let reason = match &e {
+                    BrowserError::Unauthorized(m) if m.starts_with("invalid") => "invalid_token",
+                    _ => "missing_token",
+                };
+                let user_agent = headers
+                    .get(axum::http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-");
+                let forwarded_for = headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-");
                 tracing::warn!(
                     client = "unauthenticated",
+                    reason,
+                    peer = %peer.map(|p| p.ip().to_string()).unwrap_or_else(|| "-".into()),
+                    forwarded_for,
+                    user_agent,
                     mode = "log",
                     "mcp auth violation: missing or invalid bearer token (allowed in log mode)"
                 );
                 Ok(McpClientIdentity {
                     name: "unauthenticated".to_string(),
                     allowed_profiles: Vec::new(),
+                    allow_ephemeral: false,
                 })
             }
             (McpAuthMode::Enforce, Err(e)) => Err(e),
@@ -277,6 +345,7 @@ impl McpAuthorizer {
             Some(c) => Ok(McpClientIdentity {
                 name: c.name.clone(),
                 allowed_profiles: c.allowed_profiles.clone(),
+                allow_ephemeral: c.allow_ephemeral,
             }),
             None => Err(BrowserError::Unauthorized(
                 "invalid MCP bearer token".to_string(),

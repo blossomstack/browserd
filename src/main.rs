@@ -395,7 +395,11 @@ async fn main() -> anyhow::Result<()> {
         let app = build_router(state);
         let listener = TcpListener::bind(&bind_addr).await?;
         tracing::info!("browserd listening on http://{bind_addr}");
-        axum::serve(listener, app).await?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await?;
     }
 
     Ok(())

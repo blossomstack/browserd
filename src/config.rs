@@ -64,6 +64,9 @@ pub struct McpClientConfig {
     /// Allowed named profiles for this client. Use ["*"] for unrestricted access.
     #[serde(default)]
     pub allowed_profiles: Vec<String>,
+    /// Allow sessions without a named profile (ephemeral cookie jar).
+    #[serde(default)]
+    pub allow_ephemeral: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

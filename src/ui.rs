@@ -278,7 +278,7 @@ async function refreshAll() {
   }
 
   try {
-    const data = await fetch("/secrets").then(r => r.json());
+    const data = await fetch("/secrets", { headers: { Authorization: "Bearer " + getToken() } }).then(r => r.json());
     const list = data.secrets || [];
     const tbody = $("secretsBody");
     if (!list.length) {
