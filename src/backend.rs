@@ -11,7 +11,7 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cdp::LightpandaProcessManager;
-use crate::config::{Config, EffectiveDomainProfile, EngineMode};
+use crate::config::{Config, EffectiveDomainProfile, EngineMode, McpAuthMode};
 use crate::distiller::{distill_html, DomSnapshot, ElementKind};
 use crate::error::{BrowserError, Result};
 use crate::lightpanda::LightpandaBackend;
@@ -496,6 +496,27 @@ struct ProfilePersistence {
     passphrase: Zeroizing<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionEnginePolicy {
+    pub client_name: String,
+    pub profile: Option<String>,
+    pub mode: McpAuthMode,
+    pub allow_http: bool,
+    pub allow_lightpanda: bool,
+}
+
+impl SessionEnginePolicy {
+    pub fn unrestricted() -> Self {
+        Self {
+            client_name: "local".to_string(),
+            profile: None,
+            mode: McpAuthMode::Off,
+            allow_http: true,
+            allow_lightpanda: true,
+        }
+    }
+}
+
 /// Automatic Tier-0 (HTTP) -> Tier-1 (Lightpanda CDP) router sharing one encrypted `SessionJar`.
 pub struct HybridBackend {
     config: Arc<Config>,
@@ -505,6 +526,7 @@ pub struct HybridBackend {
     tier1: Option<LightpandaBackend>,
     active_tier: ActiveTier,
     engine_override: Option<EngineMode>,
+    engine_policy: SessionEnginePolicy,
     profile: Option<ProfilePersistence>,
 }
 
@@ -525,6 +547,24 @@ impl HybridBackend {
         profile: Option<(PathBuf, String, String)>,
         engine_override: Option<EngineMode>,
     ) -> Self {
+        Self::with_policy(
+            config,
+            lp_manager,
+            session_jar,
+            profile,
+            engine_override,
+            SessionEnginePolicy::unrestricted(),
+        )
+    }
+
+    pub fn with_policy(
+        config: Arc<Config>,
+        lp_manager: Arc<LightpandaProcessManager>,
+        session_jar: Arc<SessionJar>,
+        profile: Option<(PathBuf, String, String)>,
+        engine_override: Option<EngineMode>,
+        engine_policy: SessionEnginePolicy,
+    ) -> Self {
         let tier0 = Tier0HttpBackend::with_jar(Arc::clone(&config), Arc::clone(&session_jar));
         let profile = profile.map(|(data_dir, profile_name, passphrase)| ProfilePersistence {
             data_dir,
@@ -539,6 +579,7 @@ impl HybridBackend {
             tier1: None,
             active_tier: ActiveTier::Tier0,
             engine_override,
+            engine_policy,
             profile,
         }
     }
@@ -621,26 +662,107 @@ impl BrowserBackend for HybridBackend {
         let engine = self.resolve_engine_for_url(url);
         let snap = match engine {
             EngineMode::Lightpanda => {
+                if !self.engine_policy.allow_lightpanda {
+                    match self.engine_policy.mode {
+                        McpAuthMode::Enforce => {
+                            return Err(BrowserError::Forbidden(format!(
+                                "client '{}' is not allowed to use engine 'lightpanda'",
+                                self.engine_policy.client_name
+                            )));
+                        }
+                        McpAuthMode::Log => {
+                            tracing::warn!(
+                                client = %self.engine_policy.client_name,
+                                profile = %self.engine_policy.profile.as_deref().unwrap_or("<none>"),
+                                engine = "lightpanda",
+                                action = "navigate_domain_engine",
+                                mode = "log",
+                                "mcp authz violation: resolved engine outside allow_engines (allowed in log mode)"
+                            );
+                        }
+                        McpAuthMode::Off => {}
+                    }
+                }
                 self.active_tier = ActiveTier::Tier1;
                 self.ensure_tier1().navigate(url).await?
             }
             EngineMode::Http => {
+                if !self.engine_policy.allow_http {
+                    match self.engine_policy.mode {
+                        McpAuthMode::Enforce => {
+                            return Err(BrowserError::Forbidden(format!(
+                                "client '{}' is not allowed to use engine 'http'",
+                                self.engine_policy.client_name
+                            )));
+                        }
+                        McpAuthMode::Log => {
+                            tracing::warn!(
+                                client = %self.engine_policy.client_name,
+                                profile = %self.engine_policy.profile.as_deref().unwrap_or("<none>"),
+                                engine = "http",
+                                action = "navigate_domain_engine",
+                                mode = "log",
+                                "mcp authz violation: resolved engine outside allow_engines (allowed in log mode)"
+                            );
+                        }
+                        McpAuthMode::Off => {}
+                    }
+                }
                 self.active_tier = ActiveTier::Tier0;
                 self.tier0.navigate(url).await?
             }
             EngineMode::Auto => {
                 let t0_snap = self.tier0.navigate(url).await?;
                 if looks_like_spa_shell(self.tier0.current_html(), &t0_snap) {
-                    let final_url = self
-                        .tier0
-                        .current_url()
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| url.to_string());
-                    tracing::info!(
-                        "SPA shell detected at {final_url}; escalating Tier-0 -> Tier-1 (Lightpanda)"
-                    );
-                    self.active_tier = ActiveTier::Tier1;
-                    self.ensure_tier1().navigate(&final_url).await?
+                    if !self.engine_policy.allow_lightpanda {
+                        match self.engine_policy.mode {
+                            McpAuthMode::Enforce => {
+                                tracing::info!(
+                                    client = %self.engine_policy.client_name,
+                                    "SPA shell detected but client is not allowed lightpanda; staying on Tier-0 http"
+                                );
+                                self.active_tier = ActiveTier::Tier0;
+                                t0_snap
+                            }
+                            McpAuthMode::Log => {
+                                tracing::warn!(
+                                    client = %self.engine_policy.client_name,
+                                    profile = %self.engine_policy.profile.as_deref().unwrap_or("<none>"),
+                                    engine = "lightpanda",
+                                    action = "navigate_auto_escalate",
+                                    mode = "log",
+                                    "mcp authz violation: auto-escalation to lightpanda outside allow_engines (allowed in log mode)"
+                                );
+                                let final_url = self
+                                    .tier0
+                                    .current_url()
+                                    .map(|u| u.to_string())
+                                    .unwrap_or_else(|| url.to_string());
+                                self.active_tier = ActiveTier::Tier1;
+                                self.ensure_tier1().navigate(&final_url).await?
+                            }
+                            McpAuthMode::Off => {
+                                let final_url = self
+                                    .tier0
+                                    .current_url()
+                                    .map(|u| u.to_string())
+                                    .unwrap_or_else(|| url.to_string());
+                                self.active_tier = ActiveTier::Tier1;
+                                self.ensure_tier1().navigate(&final_url).await?
+                            }
+                        }
+                    } else {
+                        let final_url = self
+                            .tier0
+                            .current_url()
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|| url.to_string());
+                        tracing::info!(
+                            "SPA shell detected at {final_url}; escalating Tier-0 -> Tier-1 (Lightpanda)"
+                        );
+                        self.active_tier = ActiveTier::Tier1;
+                        self.ensure_tier1().navigate(&final_url).await?
+                    }
                 } else {
                     self.active_tier = ActiveTier::Tier0;
                     t0_snap

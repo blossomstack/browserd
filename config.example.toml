@@ -13,18 +13,21 @@ idle_timeout_secs = 300
 mode = "log"
 
 # Generate hashed client entries with:
-#   browserd token-gen --name marketing --profile blossomstack-marketing
+#   browserd token-gen --name marketing --profile blossomstack-marketing --engine http
 # You can also pass clients via JSON env var BROWSERD_MCP_CLIENTS.
 #
 # [[mcp.clients]]
 # name = "marketing"
 # token_sha256 = "sha256:<64-hex-chars>"
 # allowed_profiles = ["blossomstack-marketing"]
+# allow_ephemeral = true
+# allow_engines = ["http", "auto"]
 #
 # [[mcp.clients]]
 # name = "admin"
 # token_sha256 = "sha256:<64-hex-chars>"
 # allowed_profiles = ["*"]
+# allow_engines = ["*"]
 
 [lightpanda]
 binary = "lightpanda"

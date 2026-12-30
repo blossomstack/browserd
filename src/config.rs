@@ -16,6 +16,16 @@ pub enum EngineMode {
     Lightpanda,
 }
 
+impl EngineMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Http => "http",
+            Self::Lightpanda => "lightpanda",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -55,6 +65,10 @@ impl McpConfig {
     }
 }
 
+fn default_allow_engines() -> Vec<String> {
+    vec!["*".to_string()]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpClientConfig {
     /// Logical client name (e.g. "marketing", "admin").
@@ -67,6 +81,9 @@ pub struct McpClientConfig {
     /// Allow sessions without a named profile (ephemeral cookie jar).
     #[serde(default)]
     pub allow_ephemeral: bool,
+    /// Allowed browser engines for this client (e.g. `["http"]`, `["http", "auto"]`, or `["*"]`).
+    #[serde(default = "default_allow_engines")]
+    pub allow_engines: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

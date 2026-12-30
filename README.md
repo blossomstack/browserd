@@ -98,17 +98,21 @@ browserd secret delete --url http://homelab2.local:8420 --handle gh_pass
 browserd pair-url --url http://192.168.68.52:8420
 
 # Generate a per-client /mcp bearer token and its SHA-256 hash + config snippets
-browserd token-gen --name marketing --profile blossomstack-marketing
+browserd token-gen --name marketing --profile blossomstack-marketing --engine http
 ```
 
-### `/mcp` Per-Client Authentication & Profile Allowlists
+### `/mcp` Per-Client Authentication, Profile & Engine Allowlists
 
-`/mcp` supports per-client bearer tokens with profile allowlists and a three-state rollout switch (`mode = "off" | "log" | "enforce"`, or env `BROWSERD_MCP_AUTH`):
+`/mcp` (and the session/secret REST endpoints) support per-client bearer tokens with profile allowlists (`*` globs), `allow_ephemeral`, per-client `allow_engines` (`["http"]`, `["http", "auto"]`, `["*"]`), and a three-state rollout switch (`mode = "off" | "log" | "enforce"`, or env `BROWSERD_MCP_AUTH`):
 - **`off`**: No auth check on `/mcp` (local dev default).
-- **`log`**: Validates bearer tokens and profile allowlists, logs violations (`client` and `profile` only — **never** tokens) as warnings, and allows requests through for zero-downtime rollout.
-- **`enforce`**: Rejects unauthenticated `/mcp` requests with **`401 Unauthorized`** and denies any profile, session, cookie handoff, or secret outside the client's `allowed_profiles` with **`403 Forbidden`**.
+- **`log`**: Validates bearer tokens, profile allowlists, and engine allowlists; logs violations (`client` and `profile` only — **never** tokens) as warnings, and allows requests through for zero-downtime rollout.
+- **`enforce`**: Rejects unauthenticated requests with **`401 Unauthorized`** and denies any profile, engine, session, cookie handoff, or secret outside the client's allowlist with **`403 Forbidden`**.
 
-Tokens are stored only as SHA-256 hashes (`sha256:<64-hex>`) and compared in constant time. Configure clients either in `config.toml`:
+Tokens are stored only as SHA-256 hashes (`sha256:<64-hex>`) and compared in constant time. `allow_engines` defaults to `["*"]` when omitted:
+- When a client with `allow_engines = ["http"]` omits `engine` (and server default is `auto`), `session_create` automatically resolves to `http` instead of rejecting.
+- Under `auto` (e.g. `allow_engines = ["auto", "http"]`), `auto` picks only among engines the client is allowed to use: in `enforce` mode, SPA auto-escalation stays on Tier-0 `http` instead of escalating to Lightpanda, and per-domain `engine = "lightpanda"` routes return **`403 Forbidden`**. In `log` mode, both are logged and allowed through.
+
+Configure clients either in `config.toml`:
 
 ```toml
 [mcp]
@@ -118,18 +122,21 @@ mode = "log" # switch to "enforce" after all callers send tokens
 name = "marketing"
 token_sha256 = "sha256:<64-hex-from-token-gen>"
 allowed_profiles = ["blossomstack-marketing"]
+allow_ephemeral = true
+allow_engines = ["http"]
 
 [[mcp.clients]]
 name = "admin"
 token_sha256 = "sha256:<64-hex-from-token-gen>"
 allowed_profiles = ["*"]
+allow_engines = ["*"]
 ```
 
 or via environment variables (ideal for `/stack-env/browserd.env`):
 
 ```bash
 BROWSERD_MCP_AUTH=log
-BROWSERD_MCP_CLIENTS='[{"name":"marketing","token_sha256":"sha256:...","allowed_profiles":["blossomstack-marketing"]}]'
+BROWSERD_MCP_CLIENTS='[{"name":"marketing","token_sha256":"sha256:...","allowed_profiles":["blossomstack-marketing"],"allow_ephemeral":true,"allow_engines":["http"]}]'
 ```
 
 The existing `/admin/*` endpoints continue to use `BROWSERD_ADMIN_TOKEN`.
