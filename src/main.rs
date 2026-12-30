@@ -63,7 +63,11 @@ enum Commands {
     /// Print a browserd://pair URI and scannable terminal QR code for BrowserdKey iOS
     #[command(alias = "pair-qr")]
     PairUrl {
-        #[arg(long, env = "BROWSERD_URL", default_value = "http://192.168.68.52:8420")]
+        #[arg(
+            long,
+            env = "BROWSERD_URL",
+            default_value = "http://192.168.68.52:8420"
+        )]
         url: String,
 
         /// Admin bearer token (or set BROWSERD_ADMIN_TOKEN)
@@ -310,7 +314,9 @@ async fn main() -> anyhow::Result<()> {
     let broker = match (&vault_path, &vault_passphrase) {
         (Some(path), Some(pass)) => SecretBroker::open_vault(path.clone(), pass.clone())?,
         (Some(_), None) => {
-            anyhow::bail!("vault_path is set but vault_passphrase (or BROWSERD_VAULT_PASSPHRASE) is missing");
+            anyhow::bail!(
+                "vault_path is set but vault_passphrase (or BROWSERD_VAULT_PASSPHRASE) is missing"
+            );
         }
         _ => SecretBroker::new_in_memory(),
     };

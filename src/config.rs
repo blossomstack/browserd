@@ -7,7 +7,9 @@ use crate::error::{BrowserError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum EngineMode {
+    #[default]
     Auto,
     #[serde(alias = "tier0")]
     Http,
@@ -15,30 +17,14 @@ pub enum EngineMode {
     Lightpanda,
 }
 
-impl Default for EngineMode {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct Config {
     pub server: ServerConfig,
     pub lightpanda: LightpandaConfig,
     pub defaults: DefaultsConfig,
     pub domains: HashMap<String, DomainProfile>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            lightpanda: LightpandaConfig::default(),
-            defaults: DefaultsConfig::default(),
-            domains: HashMap::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,8 +139,9 @@ impl Config {
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| BrowserError::Config(format!("failed to read {}: {e}", path.display())))?;
-        let cfg: Config = toml::from_str(&raw)
-            .map_err(|e| BrowserError::Config(format!("failed to parse {}: {e}", path.display())))?;
+        let cfg: Config = toml::from_str(&raw).map_err(|e| {
+            BrowserError::Config(format!("failed to parse {}: {e}", path.display()))
+        })?;
         Ok(cfg)
     }
 
@@ -187,9 +174,7 @@ impl Config {
                 .iter()
                 .filter_map(|(pattern, profile)| {
                     let pat = pattern.to_ascii_lowercase();
-                    let suffix = pat
-                        .strip_prefix("*.")
-                        .or_else(|| pat.strip_prefix('.'))?;
+                    let suffix = pat.strip_prefix("*.").or_else(|| pat.strip_prefix('.'))?;
                     if host_lower == suffix || host_lower.ends_with(&format!(".{suffix}")) {
                         Some((suffix.len(), profile))
                     } else {

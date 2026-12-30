@@ -43,7 +43,9 @@ impl CdpClient {
         let (ws_stream, _) = tokio::time::timeout(timeout, connect_async(&ws_url))
             .await
             .map_err(|_| BrowserError::Internal(format!("CDP connect timed out: {ws_url}")))?
-            .map_err(|e| BrowserError::Internal(format!("CDP WebSocket connect failed ({ws_url}): {e}")))?;
+            .map_err(|e| {
+                BrowserError::Internal(format!("CDP WebSocket connect failed ({ws_url}): {e}"))
+            })?;
 
         let (sink, mut stream) = ws_stream.split();
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
@@ -139,9 +141,7 @@ impl CdpClient {
             let mut sink = self.sink.lock().await;
             sink.send(Message::Text(payload.to_string().into()))
                 .await
-                .map_err(|e| {
-                    BrowserError::Internal(format!("CDP send failed ({method}): {e}"))
-                })?;
+                .map_err(|e| BrowserError::Internal(format!("CDP send failed ({method}): {e}")))?;
         }
 
         tokio::time::timeout(self.timeout, rx)
@@ -236,8 +236,9 @@ impl LightpandaProcessManager {
 
         // Pick a free ephemeral port on 127.0.0.1
         let port = {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| BrowserError::Internal(format!("failed to bind ephemeral port: {e}")))?;
+            let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
+                BrowserError::Internal(format!("failed to bind ephemeral port: {e}"))
+            })?;
             listener
                 .local_addr()
                 .map_err(|e| BrowserError::Internal(format!("local_addr failed: {e}")))?

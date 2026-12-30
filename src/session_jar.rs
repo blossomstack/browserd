@@ -69,9 +69,7 @@ impl SessionJar {
     }
 
     pub fn set_user_agent(&self, ua: Option<String>) {
-        let cleaned = ua
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let cleaned = ua.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         *self.user_agent.write().unwrap() = cleaned;
     }
 
@@ -186,11 +184,7 @@ impl SessionJar {
 
     /// Load an encrypted named profile from `<data_dir>/profiles/<profile_name>.enc`.
     /// If the profile does not exist yet, returns a fresh empty `SessionJar`.
-    pub fn load_profile(
-        data_dir: &Path,
-        profile_name: &str,
-        passphrase: &str,
-    ) -> Result<Self> {
+    pub fn load_profile(data_dir: &Path, profile_name: &str, passphrase: &str) -> Result<Self> {
         let path = profile_file_path(data_dir, profile_name)?;
         let jar = Self::new();
         if !path.exists() {
@@ -264,7 +258,9 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
 
 pub fn profile_file_path(data_dir: &Path, profile_name: &str) -> Result<PathBuf> {
     validate_profile_name(profile_name)?;
-    Ok(data_dir.join("profiles").join(format!("{profile_name}.enc")))
+    Ok(data_dir
+        .join("profiles")
+        .join(format!("{profile_name}.enc")))
 }
 
 #[derive(Deserialize)]
@@ -288,9 +284,8 @@ struct JsonCookieInput {
 /// 2. Netscape `cookies.txt` tab-separated lines
 /// 3. Raw `Cookie:` header string (e.g. `cf_clearance=abc; sid=123`)
 pub fn parse_cookies_input(raw: &str, origin: &str) -> Result<Vec<StoredCookie>> {
-    let parsed_origin = Url::parse(origin.trim()).map_err(|e| {
-        BrowserError::InvalidUrl(format!("invalid origin '{origin}': {e}"))
-    })?;
+    let parsed_origin = Url::parse(origin.trim())
+        .map_err(|e| BrowserError::InvalidUrl(format!("invalid origin '{origin}': {e}")))?;
     let default_domain = parsed_origin
         .host_str()
         .ok_or_else(|| BrowserError::InvalidUrl(format!("origin '{origin}' has no host")))?
@@ -307,12 +302,11 @@ pub fn parse_cookies_input(raw: &str, origin: &str) -> Result<Vec<StoredCookie>>
 
     // Format 1: JSON array
     if trimmed.starts_with('[') {
-        let items: Vec<JsonCookieInput> = serde_json::from_str(trimmed).map_err(|e| {
-            BrowserError::InvalidAction {
+        let items: Vec<JsonCookieInput> =
+            serde_json::from_str(trimmed).map_err(|e| BrowserError::InvalidAction {
                 ref_id: "cookies".to_string(),
                 reason: format!("invalid JSON cookie array: {e}"),
-            }
-        })?;
+            })?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let name = item.name.trim().to_string();
@@ -441,8 +435,9 @@ pub fn parse_cookies_input(raw: &str, origin: &str) -> Result<Vec<StoredCookie>>
     if out.is_empty() {
         return Err(BrowserError::InvalidAction {
             ref_id: "cookies".to_string(),
-            reason: "could not parse any cookies (expected Cookie header, JSON array, or cookies.txt)"
-                .to_string(),
+            reason:
+                "could not parse any cookies (expected Cookie header, JSON array, or cookies.txt)"
+                    .to_string(),
         });
     }
 
@@ -526,8 +521,8 @@ mod tests {
         assert!(!disk_raw.contains("session_id"));
 
         // Reload with correct passphrase
-        let loaded = SessionJar::load_profile(dir.path(), "work_profile", "master-passphrase")
-            .unwrap();
+        let loaded =
+            SessionJar::load_profile(dir.path(), "work_profile", "master-passphrase").unwrap();
         let exported = loaded.export_cookies();
         assert_eq!(exported.len(), 1);
         assert_eq!(exported[0].name, "session_id");
@@ -536,12 +531,17 @@ mod tests {
         // Verify reqwest CookieStore immediately sends the loaded cookie
         let url = Url::parse("http://app.example.com/dashboard").unwrap();
         let hdr = loaded.cookies(&url).unwrap();
-        assert!(hdr.to_str().unwrap().contains("session_id=super-secret-cookie-val-999"));
+        assert!(hdr
+            .to_str()
+            .unwrap()
+            .contains("session_id=super-secret-cookie-val-999"));
 
         // Wrong passphrase must fail
         assert!(SessionJar::load_profile(dir.path(), "work_profile", "wrong-pass").is_err());
 
         // Path traversal profile name must be rejected
-        assert!(jar.save_profile(dir.path(), "../escape", "master-passphrase").is_err());
+        assert!(jar
+            .save_profile(dir.path(), "../escape", "master-passphrase")
+            .is_err());
     }
 }

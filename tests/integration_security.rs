@@ -310,31 +310,19 @@ async fn full_login_totp_security_guards_and_scrubber() {
 
     // Find refs by name/kind
     let elements = login_snap["elements"].as_array().unwrap();
-    let email_ref = elements
-        .iter()
-        .find(|e| e["name"] == "email")
-        .unwrap()["ref_id"]
+    let email_ref = elements.iter().find(|e| e["name"] == "email").unwrap()["ref_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let pw_ref = elements
-        .iter()
-        .find(|e| e["name"] == "password")
-        .unwrap()["ref_id"]
+    let pw_ref = elements.iter().find(|e| e["name"] == "password").unwrap()["ref_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let totp_ref = elements
-        .iter()
-        .find(|e| e["name"] == "totp")
-        .unwrap()["ref_id"]
+    let totp_ref = elements.iter().find(|e| e["name"] == "totp").unwrap()["ref_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let submit_ref = elements
-        .iter()
-        .find(|e| e["kind"] == "button")
-        .unwrap()["ref_id"]
+    let submit_ref = elements.iter().find(|e| e["kind"] == "button").unwrap()["ref_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -513,7 +501,10 @@ async fn full_login_totp_security_guards_and_scrubber() {
         "submit",
         "secret_list",
     ] {
-        assert!(tool_names.contains(&expected), "missing MCP tool {expected}");
+        assert!(
+            tool_names.contains(&expected),
+            "missing MCP tool {expected}"
+        );
     }
 
     // Call MCP `secret_list` and verify zero plaintext leakage

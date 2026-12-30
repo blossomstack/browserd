@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: fmt, clippy, test, release build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+
+  image:
+    # Same Dockerfile the homelab deploy builds from this repo's git ref
+    # (blossomstack/ops stacks/browserd), so a broken image fails here first.
+    name: Image build + /health
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -f deploy/Dockerfile -t browserd:ci .
+      - name: Starts and answers /health
+        run: |
+          docker run -d --name bwd -p 8420:8420 \
+            -e BROWSERD_ADMIN_TOKEN=ci -e BROWSERD_VAULT_PASSPHRASE=ci \
+            -v "$PWD/deploy/config.toml:/etc/browserd/config.toml:ro" browserd:ci
+          for _ in $(seq 1 30); do curl -sf http://localhost:8420/health && exit 0; sleep 1; done
+          docker logs bwd; exit 1
