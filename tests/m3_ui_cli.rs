@@ -197,4 +197,25 @@ async fn mcp_streamable_http_compliance() {
     // 5. DELETE /mcp -> 204 No Content
     let del_resp = client.delete(format!("{daemon}/mcp")).send().await.unwrap();
     assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    // 6. tools/list advertises `engine` enum on session_create
+    let tools_resp: Value = client
+        .post(format!("{daemon}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sc = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "session_create")
+        .unwrap();
+    let engine_prop = &sc["inputSchema"]["properties"]["engine"];
+    assert_eq!(engine_prop["type"], "string");
+    assert_eq!(engine_prop["enum"], json!(["auto", "http", "lightpanda"]));
+    assert!(!engine_prop["description"].as_str().unwrap_or("").is_empty());
 }

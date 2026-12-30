@@ -1457,6 +1457,11 @@ fn mcp_tool_definitions() -> Value {
                     "profile": {
                         "type": "string",
                         "description": "Optional named encrypted profile (persisted to <data_dir>/profiles/<name>.enc)"
+                    },
+                    "engine": {
+                        "type": "string",
+                        "enum": ["auto", "http", "lightpanda"],
+                        "description": "Browser engine tier: 'auto' (default: fast Tier-0 HTTP/DOM, auto-escalates to Lightpanda on SPA shells), 'http' (Tier-0 native HTTP+DOM only, fastest for static HTML/forms), or 'lightpanda' (Tier-1 Zig+V8 CDP for JS-heavy SPAs)."
                     }
                 },
                 "required": []
