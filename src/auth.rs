@@ -2,7 +2,7 @@ use axum::http::HeaderMap;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
-use crate::config::{McpAuthMode, McpConfig};
+use crate::config::{EngineMode, McpAuthMode, McpConfig};
 use crate::error::{BrowserError, Result};
 use crate::secrets::SecretMetadata;
 
@@ -86,6 +86,8 @@ pub struct McpClientIdentity {
     pub allowed_profiles: Vec<String>,
     /// May create/use sessions with no named profile (ephemeral cookie jar).
     pub allow_ephemeral: bool,
+    /// Allowed browser engines (`"*"`, `"auto"`, `"http"`, `"lightpanda"`).
+    pub allow_engines: Vec<String>,
 }
 
 /// Glob match where `*` matches any run of characters (including none).
@@ -117,6 +119,7 @@ impl McpClientIdentity {
             name: "local".to_string(),
             allowed_profiles: vec!["*".to_string()],
             allow_ephemeral: true,
+            allow_engines: vec!["*".to_string()],
         }
     }
 
@@ -175,6 +178,26 @@ impl McpClientIdentity {
         }
     }
 
+    pub fn allows_engine(&self, engine: EngineMode) -> bool {
+        let name = engine.as_str();
+        self.allow_engines
+            .iter()
+            .any(|e| e == "*" || e.eq_ignore_ascii_case(name))
+    }
+
+    pub fn check_engine(&self, engine: EngineMode) -> Result<()> {
+        if self.allows_engine(engine) {
+            Ok(())
+        } else {
+            Err(BrowserError::Forbidden(format!(
+                "client '{}' is not allowed to use engine '{}' (allowed: {:?})",
+                self.name,
+                engine.as_str(),
+                self.allow_engines
+            )))
+        }
+    }
+
     pub fn check_owner(&self, owner: Option<&str>) -> Result<()> {
         if self.allows_all() {
             return Ok(());
@@ -198,6 +221,19 @@ struct CompiledClient {
     token_hash: [u8; 32],
     allowed_profiles: Vec<String>,
     allow_ephemeral: bool,
+    allow_engines: Vec<String>,
+}
+
+fn normalize_allow_engine(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "*" => Ok("*".to_string()),
+        "auto" => Ok("auto".to_string()),
+        "http" | "tier0" => Ok("http".to_string()),
+        "lightpanda" | "tier1" | "cdp" => Ok("lightpanda".to_string()),
+        other => Err(BrowserError::Config(format!(
+            "invalid allow_engines entry '{other}': expected *, auto, http, or lightpanda"
+        ))),
+    }
 }
 
 #[derive(Clone)]
@@ -216,11 +252,16 @@ impl McpAuthorizer {
                 ));
             }
             let token_hash = decode_sha256_hex(&c.token_sha256)?;
+            let mut allow_engines = Vec::with_capacity(c.allow_engines.len());
+            for raw in &c.allow_engines {
+                allow_engines.push(normalize_allow_engine(raw)?);
+            }
             compiled.push(CompiledClient {
                 name: c.name.trim().to_string(),
                 token_hash,
                 allowed_profiles: c.allowed_profiles.clone(),
                 allow_ephemeral: c.allow_ephemeral,
+                allow_engines,
             });
         }
         Ok(Self {
@@ -281,6 +322,7 @@ impl McpAuthorizer {
                     name: "unauthenticated".to_string(),
                     allowed_profiles: Vec::new(),
                     allow_ephemeral: false,
+                    allow_engines: Vec::new(),
                 })
             }
             (McpAuthMode::Enforce, Err(e)) => Err(e),
@@ -346,6 +388,7 @@ impl McpAuthorizer {
                 name: c.name.clone(),
                 allowed_profiles: c.allowed_profiles.clone(),
                 allow_ephemeral: c.allow_ephemeral,
+                allow_engines: c.allow_engines.clone(),
             }),
             None => Err(BrowserError::Unauthorized(
                 "invalid MCP bearer token".to_string(),

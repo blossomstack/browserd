@@ -92,6 +92,10 @@ enum Commands {
         /// Allowed profile name (repeatable; use "*" for unrestricted)
         #[arg(long = "profile", default_value = "*")]
         profiles: Vec<String>,
+
+        /// Allowed browser engine (repeatable: *, auto, http, lightpanda; default "*")
+        #[arg(long = "engine", default_value = "*")]
+        engines: Vec<String>,
     },
 }
 
@@ -192,12 +196,17 @@ fn parse_ttl_secs(raw: &str) -> anyhow::Result<Option<i64>> {
 async fn run_cli_command(cmd: Commands) -> anyhow::Result<()> {
     let client = reqwest::Client::new();
     match cmd {
-        Commands::TokenGen { name, profiles } => {
+        Commands::TokenGen {
+            name,
+            profiles,
+            engines,
+        } => {
             let (token, hash) = generate_bearer_token();
             let env_entry = json!([{
                 "name": name,
                 "token_sha256": hash,
                 "allowed_profiles": profiles,
+                "allow_engines": engines,
             }]);
             println!("Plaintext token (give to client; NEVER commit to git):\n  {token}\n");
             println!("SHA-256 hash (safe for config.toml / env):\n  {hash}\n");
@@ -207,7 +216,8 @@ async fn run_cli_command(cmd: Commands) -> anyhow::Result<()> {
             println!("  [[mcp.clients]]");
             println!("  name = \"{name}\"");
             println!("  token_sha256 = \"{hash}\"");
-            println!("  allowed_profiles = {profiles:?}\n");
+            println!("  allowed_profiles = {profiles:?}");
+            println!("  allow_engines = {engines:?}\n");
             println!("BROWSERD_MCP_CLIENTS env snippet:");
             println!(
                 "  BROWSERD_MCP_CLIENTS='{}'",

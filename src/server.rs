@@ -399,6 +399,15 @@ async fn create_session_handler(
     ) {
         return scrubbed_error(&state, e);
     }
+    let effective_engine = engine.unwrap_or(state.config.defaults.engine);
+    if let Err(e) = state.mcp_auth.enforce_or_log(
+        &client,
+        profile.as_deref(),
+        "rest_session_create_engine",
+        client.check_engine(effective_engine),
+    ) {
+        return scrubbed_error(&state, e);
+    }
     let owner = (state.mcp_auth.mode() != McpAuthMode::Off).then(|| client.name.clone());
     match state
         .create_session_for_client(profile, engine, owner)
@@ -1362,6 +1371,13 @@ async fn dispatch_mcp_tool(
             let engine: Option<EngineMode> = args
                 .get("engine")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let effective_engine = engine.unwrap_or(state.config.defaults.engine);
+            state.mcp_auth.enforce_or_log(
+                client,
+                profile.as_deref(),
+                "session_create_engine",
+                client.check_engine(effective_engine),
+            )?;
             let owner = if state.mcp_auth.mode() == McpAuthMode::Off {
                 None
             } else {
