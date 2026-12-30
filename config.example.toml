@@ -6,6 +6,26 @@ idle_timeout_secs = 300
 # vault_path = "./secrets.vault.json"
 # vault_passphrase = "change-me-or-set-BROWSERD_VAULT_PASSPHRASE"
 
+[mcp]
+# `/mcp` auth rollout mode: "off" | "log" | "enforce" (or env BROWSERD_MCP_AUTH)
+# Start with "log" to observe unauthenticated/disallowed callers without breaking them,
+# then switch to "enforce" once every caller sends a bearer token.
+mode = "log"
+
+# Generate hashed client entries with:
+#   browserd token-gen --name marketing --profile blossomstack-marketing
+# You can also pass clients via JSON env var BROWSERD_MCP_CLIENTS.
+#
+# [[mcp.clients]]
+# name = "marketing"
+# token_sha256 = "sha256:<64-hex-chars>"
+# allowed_profiles = ["blossomstack-marketing"]
+#
+# [[mcp.clients]]
+# name = "admin"
+# token_sha256 = "sha256:<64-hex-chars>"
+# allowed_profiles = ["*"]
+
 [lightpanda]
 binary = "lightpanda"
 # cdp_endpoint = "ws://lightpanda:9222"

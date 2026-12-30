@@ -35,6 +35,9 @@ pub enum BrowserError {
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     #[error("vault error: {0}")]
     Vault(String),
 
@@ -54,7 +57,9 @@ impl BrowserError {
             Self::ElementNotFound(_) | Self::SessionNotFound(_) | Self::SecretNotFound(_) => {
                 StatusCode::NOT_FOUND
             }
-            Self::SecurityViolation(_) | Self::SecretExpired(_) => StatusCode::FORBIDDEN,
+            Self::SecurityViolation(_) | Self::SecretExpired(_) | Self::Forbidden(_) => {
+                StatusCode::FORBIDDEN
+            }
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Http(_) => StatusCode::BAD_GATEWAY,
             Self::Vault(_) | Self::Config(_) | Self::Internal(_) => {
