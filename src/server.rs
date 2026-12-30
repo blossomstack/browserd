@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::auth::{constant_time_eq, McpAuthorizer, McpClientIdentity};
-use crate::backend::{BrowserBackend, HybridBackend};
+use crate::backend::{BrowserBackend, HybridBackend, SessionEnginePolicy};
 use crate::cdp::LightpandaProcessManager;
 use crate::config::{Config, EngineMode, McpAuthMode};
 use crate::error::{BrowserError, Result};
@@ -129,6 +129,22 @@ impl AppState {
         engine: Option<EngineMode>,
         owner_client: Option<String>,
     ) -> Result<String> {
+        self.create_session_with_policy(
+            profile,
+            engine,
+            owner_client,
+            SessionEnginePolicy::unrestricted(),
+        )
+        .await
+    }
+
+    pub async fn create_session_with_policy(
+        &self,
+        profile: Option<String>,
+        engine: Option<EngineMode>,
+        owner_client: Option<String>,
+        engine_policy: SessionEnginePolicy,
+    ) -> Result<String> {
         let (jar, persistence) = match &profile {
             Some(name) => {
                 let pass = self.profile_passphrase.clone().ok_or_else(|| {
@@ -147,12 +163,13 @@ impl AppState {
         };
 
         let id = Uuid::new_v4().to_string();
-        let backend: Box<dyn BrowserBackend> = Box::new(HybridBackend::with_engine_override(
+        let backend: Box<dyn BrowserBackend> = Box::new(HybridBackend::with_policy(
             Arc::clone(&self.config),
             Arc::clone(&self.lp_manager),
             jar,
             persistence,
             engine,
+            engine_policy,
         ));
         let mut sessions = self.sessions.write().await;
         sessions.insert(
@@ -165,6 +182,64 @@ impl AppState {
             },
         );
         Ok(id)
+    }
+
+    /// Resolve the session engine for a client, honoring `allow_engines`:
+    /// - Explicit `engine` is checked against `allow_engines` (403 in enforce, logged in log).
+    /// - Omitted `engine` when default is `auto` and client only allows `http` (or only `lightpanda`)
+    ///   automatically resolves to that allowed engine instead of rejecting.
+    fn resolve_session_engine_for_client(
+        &self,
+        client: &McpClientIdentity,
+        profile: Option<&str>,
+        requested: Option<EngineMode>,
+        action: &str,
+    ) -> Result<(Option<EngineMode>, SessionEnginePolicy)> {
+        let policy = SessionEnginePolicy {
+            client_name: client.name.clone(),
+            profile: profile.map(str::to_string),
+            mode: self.mcp_auth.mode(),
+            allow_http: client.allows_engine(EngineMode::Http),
+            allow_lightpanda: client.allows_engine(EngineMode::Lightpanda),
+        };
+
+        let resolved = match requested {
+            Some(req_engine) => {
+                self.mcp_auth.enforce_or_log(
+                    client,
+                    profile,
+                    action,
+                    client.check_engine(req_engine),
+                )?;
+                Some(req_engine)
+            }
+            None => {
+                let default_engine = self.config.defaults.engine;
+                if client.allows_engine(default_engine) {
+                    None
+                } else if default_engine == EngineMode::Auto
+                    && policy.allow_http
+                    && !policy.allow_lightpanda
+                {
+                    Some(EngineMode::Http)
+                } else if default_engine == EngineMode::Auto
+                    && policy.allow_lightpanda
+                    && !policy.allow_http
+                {
+                    Some(EngineMode::Lightpanda)
+                } else {
+                    self.mcp_auth.enforce_or_log(
+                        client,
+                        profile,
+                        action,
+                        client.check_engine(default_engine),
+                    )?;
+                    None
+                }
+            }
+        };
+
+        Ok((resolved, policy))
     }
 
     pub async fn get_session(&self, id: &str) -> Result<SharedBackend> {
@@ -399,18 +474,18 @@ async fn create_session_handler(
     ) {
         return scrubbed_error(&state, e);
     }
-    let effective_engine = engine.unwrap_or(state.config.defaults.engine);
-    if let Err(e) = state.mcp_auth.enforce_or_log(
+    let (resolved_engine, engine_policy) = match state.resolve_session_engine_for_client(
         &client,
         profile.as_deref(),
+        engine,
         "rest_session_create_engine",
-        client.check_engine(effective_engine),
     ) {
-        return scrubbed_error(&state, e);
-    }
+        Ok(v) => v,
+        Err(e) => return scrubbed_error(&state, e),
+    };
     let owner = (state.mcp_auth.mode() != McpAuthMode::Off).then(|| client.name.clone());
     match state
-        .create_session_for_client(profile, engine, owner)
+        .create_session_with_policy(profile, resolved_engine, owner, engine_policy)
         .await
     {
         Ok(session_id) => scrubbed_json(
@@ -1371,12 +1446,11 @@ async fn dispatch_mcp_tool(
             let engine: Option<EngineMode> = args
                 .get("engine")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
-            let effective_engine = engine.unwrap_or(state.config.defaults.engine);
-            state.mcp_auth.enforce_or_log(
+            let (resolved_engine, engine_policy) = state.resolve_session_engine_for_client(
                 client,
                 profile.as_deref(),
+                engine,
                 "session_create_engine",
-                client.check_engine(effective_engine),
             )?;
             let owner = if state.mcp_auth.mode() == McpAuthMode::Off {
                 None
@@ -1384,7 +1458,7 @@ async fn dispatch_mcp_tool(
                 Some(client.name.clone())
             };
             let sid = state
-                .create_session_for_client(profile, engine, owner)
+                .create_session_with_policy(profile, resolved_engine, owner, engine_policy)
                 .await?;
             Ok(json!({ "session_id": sid }))
         }

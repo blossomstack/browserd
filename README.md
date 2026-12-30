@@ -108,7 +108,11 @@ browserd token-gen --name marketing --profile blossomstack-marketing --engine ht
 - **`log`**: Validates bearer tokens, profile allowlists, and engine allowlists; logs violations (`client` and `profile` only — **never** tokens) as warnings, and allows requests through for zero-downtime rollout.
 - **`enforce`**: Rejects unauthenticated requests with **`401 Unauthorized`** and denies any profile, engine, session, cookie handoff, or secret outside the client's allowlist with **`403 Forbidden`**.
 
-Tokens are stored only as SHA-256 hashes (`sha256:<64-hex>`) and compared in constant time. `allow_engines` defaults to `["*"]` when omitted. Configure clients either in `config.toml`:
+Tokens are stored only as SHA-256 hashes (`sha256:<64-hex>`) and compared in constant time. `allow_engines` defaults to `["*"]` when omitted:
+- When a client with `allow_engines = ["http"]` omits `engine` (and server default is `auto`), `session_create` automatically resolves to `http` instead of rejecting.
+- Under `auto` (e.g. `allow_engines = ["auto", "http"]`), `auto` picks only among engines the client is allowed to use: in `enforce` mode, SPA auto-escalation stays on Tier-0 `http` instead of escalating to Lightpanda, and per-domain `engine = "lightpanda"` routes return **`403 Forbidden`**. In `log` mode, both are logged and allowed through.
+
+Configure clients either in `config.toml`:
 
 ```toml
 [mcp]

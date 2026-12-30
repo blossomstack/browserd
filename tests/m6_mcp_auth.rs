@@ -582,38 +582,39 @@ async fn per_client_allow_engines_enforce_and_log_modes() {
     let client = reqwest::Client::new();
     let mcp = format!("{daemon}/mcp");
 
-    // http-only client: explicit engine="http" -> 200 OK (MCP) & 201 Created (REST)
-    assert_eq!(
-        client
-            .post(&mcp)
-            .bearer_auth(&http_only_tok)
-            .json(&json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": "session_create", "arguments": { "engine": "http" } }
-            }))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        client
-            .post(format!("{daemon}/sessions"))
-            .bearer_auth(&http_only_tok)
-            .json(&json!({ "engine": "http" }))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::CREATED
-    );
+    // http-only client: explicit engine="http" AND omitted engine (default auto -> resolved to http) succeed!
+    for args in [json!({ "engine": "http" }), json!({})] {
+        assert_eq!(
+            client
+                .post(&mcp)
+                .bearer_auth(&http_only_tok)
+                .json(&json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": { "name": "session_create", "arguments": args }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{daemon}/sessions"))
+                .bearer_auth(&http_only_tok)
+                .json(&args)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+    }
 
-    // http-only client: lightpanda, auto, and omitted (defaults to auto) -> 403 Forbidden
+    // http-only client: explicit lightpanda or auto -> 403 Forbidden
     for args in [
         json!({ "engine": "lightpanda" }),
         json!({ "engine": "auto" }),
-        json!({}),
     ] {
         assert_eq!(
             client
@@ -686,5 +687,132 @@ async fn per_client_allow_engines_enforce_and_log_modes() {
             .unwrap()
             .status(),
         StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn allow_engines_blocks_domain_lightpanda_and_skips_spa_escalation() {
+    use browserd::config::DomainProfile;
+
+    // Mock HTTP server returning an unhydrated SPA shell
+    let spa_app = Router::new().route(
+        "/spa",
+        get(|| async {
+            Html(r#"<html><head><title>SPA Shell</title></head><body><div id="root"></div><noscript>Please enable JavaScript</noscript><script src="/app.js"></script></body></html>"#)
+        }),
+    );
+    let spa_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spa_addr = spa_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(spa_listener, spa_app).await.unwrap();
+    });
+
+    let (auto_http_tok, auto_http_hash) = generate_bearer_token();
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case 1: SPA auto-escalation under `allow_engines = ["auto", "http"]` stays on Tier-0 http
+    // (Lightpanda endpoint is intentionally invalid; if escalation were attempted it would fail!)
+    let mut cfg_spa = Config::default();
+    cfg_spa.server.data_dir = dir.path().to_path_buf();
+    cfg_spa.defaults.engine = EngineMode::Auto;
+    cfg_spa.lightpanda.cdp_endpoint = Some("ws://127.0.0.1:1".to_string());
+    cfg_spa.mcp.mode = McpAuthMode::Enforce;
+    cfg_spa.mcp.clients = vec![McpClientConfig {
+        name: "auto-http".into(),
+        token_sha256: auto_http_hash.clone(),
+        allowed_profiles: vec!["*".into()],
+        allow_ephemeral: true,
+        allow_engines: vec!["auto".into(), "http".into()],
+    }];
+
+    let daemon_spa = spawn_daemon(cfg_spa, Arc::new(SecretBroker::new_in_memory())).await;
+    let client = reqwest::Client::new();
+
+    let s1: Value = client
+        .post(format!("{daemon_spa}/sessions"))
+        .bearer_auth(&auto_http_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid1 = s1["session_id"].as_str().unwrap();
+
+    // Navigating to SPA shell stays on Tier-0 http cleanly (200 OK, title "SPA Shell")
+    let nav_spa = client
+        .post(format!("{daemon_spa}/sessions/{sid1}/navigate"))
+        .bearer_auth(&auto_http_tok)
+        .json(&json!({ "url": format!("http://{spa_addr}/spa") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nav_spa.status(), StatusCode::OK);
+    let snap: Value = nav_spa.json().await.unwrap();
+    assert_eq!(snap["title"], "SPA Shell");
+
+    // Case 2: Per-domain `engine = "lightpanda"` route (like glama.ai -> lightpanda)
+    // is denied with 403 Forbidden in enforce mode for a client without `lightpanda`!
+    let mut cfg_domain = Config::default();
+    cfg_domain.server.data_dir = dir.path().to_path_buf();
+    cfg_domain.defaults.engine = EngineMode::Auto;
+    cfg_domain.lightpanda.cdp_endpoint = Some("ws://127.0.0.1:1".to_string());
+    cfg_domain.domains.insert(
+        "127.0.0.1".to_string(),
+        DomainProfile {
+            engine: Some(EngineMode::Lightpanda),
+            ..Default::default()
+        },
+    );
+    cfg_domain.mcp.mode = McpAuthMode::Enforce;
+    cfg_domain.mcp.clients = vec![McpClientConfig {
+        name: "auto-http".into(),
+        token_sha256: auto_http_hash,
+        allowed_profiles: vec!["*".into()],
+        allow_ephemeral: true,
+        allow_engines: vec!["auto".into(), "http".into()],
+    }];
+
+    let daemon_dom = spawn_daemon(cfg_domain, Arc::new(SecretBroker::new_in_memory())).await;
+    let s2: Value = client
+        .post(format!("{daemon_dom}/sessions"))
+        .bearer_auth(&auto_http_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid2 = s2["session_id"].as_str().unwrap();
+
+    // REST navigate -> 403 Forbidden
+    assert_eq!(
+        client
+            .post(format!("{daemon_dom}/sessions/{sid2}/navigate"))
+            .bearer_auth(&auto_http_tok)
+            .json(&json!({ "url": format!("http://{spa_addr}/spa") }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // MCP navigate -> 403 Forbidden
+    assert_eq!(
+        client
+            .post(format!("{daemon_dom}/mcp"))
+            .bearer_auth(&auto_http_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "navigate", "arguments": { "session_id": sid2, "url": format!("http://{spa_addr}/spa") } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
     );
 }
