@@ -185,6 +185,24 @@ impl McpClientIdentity {
             .any(|e| e == "*" || e.eq_ignore_ascii_case(name))
     }
 
+    /// Effective concrete engine permissions `(allow_http, allow_lightpanda)` used during
+    /// `auto` navigation and per-domain engine routing.
+    ///
+    /// - `"*"` allows both.
+    /// - `["auto"]` alone (with neither `"http"` nor `"lightpanda"` listed) allows both
+    ///   concrete engines.
+    /// - Otherwise, only the explicitly listed concrete engines are allowed (e.g.
+    ///   `["auto", "lightpanda"]` -> `(false, true)`, `["auto", "http"]` -> `(true, false)`).
+    pub fn concrete_engine_permissions(&self) -> (bool, bool) {
+        let has_http = self.allows_engine(EngineMode::Http);
+        let has_lp = self.allows_engine(EngineMode::Lightpanda);
+        if !has_http && !has_lp && self.allows_engine(EngineMode::Auto) {
+            (true, true)
+        } else {
+            (has_http, has_lp)
+        }
+    }
+
     pub fn check_engine(&self, engine: EngineMode) -> Result<()> {
         if self.allows_engine(engine) {
             Ok(())

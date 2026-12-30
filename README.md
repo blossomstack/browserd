@@ -109,8 +109,12 @@ browserd token-gen --name marketing --profile blossomstack-marketing --engine ht
 - **`enforce`**: Rejects unauthenticated requests with **`401 Unauthorized`** and denies any profile, engine, session, cookie handoff, or secret outside the client's allowlist with **`403 Forbidden`**.
 
 Tokens are stored only as SHA-256 hashes (`sha256:<64-hex>`) and compared in constant time. `allow_engines` defaults to `["*"]` when omitted:
-- When a client with `allow_engines = ["http"]` omits `engine` (and server default is `auto`), `session_create` automatically resolves to `http` instead of rejecting.
-- Under `auto` (e.g. `allow_engines = ["auto", "http"]`), `auto` picks only among engines the client is allowed to use: in `enforce` mode, SPA auto-escalation stays on Tier-0 `http` instead of escalating to Lightpanda, and per-domain `engine = "lightpanda"` routes return **`403 Forbidden`**. In `log` mode, both are logged and allowed through.
+- When a client with `allow_engines = ["http"]` (or `["lightpanda"]`) omits `engine` and the server default is `auto`, `session_create` resolves to that allowed engine instead of rejecting.
+- Under `auto`, navigation only ever uses engines the client is allowed to use:
+  - `["auto"]` by itself allows both concrete engines (`http` and `lightpanda`).
+  - `["auto", "http"]` stays on Tier-0 `http` (skips SPA auto-escalation to Lightpanda) and returns **`403 Forbidden`** on per-domain `engine = "lightpanda"` routes in `enforce` mode.
+  - `["auto", "lightpanda"]` skips Tier-0 `http` and routes directly to Tier-1 Lightpanda (and returns **`403 Forbidden`** on per-domain `engine = "http"` routes) in `enforce` mode.
+  - In `log` mode, all disallowed engine resolutions are logged and allowed through.
 
 Configure clients either in `config.toml`:
 

@@ -816,3 +816,152 @@ async fn allow_engines_blocks_domain_lightpanda_and_skips_spa_escalation() {
         StatusCode::FORBIDDEN
     );
 }
+
+#[tokio::test]
+async fn allow_engines_auto_respects_http_allowlist_and_auto_alone_allows_both() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let page_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&page_hits);
+    let mock_app = Router::new()
+        .route(
+            "/plain",
+            get(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Html("<html><head><title>Plain Page</title></head><body><p>Hello world</p></body></html>")
+                }
+            }),
+        )
+        .route(
+            "/spa",
+            get(|| async {
+                Html(r#"<html><head><title>SPA Shell</title></head><body><div id="root"></div><noscript>Please enable JavaScript</noscript><script src="/app.js"></script></body></html>"#)
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let (auto_lp_tok, auto_lp_hash) = generate_bearer_token();
+    let (auto_only_tok, auto_only_hash) = generate_bearer_token();
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.defaults.engine = EngineMode::Auto;
+    // Unreachable CDP endpoint so any Tier-1 attempt fails deterministically without spawning a binary.
+    cfg.lightpanda.cdp_endpoint = Some("ws://127.0.0.1:1".to_string());
+    cfg.mcp.mode = McpAuthMode::Enforce;
+    cfg.mcp.clients = vec![
+        McpClientConfig {
+            name: "auto-lp".into(),
+            token_sha256: auto_lp_hash,
+            allowed_profiles: vec!["*".into()],
+            allow_ephemeral: true,
+            allow_engines: vec!["auto".into(), "lightpanda".into()],
+        },
+        McpClientConfig {
+            name: "auto-only".into(),
+            token_sha256: auto_only_hash,
+            allowed_profiles: vec!["*".into()],
+            allow_ephemeral: true,
+            allow_engines: vec!["auto".into()],
+        },
+    ];
+
+    let daemon = spawn_daemon(cfg.clone(), Arc::new(SecretBroker::new_in_memory())).await;
+    let client = reqwest::Client::new();
+
+    // Case 1: `allow_engines = ["auto", "lightpanda"]` in enforce mode MUST NOT run Tier-0 http.
+    let s_lp: Value = client
+        .post(format!("{daemon}/sessions"))
+        .bearer_auth(&auto_lp_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_lp = s_lp["session_id"].as_str().unwrap();
+
+    let nav_lp = client
+        .post(format!("{daemon}/sessions/{sid_lp}/navigate"))
+        .bearer_auth(&auto_lp_tok)
+        .json(&json!({ "url": format!("http://{mock_addr}/plain") }))
+        .send()
+        .await
+        .unwrap();
+    // Routed directly to Lightpanda (which fails on ws://127.0.0.1:1), never touching Tier-0 http.
+    assert_eq!(nav_lp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        page_hits.load(Ordering::SeqCst),
+        0,
+        "Tier-0 http must not be called for allow_engines = [\"auto\", \"lightpanda\"]"
+    );
+
+    // Case 2: `allow_engines = ["auto"]` alone allows both http and lightpanda.
+    let s_auto: Value = client
+        .post(format!("{daemon}/sessions"))
+        .bearer_auth(&auto_only_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_auto = s_auto["session_id"].as_str().unwrap();
+
+    // Plain page runs on Tier-0 http cleanly.
+    let nav_plain = client
+        .post(format!("{daemon}/sessions/{sid_auto}/navigate"))
+        .bearer_auth(&auto_only_tok)
+        .json(&json!({ "url": format!("http://{mock_addr}/plain") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nav_plain.status(), StatusCode::OK);
+    let snap: Value = nav_plain.json().await.unwrap();
+    assert_eq!(snap["title"], "Plain Page");
+    assert_eq!(page_hits.load(Ordering::SeqCst), 1);
+
+    // SPA shell attempts Tier-1 Lightpanda escalation (500 against unreachable CDP endpoint).
+    let nav_spa = client
+        .post(format!("{daemon}/sessions/{sid_auto}/navigate"))
+        .bearer_auth(&auto_only_tok)
+        .json(&json!({ "url": format!("http://{mock_addr}/spa") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nav_spa.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Case 3: `allow_engines = ["auto", "lightpanda"]` in log mode logs and allows Tier-0 http through.
+    let mut log_cfg = cfg;
+    log_cfg.mcp.mode = McpAuthMode::Log;
+    let log_daemon = spawn_daemon(log_cfg, Arc::new(SecretBroker::new_in_memory())).await;
+    let s_log: Value = client
+        .post(format!("{log_daemon}/sessions"))
+        .bearer_auth(&auto_lp_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_log = s_log["session_id"].as_str().unwrap();
+    let nav_log = client
+        .post(format!("{log_daemon}/sessions/{sid_log}/navigate"))
+        .bearer_auth(&auto_lp_tok)
+        .json(&json!({ "url": format!("http://{mock_addr}/plain") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nav_log.status(), StatusCode::OK);
+    assert_eq!(page_hits.load(Ordering::SeqCst), 2);
+}
