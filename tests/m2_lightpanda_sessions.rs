@@ -134,6 +134,18 @@ async fn handle_cdp_socket(socket: WebSocket, state: Arc<Mutex<MockCdpState>>) {
                         json!({ "result": { "type": "string", "value": st.current_url } })
                     } else if expr.contains("outerHTML") {
                         json!({ "result": { "type": "string", "value": st.current_html } })
+                    } else if expr.contains("JSON.stringify(out)") {
+                        // Return live non-password input values (simulating browser DOM `.value` readback)
+                        let mut live = serde_json::Map::new();
+                        for (&idx, val) in &st.filled {
+                            // Index 1 on /spa-login is type="password" -> skipped in JS
+                            if st.current_url.ends_with("/spa-login") && idx == 1 {
+                                continue;
+                            }
+                            live.insert(format!("@{}", idx + 1), Value::String(val.clone()));
+                        }
+                        let serialized = serde_json::to_string(&Value::Object(live)).unwrap();
+                        json!({ "result": { "type": "string", "value": serialized } })
                     } else if expr.contains("dispatchEvent(new Event(\"input\"") {
                         // Extract index `els[N]` and value from `desc.set.call(el, "<val>")`
                         if let Some((idx, val)) = parse_injected_fill(expr) {
@@ -388,7 +400,7 @@ async fn tier1_cdp_login_totp_security_guards_hooks_and_scrubber() {
         StatusCode::OK
     );
 
-    // Snapshot MUST NOT expose password or live TOTP
+    // Snapshot MUST read back non-secret filled value (@1 email) while NEVER exposing password or live TOTP
     let snap_raw = client
         .get(format!("{daemon}/sessions/{sid}/snapshot"))
         .send()
@@ -399,6 +411,28 @@ async fn tier1_cdp_login_totp_security_guards_hooks_and_scrubber() {
         .unwrap();
     assert!(!snap_raw.contains(SPA_PASS));
     assert!(!snap_raw.contains(&generate_totp_now(SPA_TOTP_SEED).unwrap()));
+    let snap_val: Value = serde_json::from_str(&snap_raw).unwrap();
+    let email_el = snap_val["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["ref_id"] == "@1")
+        .unwrap();
+    assert_eq!(email_el["value"], SPA_EMAIL);
+    let pw_el = snap_val["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["ref_id"] == "@2")
+        .unwrap();
+    assert!(pw_el.get("value").is_none());
+    let totp_el = snap_val["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["ref_id"] == "@3")
+        .unwrap();
+    assert!(totp_el.get("value").is_none());
 
     // Click submit -> lands on Hydrated SPA Dashboard and syncs cookie to SessionJar
     let dash: Value = client
