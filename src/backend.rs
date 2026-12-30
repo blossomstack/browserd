@@ -142,7 +142,12 @@ impl Tier0HttpBackend {
 
     fn apply_response(&mut self, final_url: Url, html: String) -> DomSnapshot {
         self.clear_field_state();
-        let distilled = distill_html(&final_url, &html, &self.field_values, &self.secret_filled_refs);
+        let distilled = distill_html(
+            &final_url,
+            &html,
+            &self.field_values,
+            &self.secret_filled_refs,
+        );
         self.history.push(final_url.to_string());
         self.current_url = Some(final_url);
         self.current_html = html;
@@ -379,9 +384,11 @@ impl BrowserBackend for Tier0HttpBackend {
             .ok_or_else(|| BrowserError::Internal(format!("form {form_idx} missing")))?;
 
         let action_url = match form.action.as_deref() {
-            Some(action) if !action.trim().is_empty() => current_url
-                .join(action.trim())
-                .map_err(|e| BrowserError::InvalidUrl(format!("invalid form action '{action}': {e}")))?,
+            Some(action) if !action.trim().is_empty() => {
+                current_url.join(action.trim()).map_err(|e| {
+                    BrowserError::InvalidUrl(format!("invalid form action '{action}': {e}"))
+                })?
+            }
             _ => current_url.clone(),
         };
 
@@ -557,7 +564,10 @@ impl HybridBackend {
                 self.session_jar
                     .save_profile(&p.data_dir, &p.profile_name, p.passphrase.as_str())
             {
-                tracing::warn!("failed to persist encrypted profile '{}': {e}", p.profile_name);
+                tracing::warn!(
+                    "failed to persist encrypted profile '{}': {e}",
+                    p.profile_name
+                );
             }
         }
     }
@@ -566,13 +576,10 @@ impl HybridBackend {
         if let Some(ov) = self.engine_override {
             return ov;
         }
-        let parsed = Url::parse(raw_url).ok().or_else(|| {
-            self.current_url().and_then(|base| base.join(raw_url).ok())
-        });
-        let host = parsed
-            .as_ref()
-            .and_then(|u| u.host_str())
-            .unwrap_or("");
+        let parsed = Url::parse(raw_url)
+            .ok()
+            .or_else(|| self.current_url().and_then(|base| base.join(raw_url).ok()));
+        let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("");
         self.config.resolve_domain(host).engine
     }
 }
@@ -651,12 +658,13 @@ impl BrowserBackend for HybridBackend {
     async fn snapshot(&self) -> Result<DomSnapshot> {
         match self.active_tier {
             ActiveTier::Tier0 => self.tier0.snapshot().await,
-            ActiveTier::Tier1 => self
-                .tier1
-                .as_ref()
-                .ok_or(BrowserError::NoActivePage)?
-                .snapshot()
-                .await,
+            ActiveTier::Tier1 => {
+                self.tier1
+                    .as_ref()
+                    .ok_or(BrowserError::NoActivePage)?
+                    .snapshot()
+                    .await
+            }
         }
     }
 

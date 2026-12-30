@@ -218,7 +218,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/secrets", post(admin_secrets_handler))
         .route("/admin/cookies", post(admin_cookies_handler))
         .route("/admin/handoffs", get(admin_handoffs_list_handler))
-        .route("/admin/handoffs/{id}", delete(admin_handoffs_delete_handler))
+        .route(
+            "/admin/handoffs/{id}",
+            delete(admin_handoffs_delete_handler),
+        )
         .route("/admin/status", get(admin_status_handler))
         .route(
             "/mcp",
@@ -234,7 +237,8 @@ async fn ui_handler() -> Html<&'static str> {
 }
 
 fn scrubbed_json<T: Serialize>(state: &AppState, status: StatusCode, payload: &T) -> Response {
-    let mut val = serde_json::to_value(payload).unwrap_or_else(|_| json!({ "error": "serialization error" }));
+    let mut val =
+        serde_json::to_value(payload).unwrap_or_else(|_| json!({ "error": "serialization error" }));
     state.secrets.scrub_json(&mut val);
     (status, Json(val)).into_response()
 }
@@ -262,10 +266,7 @@ async fn health_handler(State(state): State<AppState>) -> Response {
     )
 }
 
-async fn admin_status_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn admin_status_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(e) = verify_admin_auth(&state, &headers) {
         return scrubbed_error(&state, e);
     }
@@ -312,10 +313,7 @@ async fn create_session_handler(
     }
 }
 
-async fn close_session_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn close_session_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.close_session(&id).await {
         Ok(()) => scrubbed_json(&state, StatusCode::OK, &json!({ "ok": true })),
         Err(e) => scrubbed_error(&state, e),
@@ -343,10 +341,7 @@ async fn navigate_handler(
     }
 }
 
-async fn snapshot_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn snapshot_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let sess = match state.get_session(&id).await {
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
@@ -452,10 +447,7 @@ async fn submit_handler(
     }
 }
 
-async fn cookies_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn cookies_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let sess = match state.get_session(&id).await {
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
@@ -506,7 +498,9 @@ fn verify_admin_auth(state: &AppState, headers: &HeaderMap) -> Result<()> {
         .ok_or_else(|| BrowserError::Unauthorized("expected Bearer token".to_string()))?;
 
     if !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
-        return Err(BrowserError::Unauthorized("invalid admin token".to_string()));
+        return Err(BrowserError::Unauthorized(
+            "invalid admin token".to_string(),
+        ));
     }
     Ok(())
 }
@@ -701,7 +695,7 @@ async fn admin_handoffs_list_handler(
     }
     let guard = state.handoffs.read().await;
     let mut items: Vec<HandoffRecord> = guard.values().cloned().collect();
-    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    items.sort_by_key(|h| std::cmp::Reverse(h.created_at));
     scrubbed_json(&state, StatusCode::OK, &json!({ "handoffs": items }))
 }
 
@@ -759,10 +753,7 @@ async fn mcp_delete_handler() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn mcp_http_handler(
-    State(state): State<AppState>,
-    Json(payload): Json<Value>,
-) -> Response {
+async fn mcp_http_handler(State(state): State<AppState>, Json(payload): Json<Value>) -> Response {
     match payload {
         Value::Array(items) => {
             if items.is_empty() {
@@ -869,14 +860,9 @@ pub async fn run_mcp_stdio(state: AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn handle_mcp_request(
-    state: &AppState,
-    req: JsonRpcRequest,
-) -> Option<JsonRpcResponse> {
+pub async fn handle_mcp_request(state: &AppState, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
     // All JSON-RPC notifications have no id and MUST NOT receive a response body
-    if req.id.is_none() {
-        return None;
-    }
+    req.id.as_ref()?;
     let id = req.id.clone().unwrap_or(Value::Null);
 
     if req.jsonrpc != "2.0" {
@@ -893,10 +879,11 @@ pub async fn handle_mcp_request(
 
     let outcome: std::result::Result<Value, JsonRpcError> = match req.method.as_str() {
         "initialize" => {
-            let negotiated = match req.params.get("protocolVersion").and_then(|v| v.as_str()) {
-                Some(v @ ("2025-06-18" | "2025-03-26" | "2024-11-05")) => v,
-                _ => "2025-03-26",
-            };
+            let negotiated = req
+                .params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("2025-03-26");
             Ok(json!({
                 "protocolVersion": negotiated,
                 "capabilities": {
@@ -950,7 +937,10 @@ async fn handle_mcp_tool_call(
             code: -32602,
             message: "missing tool 'name'".to_string(),
         })?;
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     if !matches!(
         name,
@@ -1074,9 +1064,7 @@ async fn dispatch_mcp_tool(state: &AppState, name: &str, args: &Value) -> Result
                 .current_url()
                 .map(|u| u.to_string())
                 .ok_or(BrowserError::NoActivePage)?;
-            let origin = guard
-                .current_origin()
-                .ok_or(BrowserError::NoActivePage)?;
+            let origin = guard.current_origin().ok_or(BrowserError::NoActivePage)?;
             let profile = guard.profile_name().map(str::to_string);
             drop(guard);
 

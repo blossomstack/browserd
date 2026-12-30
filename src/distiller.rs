@@ -655,11 +655,21 @@ mod tests {
         assert!(!out.snapshot.tree.contains("super-secret-pw"));
         assert!(!out.snapshot.tree.contains("123456"));
 
-        let pw_el = out.snapshot.elements.iter().find(|e| e.ref_id == "@2").unwrap();
+        let pw_el = out
+            .snapshot
+            .elements
+            .iter()
+            .find(|e| e.ref_id == "@2")
+            .unwrap();
         assert_eq!(pw_el.value, None);
         assert!(pw_el.secret_filled);
 
-        let totp_el = out.snapshot.elements.iter().find(|e| e.ref_id == "@3").unwrap();
+        let totp_el = out
+            .snapshot
+            .elements
+            .iter()
+            .find(|e| e.ref_id == "@3")
+            .unwrap();
         assert_eq!(totp_el.value, None);
         assert!(totp_el.secret_filled);
 

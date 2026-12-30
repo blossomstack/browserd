@@ -283,7 +283,9 @@ impl LightpandaBackend {
         }
 
         // Fallback: DOM.getDocument + DOM.getOuterHTML
-        let doc = self.cdp_call("DOM.getDocument", json!({ "depth": 1 })).await?;
+        let doc = self
+            .cdp_call("DOM.getDocument", json!({ "depth": 1 }))
+            .await?;
         let node_id = doc
             .pointer("/root/nodeId")
             .and_then(|v| v.as_i64())
@@ -308,10 +310,7 @@ impl LightpandaBackend {
                 }
             }
         }
-        let url = self
-            .current_url
-            .clone()
-            .ok_or(BrowserError::NoActivePage)?;
+        let url = self.current_url.clone().ok_or(BrowserError::NoActivePage)?;
         let html = self.fetch_html().await?;
         let distilled = distill_html(&url, &html, &HashMap::new(), &self.secret_filled_refs);
         self.current_snapshot = Some(distilled.snapshot.clone());
@@ -437,8 +436,7 @@ impl BrowserBackend for LightpandaBackend {
         if let Some(ref url) = self.current_url {
             if self.client.is_some() {
                 let html = self.fetch_html().await?;
-                let distilled =
-                    distill_html(url, &html, &HashMap::new(), &self.secret_filled_refs);
+                let distilled = distill_html(url, &html, &HashMap::new(), &self.secret_filled_refs);
                 return Ok(distilled.snapshot);
             }
         }
@@ -586,7 +584,7 @@ impl BrowserBackend for LightpandaBackend {
                 if (form.requestSubmit) form.requestSubmit(); else form.submit();
                 return "OK";
             })()"#
-            .to_string(),
+                .to_string(),
         };
 
         let res = self.eval_string(&js).await?;

@@ -58,9 +58,8 @@ async fn ui_endpoint_admin_status_and_otpauth_totp() {
     assert_eq!(auth_status["lightpanda"]["running"], false);
 
     // 3. otpauth:// URI extraction & live TOTP resolution
-    let uri = format!(
-        "otpauth://totp/Example:alice@example.com?secret={TEST_TOTP_SEED}&issuer=Example"
-    );
+    let uri =
+        format!("otpauth://totp/Example:alice@example.com?secret={TEST_TOTP_SEED}&issuer=Example");
     assert_eq!(extract_totp_seed(&uri).unwrap(), TEST_TOTP_SEED);
 
     let put_resp = client
@@ -81,9 +80,16 @@ async fn ui_endpoint_admin_status_and_otpauth_totp() {
     assert_eq!(put_resp.status(), StatusCode::OK);
 
     let resolved = broker
-        .resolve_for_fill("otp_uri_2fa", "https://example.com", Some("https://example.com"))
+        .resolve_for_fill(
+            "otp_uri_2fa",
+            "https://example.com",
+            Some("https://example.com"),
+        )
         .unwrap();
-    assert_eq!(resolved.expose(), generate_totp_now(TEST_TOTP_SEED).unwrap());
+    assert_eq!(
+        resolved.expose(),
+        generate_totp_now(TEST_TOTP_SEED).unwrap()
+    );
 
     // 4. Verify secret list exposes metadata only (never the seed/URI)
     let list_raw = client
@@ -112,7 +118,10 @@ async fn ui_endpoint_admin_status_and_otpauth_totp() {
     assert!(broker.list_metadata().is_empty());
 
     // 6. Verify SecretKind serialization roundtrip
-    assert_eq!(serde_json::to_string(&SecretKind::Totp).unwrap(), "\"totp\"");
+    assert_eq!(
+        serde_json::to_string(&SecretKind::Totp).unwrap(),
+        "\"totp\""
+    );
 }
 
 #[tokio::test]

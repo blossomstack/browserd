@@ -159,13 +159,14 @@ async fn handle_cdp_socket(socket: WebSocket, state: Arc<Mutex<MockCdpState>>) {
                                     "secure": false,
                                     "httpOnly": true
                                 }));
-                                st.current_url = st
-                                    .current_url
-                                    .replace("/spa-login", "/spa-dashboard");
+                                st.current_url =
+                                    st.current_url.replace("/spa-login", "/spa-dashboard");
                                 st.current_html = "<html><head><title>SPA Dashboard</title></head><body><h1>Hydrated SPA Dashboard</h1><p>Welcome back, agent!</p></body></html>".to_string();
                                 emit_load_event = true;
                             } else {
-                                st.current_html = "<html><body><h1>SPA Login Failed</h1></body></html>".to_string();
+                                st.current_html =
+                                    "<html><body><h1>SPA Login Failed</h1></body></html>"
+                                        .to_string();
                             }
                         } else if st.current_url.ends_with("/spa-echo") {
                             let leaked = st.filled.get(&0).cloned().unwrap_or_default();
@@ -332,7 +333,10 @@ async fn tier1_cdp_login_totp_security_guards_hooks_and_scrubber() {
         .await
         .unwrap();
     assert_eq!(snap["title"], "Hydrated SPA");
-    assert!(snap["text"].as_str().unwrap().contains("Hydrated React Login"));
+    assert!(snap["text"]
+        .as_str()
+        .unwrap()
+        .contains("Hydrated React Login"));
 
     // Verify per-domain hooks were dispatched over CDP
     {
@@ -564,7 +568,10 @@ async fn auto_tier0_to_tier1_escalation_and_cookie_handoff() {
         .unwrap();
 
     assert_eq!(snap["title"], "Hydrated SPA");
-    assert!(snap["text"].as_str().unwrap().contains("Hydrated React Login"));
+    assert!(snap["text"]
+        .as_str()
+        .unwrap()
+        .contains("Hydrated React Login"));
 
     // Verify Tier-0's `pre_auth=tier0-cookie-42` was carried over into Tier-1 via Network.setCookies!
     let st = cdp_state.lock().await;

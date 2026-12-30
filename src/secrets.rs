@@ -643,7 +643,8 @@ mod tests {
         let vault_path = dir.path().join("secrets.vault.json");
 
         {
-            let broker = SecretBroker::open_vault(vault_path.clone(), "correct-horse".into()).unwrap();
+            let broker =
+                SecretBroker::open_vault(vault_path.clone(), "correct-horse".into()).unwrap();
             broker
                 .put_secret(
                     "gh_pass".into(),
@@ -657,7 +658,8 @@ mod tests {
         }
 
         // Reopen with correct passphrase
-        let reopened = SecretBroker::open_vault(vault_path.clone(), "correct-horse".into()).unwrap();
+        let reopened =
+            SecretBroker::open_vault(vault_path.clone(), "correct-horse".into()).unwrap();
         let val = reopened
             .resolve_for_fill("gh_pass", "https://github.com", Some("https://github.com"))
             .unwrap();

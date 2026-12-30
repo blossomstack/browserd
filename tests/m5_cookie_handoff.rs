@@ -344,7 +344,10 @@ async fn end_to_end_challenge_handoff_cookie_import_and_profile_ua_persistence()
         .unwrap();
     assert!(!st_raw.contains(CLEARANCE_VALUE));
     let st_json: Value = serde_json::from_str(&st_raw).unwrap();
-    assert_eq!(st_json["result"]["structuredContent"]["status"], "completed");
+    assert_eq!(
+        st_json["result"]["structuredContent"]["status"],
+        "completed"
+    );
     assert_eq!(st_json["result"]["structuredContent"]["imported_count"], 2);
 
     // 8. Live session immediately passes /gated with the injected cookie + User-Agent!
