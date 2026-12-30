@@ -2,10 +2,10 @@
 FROM rust:1-bookworm AS builder
 
 WORKDIR /src
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-RUN cargo build --release --bin browserd
+RUN cargo build --release --locked --bin browserd
 
 FROM debian:bookworm-slim AS runtime
 
