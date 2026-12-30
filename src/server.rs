@@ -883,6 +883,7 @@ pub async fn handle_mcp_request(state: &AppState, req: JsonRpcRequest) -> Option
                 .params
                 .get("protocolVersion")
                 .and_then(|v| v.as_str())
+                .filter(|v| matches!(*v, "2025-06-18" | "2025-03-26" | "2024-11-05"))
                 .unwrap_or("2025-03-26");
             Ok(json!({
                 "protocolVersion": negotiated,
