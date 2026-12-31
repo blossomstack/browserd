@@ -86,7 +86,7 @@ pub struct McpClientIdentity {
     pub allowed_profiles: Vec<String>,
     /// May create/use sessions with no named profile (ephemeral cookie jar).
     pub allow_ephemeral: bool,
-    /// Allowed browser engines (`"*"`, `"auto"`, `"http"`, `"lightpanda"`).
+    /// Allowed browser engines (`"*"`, `"auto"`, `"http"`, `"lightpanda"`, `"chromium"`).
     pub allow_engines: Vec<String>,
     /// Optional canonical secret-broker space ID bound to this client bearer token (D4).
     pub space_id: Option<String>,
@@ -188,21 +188,24 @@ impl McpClientIdentity {
             .any(|e| e == "*" || e.eq_ignore_ascii_case(name))
     }
 
-    /// Effective concrete engine permissions `(allow_http, allow_lightpanda)` used during
-    /// `auto` navigation and per-domain engine routing.
+    /// Effective concrete engine permissions `(allow_http, allow_lightpanda, allow_chromium)`
+    /// used during `auto` navigation and per-domain engine routing.
     ///
-    /// - `"*"` allows both.
-    /// - `["auto"]` alone (with neither `"http"` nor `"lightpanda"` listed) allows both
-    ///   concrete engines.
+    /// - `"*"` allows all three concrete engines.
+    /// - `["auto"]` alone (with neither `"http"` nor `"lightpanda"` listed) allows `http` and
+    ///   `lightpanda` for auto-escalation, while keeping `chromium` opt-in (`false`).
     /// - Otherwise, only the explicitly listed concrete engines are allowed (e.g.
-    ///   `["auto", "lightpanda"]` -> `(false, true)`, `["auto", "http"]` -> `(true, false)`).
-    pub fn concrete_engine_permissions(&self) -> (bool, bool) {
+    ///   `["auto", "lightpanda"]` -> `(false, true, false)`,
+    ///   `["auto", "chromium"]` -> `(true, true, true)`,
+    ///   `["http", "chromium"]` -> `(true, false, true)`).
+    pub fn concrete_engine_permissions(&self) -> (bool, bool, bool) {
         let has_http = self.allows_engine(EngineMode::Http);
         let has_lp = self.allows_engine(EngineMode::Lightpanda);
+        let has_chromium = self.allows_engine(EngineMode::Chromium);
         if !has_http && !has_lp && self.allows_engine(EngineMode::Auto) {
-            (true, true)
+            (true, true, has_chromium)
         } else {
-            (has_http, has_lp)
+            (has_http, has_lp, has_chromium)
         }
     }
 
@@ -252,8 +255,9 @@ fn normalize_allow_engine(raw: &str) -> Result<String> {
         "auto" => Ok("auto".to_string()),
         "http" | "tier0" => Ok("http".to_string()),
         "lightpanda" | "tier1" | "cdp" => Ok("lightpanda".to_string()),
+        "chromium" | "tier2" => Ok("chromium".to_string()),
         other => Err(BrowserError::Config(format!(
-            "invalid allow_engines entry '{other}': expected *, auto, http, or lightpanda"
+            "invalid allow_engines entry '{other}': expected *, auto, http, lightpanda, or chromium"
         ))),
     }
 }

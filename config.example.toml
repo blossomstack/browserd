@@ -50,8 +50,24 @@ binary = "lightpanda"
 startup_timeout_ms = 5000
 idle_timeout_secs = 300
 
+[chromium]
+# Opt-in on-demand headed Chromium (Xvfb) sidecar launcher URL.
+# Env override: BROWSERD_CHROMIUM_URL
+# When unset, `chromium` engine requests fail closed (503) without affecting http/lightpanda.
+# launcher_url = "http://browserd-chromium:9223"
+# Optional shared bearer secret between browserd and sidecar (env: BROWSERD_CHROMIUM_TOKEN)
+# launcher_token = "change-me-or-set-BROWSERD_CHROMIUM_TOKEN"
+# Max concurrent Chromium sessions (env: BROWSERD_CHROMIUM_MAX_SESSIONS, default: 2)
+max_sessions = 2
+# Idle timeout in seconds (env: BROWSERD_CHROMIUM_IDLE_TIMEOUT_SECS, default: 300)
+idle_timeout_secs = 300
+viewport_width = 1440
+viewport_height = 900
+# Optional explicit desktop User-Agent (when unset, headed Chromium uses its native desktop UA)
+# user_agent = "Mozilla/5.0 ..."
+
 [defaults]
-engine = "auto" # "auto" | "http" | "lightpanda"
+engine = "auto" # "auto" | "http" | "lightpanda" | "chromium"
 user_agent = "browserd/0.2 (AI-Agent)"
 timeout_ms = 15000
 max_redirects = 10
@@ -68,6 +84,10 @@ timeout_ms = 20000
 engine = "lightpanda"
 block_resource_types = ["image", "font", "media", "stylesheet"]
 init_scripts = ["window.__browserd = true;"]
+
+# Route anti-bot protected domains to the opt-in headed Chromium sidecar:
+# [domains."glama.ai"]
+# engine = "chromium"
 
 [domains."*.internal.local"]
 engine = "auto"

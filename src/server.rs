@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::auth::{constant_time_eq, McpAuthorizer, McpClientIdentity};
 use crate::backend::{BrowserBackend, HybridBackend, SessionEnginePolicy};
 use crate::cdp::LightpandaProcessManager;
+use crate::chromium::ChromiumLauncherManager;
 use crate::config::{Config, EngineMode, McpAuthMode, SecretBrokerMode};
 use crate::error::{BrowserError, Result};
 use crate::grant::{
@@ -61,6 +62,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub secrets: Arc<SecretBroker>,
     pub lp_manager: Arc<LightpandaProcessManager>,
+    pub chromium_launcher: Arc<ChromiumLauncherManager>,
     pub mcp_auth: Arc<McpAuthorizer>,
     pub grant_validator: Arc<GrantValidator>,
     sessions: Arc<RwLock<HashMap<String, SessionRecord>>>,
@@ -76,6 +78,7 @@ impl AppState {
         admin_token: Option<String>,
     ) -> Self {
         let lp_manager = Arc::new(LightpandaProcessManager::new(config.lightpanda.clone()));
+        let chromium_launcher = Arc::new(ChromiumLauncherManager::new(config.chromium.clone()));
         let mcp_auth = Arc::new(
             McpAuthorizer::from_config(&config.mcp)
                 .expect("invalid [mcp] client token_sha256 configuration"),
@@ -90,6 +93,7 @@ impl AppState {
             config,
             secrets,
             lp_manager,
+            chromium_launcher,
             mcp_auth,
             grant_validator,
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -164,6 +168,12 @@ impl AppState {
         engine_policy: SessionEnginePolicy,
         grant: Option<SessionGrant>,
     ) -> Result<String> {
+        if engine == Some(EngineMode::Chromium) && !self.chromium_launcher.is_configured() {
+            return Err(BrowserError::ServiceUnavailable(
+                "chromium engine is not configured (set [chromium].launcher_url or BROWSERD_CHROMIUM_URL)".to_string(),
+            ));
+        }
+
         let (jar, persistence) = match &profile {
             Some(name) => {
                 let pass = self.profile_passphrase.clone().ok_or_else(|| {
@@ -185,6 +195,7 @@ impl AppState {
         let backend: Box<dyn BrowserBackend> = Box::new(HybridBackend::with_policy(
             Arc::clone(&self.config),
             Arc::clone(&self.lp_manager),
+            Arc::clone(&self.chromium_launcher),
             jar,
             persistence,
             engine,
@@ -215,13 +226,14 @@ impl AppState {
         requested: Option<EngineMode>,
         action: &str,
     ) -> Result<(Option<EngineMode>, SessionEnginePolicy)> {
-        let (allow_http, allow_lightpanda) = client.concrete_engine_permissions();
+        let (allow_http, allow_lightpanda, allow_chromium) = client.concrete_engine_permissions();
         let policy = SessionEnginePolicy {
             client_name: client.name.clone(),
             profile: profile.map(str::to_string),
             mode: self.mcp_auth.mode(),
             allow_http,
             allow_lightpanda,
+            allow_chromium,
         };
 
         let resolved = match requested {
@@ -241,13 +253,21 @@ impl AppState {
                 } else if default_engine == EngineMode::Auto
                     && policy.allow_http
                     && !policy.allow_lightpanda
+                    && !policy.allow_chromium
                 {
                     Some(EngineMode::Http)
                 } else if default_engine == EngineMode::Auto
                     && policy.allow_lightpanda
                     && !policy.allow_http
+                    && !policy.allow_chromium
                 {
                     Some(EngineMode::Lightpanda)
+                } else if default_engine == EngineMode::Auto
+                    && policy.allow_chromium
+                    && !policy.allow_http
+                    && !policy.allow_lightpanda
+                {
+                    Some(EngineMode::Chromium)
                 } else {
                     self.mcp_auth.enforce_or_log(
                         client,
@@ -680,6 +700,7 @@ fn scrubbed_error(state: &AppState, err: BrowserError) -> Response {
 async fn health_handler(State(state): State<AppState>) -> Response {
     let count = state.sessions.read().await.len();
     let lp = state.lp_manager.status_summary().await;
+    let chromium = state.chromium_launcher.status_summary();
     scrubbed_json(
         &state,
         StatusCode::OK,
@@ -689,7 +710,8 @@ async fn health_handler(State(state): State<AppState>) -> Response {
             "version": env!("CARGO_PKG_VERSION"),
             "sessions": count,
             "default_engine": state.config.defaults.engine,
-            "lightpanda": lp
+            "lightpanda": lp,
+            "chromium": chromium
         }),
     )
 }
@@ -700,6 +722,7 @@ async fn admin_status_handler(State(state): State<AppState>, headers: HeaderMap)
     }
     let count = state.sessions.read().await.len();
     let lp = state.lp_manager.status_summary().await;
+    let chromium = state.chromium_launcher.status_summary();
     let secret_count = state.secrets.list_metadata().len();
     scrubbed_json(
         &state,
@@ -710,7 +733,8 @@ async fn admin_status_handler(State(state): State<AppState>, headers: HeaderMap)
             "sessions": count,
             "secrets": secret_count,
             "default_engine": state.config.defaults.engine,
-            "lightpanda": lp
+            "lightpanda": lp,
+            "chromium": chromium
         }),
     )
 }
@@ -1954,8 +1978,8 @@ fn mcp_tool_definitions() -> Value {
                     },
                     "engine": {
                         "type": "string",
-                        "enum": ["auto", "http", "lightpanda"],
-                        "description": "Browser engine tier: 'auto' (default: fast Tier-0 HTTP/DOM, auto-escalates to Lightpanda on SPA shells), 'http' (Tier-0 native HTTP+DOM only, fastest for static HTML/forms), or 'lightpanda' (Tier-1 Zig+V8 CDP for JS-heavy SPAs)."
+                        "enum": ["auto", "http", "lightpanda", "chromium"],
+                        "description": "Browser engine tier: 'auto' (default: fast Tier-0 HTTP/DOM, auto-escalates to Lightpanda on SPA shells), 'http' (Tier-0 native HTTP+DOM only, fastest for static HTML/forms), 'lightpanda' (Tier-1 Zig+V8 CDP for JS-heavy SPAs), or 'chromium' (opt-in Tier-2 on-demand headed Chromium via Xvfb sidecar for anti-bot resilience)."
                     },
                     "grant": {
                         "type": "string",

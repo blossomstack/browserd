@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -39,8 +40,29 @@ impl CdpClient {
     /// Connect to a CDP WebSocket URL (e.g. `ws://127.0.0.1:9222/devtools/browser/...`)
     /// or an HTTP debugging endpoint (`http://127.0.0.1:9222`) via `/json/version` discovery.
     pub async fn connect(endpoint: &str, timeout: Duration) -> Result<Self> {
+        Self::connect_with_bearer(endpoint, timeout, None).await
+    }
+
+    /// Connect to a CDP WebSocket URL with an optional `Authorization: Bearer <token>` header.
+    pub async fn connect_with_bearer(
+        endpoint: &str,
+        timeout: Duration,
+        bearer: Option<&str>,
+    ) -> Result<Self> {
         let ws_url = resolve_cdp_ws_url(endpoint, timeout).await?;
-        let (ws_stream, _) = tokio::time::timeout(timeout, connect_async(&ws_url))
+        let mut request = ws_url.as_str().into_client_request().map_err(|e| {
+            BrowserError::Internal(format!("invalid CDP WebSocket URL ({ws_url}): {e}"))
+        })?;
+        if let Some(tok) = bearer.map(str::trim).filter(|t| !t.is_empty()) {
+            let hdr =
+                axum::http::HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| {
+                    BrowserError::Config("invalid launcher_token header value".to_string())
+                })?;
+            request
+                .headers_mut()
+                .insert(axum::http::header::AUTHORIZATION, hdr);
+        }
+        let (ws_stream, _) = tokio::time::timeout(timeout, connect_async(request))
             .await
             .map_err(|_| BrowserError::Internal(format!("CDP connect timed out: {ws_url}")))?
             .map_err(|e| {

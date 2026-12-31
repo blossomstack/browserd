@@ -2,8 +2,16 @@
 name = "browserd"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight, zero-Chromium, first-principles browser-use daemon for AI agents"
+description = "Lightweight, first-principles browser-use daemon for AI agents"
 license = "MIT"
+
+[[bin]]
+name = "browserd"
+path = "src/main.rs"
+
+[[bin]]
+name = "browserd-chromium-launcher"
+path = "src/bin/chromium_launcher.rs"
 
 [dependencies]
 aes-gcm = "0.10"
@@ -35,6 +43,9 @@ url = "2"
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

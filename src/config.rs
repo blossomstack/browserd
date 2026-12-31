@@ -15,6 +15,8 @@ pub enum EngineMode {
     Http,
     #[serde(alias = "tier1", alias = "cdp")]
     Lightpanda,
+    #[serde(alias = "tier2")]
+    Chromium,
 }
 
 impl EngineMode {
@@ -23,6 +25,7 @@ impl EngineMode {
             Self::Auto => "auto",
             Self::Http => "http",
             Self::Lightpanda => "lightpanda",
+            Self::Chromium => "chromium",
         }
     }
 }
@@ -34,6 +37,7 @@ pub struct Config {
     pub mcp: McpConfig,
     pub secret_broker: SecretBrokerConfig,
     pub lightpanda: LightpandaConfig,
+    pub chromium: ChromiumConfig,
     pub defaults: DefaultsConfig,
     pub domains: HashMap<String, DomainProfile>,
 }
@@ -220,6 +224,97 @@ impl Default for LightpandaConfig {
     }
 }
 
+fn default_chromium_max_sessions() -> usize {
+    2
+}
+
+fn default_chromium_idle_timeout_secs() -> u64 {
+    300
+}
+
+fn default_chromium_viewport_width() -> u32 {
+    1440
+}
+
+fn default_chromium_viewport_height() -> u32 {
+    900
+}
+
+fn default_chromium_startup_timeout_ms() -> u64 {
+    15_000
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChromiumConfig {
+    /// Base URL of the on-demand `browserd-chromium-launcher` sidecar
+    /// (e.g., `"http://browserd-chromium:9223"`).
+    /// When unset, `chromium` engine requests fail closed with 503 Service Unavailable.
+    pub launcher_url: Option<String>,
+    /// Optional shared bearer secret sent to the launcher sidecar. Never logged.
+    pub launcher_token: Option<String>,
+    /// Maximum concurrent headed Chromium sessions (default: 2).
+    #[serde(default = "default_chromium_max_sessions")]
+    pub max_sessions: usize,
+    /// Idle timeout in seconds for Chromium sessions (default: 300).
+    #[serde(default = "default_chromium_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    /// Viewport width in pixels (default: 1440).
+    #[serde(default = "default_chromium_viewport_width")]
+    pub viewport_width: u32,
+    /// Viewport height in pixels (default: 900).
+    #[serde(default = "default_chromium_viewport_height")]
+    pub viewport_height: u32,
+    /// Optional explicit desktop User-Agent override for Chromium sessions.
+    /// When unset, headed Chromium uses its native desktop UA (without `HeadlessChrome`).
+    pub user_agent: Option<String>,
+    /// Startup timeout in milliseconds when spawning a sidecar Chromium session (default: 15000).
+    #[serde(default = "default_chromium_startup_timeout_ms")]
+    pub startup_timeout_ms: u64,
+}
+
+impl ChromiumConfig {
+    pub fn is_configured(&self) -> bool {
+        self.launcher_url
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+}
+
+impl Default for ChromiumConfig {
+    fn default() -> Self {
+        Self {
+            launcher_url: None,
+            launcher_token: None,
+            max_sessions: default_chromium_max_sessions(),
+            idle_timeout_secs: default_chromium_idle_timeout_secs(),
+            viewport_width: default_chromium_viewport_width(),
+            viewport_height: default_chromium_viewport_height(),
+            user_agent: None,
+            startup_timeout_ms: default_chromium_startup_timeout_ms(),
+        }
+    }
+}
+
+impl fmt::Debug for ChromiumConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChromiumConfig")
+            .field("launcher_url", &self.launcher_url)
+            .field(
+                "launcher_token",
+                &self.launcher_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("max_sessions", &self.max_sessions)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("viewport_width", &self.viewport_width)
+            .field("viewport_height", &self.viewport_height)
+            .field("user_agent", &self.user_agent)
+            .field("startup_timeout_ms", &self.startup_timeout_ms)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DefaultsConfig {
@@ -266,6 +361,8 @@ pub struct DomainProfile {
 pub struct EffectiveDomainProfile {
     pub engine: EngineMode,
     pub user_agent: String,
+    /// Domain-specific User-Agent override, if explicitly set on the matched domain profile.
+    pub domain_user_agent: Option<String>,
     pub timeout_ms: u64,
     pub max_redirects: usize,
     pub headers: Vec<(String, String)>,
@@ -347,13 +444,16 @@ impl Config {
             }
         }
 
+        let domain_user_agent = matched.and_then(|p| p.user_agent.clone());
+
         EffectiveDomainProfile {
             engine: matched
                 .and_then(|p| p.engine)
                 .unwrap_or(self.defaults.engine),
-            user_agent: matched
-                .and_then(|p| p.user_agent.clone())
+            user_agent: domain_user_agent
+                .clone()
                 .unwrap_or_else(|| self.defaults.user_agent.clone()),
+            domain_user_agent,
             timeout_ms: matched
                 .and_then(|p| p.timeout_ms)
                 .unwrap_or(self.defaults.timeout_ms),

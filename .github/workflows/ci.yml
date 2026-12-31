@@ -48,3 +48,15 @@ jobs:
             -v "$PWD/deploy/config.toml:/etc/browserd/config.toml:ro" browserd:ci
           for _ in $(seq 1 30); do curl -sf http://localhost:8420/health && exit 0; sleep 1; done
           docker logs bwd; exit 1
+
+  chromium-sidecar-image:
+    name: Chromium launcher image build + /health
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -f deploy/Dockerfile.chromium -t browserd-chromium:ci .
+      - name: Starts idle and answers /health
+        run: |
+          docker run -d --name bwd-chromium --init --shm-size=1g -p 9223:9223 browserd-chromium:ci
+          for _ in $(seq 1 30); do curl -sf http://localhost:9223/health && exit 0; sleep 1; done
+          docker logs bwd-chromium; exit 1

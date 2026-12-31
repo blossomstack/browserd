@@ -44,6 +44,12 @@ pub enum BrowserError {
     #[error("config error: {0}")]
     Config(String),
 
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
+
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -61,7 +67,9 @@ impl BrowserError {
                 StatusCode::FORBIDDEN
             }
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Http(_) => StatusCode::BAD_GATEWAY,
+            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Vault(_) | Self::Config(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }

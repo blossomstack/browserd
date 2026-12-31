@@ -10,6 +10,32 @@ services:
     networks:
       - browserd-net
 
+  # Opt-in on-demand headed Chromium (Xvfb) sidecar for anti-bot resilience.
+  # Enable with: docker compose --profile chromium up -d
+  # Then set BROWSERD_CHROMIUM_URL=http://browserd-chromium:9223 (and optional
+  # BROWSERD_CHROMIUM_TOKEN / LAUNCHER_TOKEN) in .env.
+  # Idles at ~5 MB RAM (spawns Xvfb + Chromium only when requested and reaps on close/idle).
+  browserd-chromium:
+    profiles: ["chromium"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.chromium
+    container_name: browserd-chromium
+    restart: unless-stopped
+    init: true
+    shm_size: "1g"
+    mem_limit: "1536m"
+    # Strictly internal to the Docker bridge network — NEVER exposed to LAN
+    expose:
+      - "9223"
+    environment:
+      LAUNCHER_BIND: "0.0.0.0:9223"
+      LAUNCHER_MAX_SESSIONS: "${BROWSERD_CHROMIUM_MAX_SESSIONS:-2}"
+      LAUNCHER_IDLE_TIMEOUT_SECS: "${BROWSERD_CHROMIUM_IDLE_TIMEOUT_SECS:-300}"
+      LAUNCHER_TOKEN: "${BROWSERD_CHROMIUM_TOKEN:-}"
+    networks:
+      - browserd-net
+
   browserd:
     build:
       context: ..
