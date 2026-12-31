@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use browserd::auth::generate_bearer_token;
-use browserd::config::{Config, McpAuthMode, McpClientConfig};
+use browserd::config::{Config, McpAuthMode, McpClientConfig, SecretBrokerMode};
 use browserd::secrets::{SecretBroker, SecretKind};
 use browserd::server::{build_router, run_mcp_stdio, spawn_idle_reaper, AppState};
 
@@ -48,6 +48,22 @@ struct Cli {
     /// JSON array of MCP client configs (`[{"name":...,"token_sha256":...,"allowed_profiles":[...]}]`)
     #[arg(long, env = "BROWSERD_MCP_CLIENTS")]
     mcp_clients: Option<String>,
+
+    /// secret-broker sbt_ grant mode override: off | optional | required
+    #[arg(long, env = "BROWSERD_SECRET_BROKER_MODE")]
+    secret_broker_mode: Option<String>,
+
+    /// Base URL of secret-broker for POST /v1/introspect
+    #[arg(long, env = "BROWSERD_SECRET_BROKER_URL")]
+    secret_broker_url: Option<String>,
+
+    /// Tool bearer credential for secret-broker (svc:browserd)
+    #[arg(long, env = "BROWSERD_SECRET_BROKER_CREDENTIAL")]
+    secret_broker_credential: Option<String>,
+
+    /// Re-introspection interval in seconds for grant-backed sessions (default 300)
+    #[arg(long, env = "BROWSERD_SECRET_BROKER_RECHECK_SECS")]
+    secret_broker_recheck_secs: Option<u64>,
 
     /// Run MCP JSON-RPC 2.0 server over stdin/stdout instead of HTTP
     #[arg(long)]
@@ -96,6 +112,10 @@ enum Commands {
         /// Allowed browser engine (repeatable: *, auto, http, lightpanda; default "*")
         #[arg(long = "engine", default_value = "*")]
         engines: Vec<String>,
+
+        /// Optional canonical secret-broker space ID bound to this client (D4)
+        #[arg(long)]
+        space_id: Option<String>,
     },
 }
 
@@ -200,14 +220,19 @@ async fn run_cli_command(cmd: Commands) -> anyhow::Result<()> {
             name,
             profiles,
             engines,
+            space_id,
         } => {
             let (token, hash) = generate_bearer_token();
-            let env_entry = json!([{
+            let mut entry = json!({
                 "name": name,
                 "token_sha256": hash,
                 "allowed_profiles": profiles,
                 "allow_engines": engines,
-            }]);
+            });
+            if let Some(ref sid) = space_id {
+                entry["space_id"] = Value::String(sid.clone());
+            }
+            let env_entry = json!([entry]);
             println!("Plaintext token (give to client; NEVER commit to git):\n  {token}\n");
             println!("SHA-256 hash (safe for config.toml / env):\n  {hash}\n");
             println!("config.toml snippet:");
@@ -217,7 +242,11 @@ async fn run_cli_command(cmd: Commands) -> anyhow::Result<()> {
             println!("  name = \"{name}\"");
             println!("  token_sha256 = \"{hash}\"");
             println!("  allowed_profiles = {profiles:?}");
-            println!("  allow_engines = {engines:?}\n");
+            println!("  allow_engines = {engines:?}");
+            if let Some(ref sid) = space_id {
+                println!("  space_id = \"{sid}\"");
+            }
+            println!();
             println!("BROWSERD_MCP_CLIENTS env snippet:");
             println!(
                 "  BROWSERD_MCP_CLIENTS='{}'",
@@ -375,6 +404,51 @@ async fn main() -> anyhow::Result<()> {
             let parsed: Vec<McpClientConfig> = serde_json::from_str(trimmed)
                 .map_err(|e| anyhow::anyhow!("invalid BROWSERD_MCP_CLIENTS JSON: {e}"))?;
             cfg.mcp.clients = parsed;
+        }
+    }
+    if let Some(ref mode_raw) = cli.secret_broker_mode {
+        cfg.secret_broker.mode = match mode_raw.trim().to_ascii_lowercase().as_str() {
+            "off" => SecretBrokerMode::Off,
+            "optional" => SecretBrokerMode::Optional,
+            "required" => SecretBrokerMode::Required,
+            other => anyhow::bail!(
+                "invalid BROWSERD_SECRET_BROKER_MODE '{other}': expected off|optional|required"
+            ),
+        };
+    }
+    if let Some(url) = cli.secret_broker_url {
+        let trimmed = url.trim().to_string();
+        if !trimmed.is_empty() {
+            cfg.secret_broker.url = Some(trimmed);
+        }
+    }
+    if let Some(cred) = cli.secret_broker_credential {
+        let trimmed = cred.trim().to_string();
+        if !trimmed.is_empty() {
+            cfg.secret_broker.credential = Some(trimmed);
+        }
+    }
+    if let Some(secs) = cli.secret_broker_recheck_secs {
+        cfg.secret_broker.grant_recheck_secs = secs;
+    }
+    if cfg.secret_broker.mode != SecretBrokerMode::Off {
+        let has_url = cfg
+            .secret_broker
+            .url
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_cred = cfg
+            .secret_broker
+            .credential
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !has_url || !has_cred {
+            anyhow::bail!(
+                "secret_broker.mode is {:?} but secret_broker.url (BROWSERD_SECRET_BROKER_URL) or secret_broker.credential (BROWSERD_SECRET_BROKER_CREDENTIAL) is missing",
+                cfg.secret_broker.mode
+            );
         }
     }
     let bind_addr = cli.bind.unwrap_or_else(|| cfg.server.bind.clone());

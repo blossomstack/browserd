@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -31,9 +32,84 @@ impl EngineMode {
 pub struct Config {
     pub server: ServerConfig,
     pub mcp: McpConfig,
+    pub secret_broker: SecretBrokerConfig,
     pub lightpanda: LightpandaConfig,
     pub defaults: DefaultsConfig,
     pub domains: HashMap<String, DomainProfile>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretBrokerMode {
+    #[default]
+    Off,
+    Optional,
+    Required,
+}
+
+fn default_secret_broker_audience() -> String {
+    "svc:browserd".to_string()
+}
+
+fn default_grant_recheck_secs() -> u64 {
+    300
+}
+
+fn default_introspect_timeout_ms() -> u64 {
+    5_000
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretBrokerConfig {
+    /// Grant introspection mode:
+    /// - `"off"` (default): `sbt_` grants disabled; static per-client allowlists only.
+    /// - `"optional"`: requests without a grant keep existing static-token behavior;
+    ///   requests with a grant are introspected (fail closed).
+    /// - `"required"`: named profile access requires a valid `sbt_` grant (fail closed).
+    pub mode: SecretBrokerMode,
+    /// Base URL of secret-broker (e.g. `"https://secrets.lan.tthh.ca"`).
+    pub url: Option<String>,
+    /// Tool bearer credential for `POST /v1/introspect` (`svc:browserd`).
+    pub credential: Option<String>,
+    /// Expected token audience (default: `"svc:browserd"`).
+    #[serde(default = "default_secret_broker_audience")]
+    pub audience: String,
+    /// Re-introspection interval in seconds for active grant-backed sessions (S14, default: 300).
+    #[serde(default = "default_grant_recheck_secs")]
+    pub grant_recheck_secs: u64,
+    /// HTTP timeout in milliseconds for `POST /v1/introspect` calls (default: 5000).
+    #[serde(default = "default_introspect_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for SecretBrokerConfig {
+    fn default() -> Self {
+        Self {
+            mode: SecretBrokerMode::Off,
+            url: None,
+            credential: None,
+            audience: default_secret_broker_audience(),
+            grant_recheck_secs: default_grant_recheck_secs(),
+            timeout_ms: default_introspect_timeout_ms(),
+        }
+    }
+}
+
+impl fmt::Debug for SecretBrokerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretBrokerConfig")
+            .field("mode", &self.mode)
+            .field("url", &self.url)
+            .field(
+                "credential",
+                &self.credential.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("audience", &self.audience)
+            .field("grant_recheck_secs", &self.grant_recheck_secs)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +160,10 @@ pub struct McpClientConfig {
     /// Allowed browser engines for this client (e.g. `["http"]`, `["http", "auto"]`, or `["*"]`).
     #[serde(default = "default_allow_engines")]
     pub allow_engines: Vec<String>,
+    /// Optional canonical secret-broker space ID bound to this client bearer token (D4).
+    /// Required when presenting `sbt_` grants so browserd can verify `grant.space == client.space_id`.
+    #[serde(default)]
+    pub space_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,6 +4,7 @@ pub mod cdp;
 pub mod config;
 pub mod distiller;
 pub mod error;
+pub mod grant;
 pub mod lightpanda;
 pub mod secrets;
 pub mod server;

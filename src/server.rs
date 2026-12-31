@@ -19,8 +19,11 @@ use uuid::Uuid;
 use crate::auth::{constant_time_eq, McpAuthorizer, McpClientIdentity};
 use crate::backend::{BrowserBackend, HybridBackend, SessionEnginePolicy};
 use crate::cdp::LightpandaProcessManager;
-use crate::config::{Config, EngineMode, McpAuthMode};
+use crate::config::{Config, EngineMode, McpAuthMode, SecretBrokerMode};
 use crate::error::{BrowserError, Result};
+use crate::grant::{
+    GrantValidator, IntrospectOutcome, SessionGrant, MAX_CONSECUTIVE_RECHECK_FAILURES,
+};
 use crate::secrets::{canonical_origin_str, SecretBroker, SecretKind};
 use crate::session_jar::{parse_cookies_input, SessionJar};
 use crate::ui;
@@ -50,6 +53,7 @@ struct SessionRecord {
     last_activity: Arc<Mutex<Instant>>,
     profile: Option<String>,
     owner_client: Option<String>,
+    grant: Option<Arc<Mutex<SessionGrant>>>,
 }
 
 #[derive(Clone)]
@@ -58,6 +62,7 @@ pub struct AppState {
     pub secrets: Arc<SecretBroker>,
     pub lp_manager: Arc<LightpandaProcessManager>,
     pub mcp_auth: Arc<McpAuthorizer>,
+    pub grant_validator: Arc<GrantValidator>,
     sessions: Arc<RwLock<HashMap<String, SessionRecord>>>,
     handoffs: Arc<RwLock<HashMap<String, HandoffRecord>>>,
     pub admin_token: Option<String>,
@@ -75,6 +80,7 @@ impl AppState {
             McpAuthorizer::from_config(&config.mcp)
                 .expect("invalid [mcp] client token_sha256 configuration"),
         );
+        let grant_validator = Arc::new(GrantValidator::from_config(&config.secret_broker));
         let profile_passphrase = secrets
             .encryption_passphrase()
             .map(str::to_string)
@@ -85,6 +91,7 @@ impl AppState {
             secrets,
             lp_manager,
             mcp_auth,
+            grant_validator,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             handoffs: Arc::new(RwLock::new(loaded_handoffs)),
             admin_token,
@@ -145,6 +152,18 @@ impl AppState {
         owner_client: Option<String>,
         engine_policy: SessionEnginePolicy,
     ) -> Result<String> {
+        self.create_session_with_grant(profile, engine, owner_client, engine_policy, None)
+            .await
+    }
+
+    pub async fn create_session_with_grant(
+        &self,
+        profile: Option<String>,
+        engine: Option<EngineMode>,
+        owner_client: Option<String>,
+        engine_policy: SessionEnginePolicy,
+        grant: Option<SessionGrant>,
+    ) -> Result<String> {
         let (jar, persistence) = match &profile {
             Some(name) => {
                 let pass = self.profile_passphrase.clone().ok_or_else(|| {
@@ -179,6 +198,7 @@ impl AppState {
                 last_activity: Arc::new(Mutex::new(Instant::now())),
                 profile,
                 owner_client,
+                grant: grant.map(|g| Arc::new(Mutex::new(g))),
             },
         );
         Ok(id)
@@ -244,13 +264,24 @@ impl AppState {
     }
 
     pub async fn get_session(&self, id: &str) -> Result<SharedBackend> {
-        let (backend, last_activity) = {
+        let (backend, last_activity, grant) = {
             let sessions = self.sessions.read().await;
             let rec = sessions
                 .get(id)
                 .ok_or_else(|| BrowserError::SessionNotFound(id.to_string()))?;
-            (Arc::clone(&rec.backend), Arc::clone(&rec.last_activity))
+            (
+                Arc::clone(&rec.backend),
+                Arc::clone(&rec.last_activity),
+                rec.grant.clone(),
+            )
         };
+        if let Some(grant_arc) = grant {
+            let expired = grant_arc.lock().await.is_expired();
+            if expired {
+                let _ = self.close_session(id).await;
+                return Err(BrowserError::SessionNotFound(id.to_string()));
+            }
+        }
         *last_activity.lock().await = Instant::now();
         Ok(backend)
     }
@@ -260,7 +291,7 @@ impl AppState {
         id: &str,
         client: &McpClientIdentity,
     ) -> Result<SharedBackend> {
-        let (backend, last_activity, profile, owner) = {
+        let (backend, last_activity, profile, owner, grant) = {
             let sessions = self.sessions.read().await;
             let rec = sessions
                 .get(id)
@@ -270,6 +301,7 @@ impl AppState {
                 Arc::clone(&rec.last_activity),
                 rec.profile.clone(),
                 rec.owner_client.clone(),
+                rec.grant.clone(),
             )
         };
         self.mcp_auth.enforce_or_log(
@@ -280,8 +312,109 @@ impl AppState {
                 .check_owner(owner.as_deref())
                 .and_then(|_| client.check_profile(profile.as_deref())),
         )?;
+        if let Some(grant_arc) = grant {
+            self.verify_session_grant(id, client, &grant_arc).await?;
+        }
         *last_activity.lock().await = Instant::now();
         Ok(backend)
+    }
+
+    async fn verify_session_grant(
+        &self,
+        session_id: &str,
+        client: &McpClientIdentity,
+        grant_arc: &Arc<Mutex<SessionGrant>>,
+    ) -> Result<()> {
+        let recheck_interval = self.grant_validator.recheck_interval();
+        let mut g = grant_arc.lock().await;
+
+        // Grant decisions are strictly session-scoped and bound to the caller's canonical space.
+        if client.space_id.as_deref() != Some(g.space_id.as_str()) {
+            return Err(BrowserError::Forbidden(format!(
+                "client '{}' cannot access grant-backed session owned by another space",
+                client.name
+            )));
+        }
+
+        // Hard session lifetime cap at grant's expires_at (S14).
+        if g.is_expired() {
+            let token_id = g.token_id.clone();
+            let profile = g.profile.clone();
+            drop(g);
+            let _ = self.close_session(session_id).await;
+            tracing::info!(
+                session_id = %session_id,
+                profile = %profile,
+                token_id = %token_id.as_deref().unwrap_or("-"),
+                "closed session: sbt_ grant expired"
+            );
+            return Err(BrowserError::Forbidden("session grant expired".to_string()));
+        }
+
+        // S14: re-introspect inline if the recheck interval has elapsed since the last check.
+        if g.last_recheck.elapsed() >= recheck_interval {
+            match self.grant_validator.recheck_grant(&g).await {
+                IntrospectOutcome::Active {
+                    token_id,
+                    expires_at,
+                } => {
+                    g.consecutive_failures = 0;
+                    g.last_recheck = Instant::now();
+                    if expires_at < g.expires_at {
+                        g.expires_at = expires_at;
+                    }
+                    if token_id.is_some() {
+                        g.token_id = token_id;
+                    }
+                    if g.is_expired() {
+                        drop(g);
+                        let _ = self.close_session(session_id).await;
+                        return Err(BrowserError::Forbidden("session grant expired".to_string()));
+                    }
+                }
+                IntrospectOutcome::Inactive { reason } => {
+                    let token_id = g.token_id.clone();
+                    let profile = g.profile.clone();
+                    drop(g);
+                    let _ = self.close_session(session_id).await;
+                    tracing::warn!(
+                        session_id = %session_id,
+                        profile = %profile,
+                        token_id = %token_id.as_deref().unwrap_or("-"),
+                        reason = %reason,
+                        "closed session: sbt_ grant revoked or invalid on re-introspection"
+                    );
+                    return Err(BrowserError::Forbidden(format!(
+                        "session grant revoked or invalid: {reason}"
+                    )));
+                }
+                IntrospectOutcome::Unreachable { reason } => {
+                    g.consecutive_failures = g.consecutive_failures.saturating_add(1);
+                    g.last_recheck = Instant::now();
+                    let failures = g.consecutive_failures;
+                    let token_id = g.token_id.clone();
+                    let profile = g.profile.clone();
+                    let should_close = failures >= MAX_CONSECUTIVE_RECHECK_FAILURES;
+                    drop(g);
+                    tracing::warn!(
+                        session_id = %session_id,
+                        profile = %profile,
+                        token_id = %token_id.as_deref().unwrap_or("-"),
+                        consecutive_failures = failures,
+                        reason = %reason,
+                        "sbt_ grant re-introspection failed (fail closed)"
+                    );
+                    if should_close {
+                        let _ = self.close_session(session_id).await;
+                    }
+                    return Err(BrowserError::Forbidden(
+                        "session grant re-introspection unavailable (fail closed)".to_string(),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub async fn close_session_for_client(
@@ -323,8 +456,9 @@ impl AppState {
         self.sessions.read().await.len()
     }
 
-    /// Reap sessions idle longer than `config.server.idle_timeout_secs` and
-    /// reap any idle spawned Lightpanda process. Returns number of reaped sessions.
+    /// Reap sessions idle longer than `config.server.idle_timeout_secs`, enforce
+    /// grant expiry caps and S14 periodic re-introspection, and reap any idle
+    /// spawned Lightpanda process. Returns number of reaped sessions.
     pub async fn reap_idle(&self) -> usize {
         let timeout = StdDuration::from_secs(self.config.server.idle_timeout_secs);
         let mut expired_ids = Vec::new();
@@ -343,15 +477,133 @@ impl AppState {
                 reaped += 1;
             }
         }
+        reaped += self.recheck_grants().await;
         self.lp_manager.reap_if_idle().await;
         reaped
     }
+
+    /// Enforce S14 on all active grant-backed sessions:
+    /// - Immediately close any session past its grant's `expires_at`.
+    /// - Re-introspect any session whose last check is older than `grant_recheck_secs`.
+    /// - Close immediately on `{active: false}` / invalid claims, or after 2 consecutive
+    ///   broker-unreachable failures.
+    pub async fn recheck_grants(&self) -> usize {
+        let grant_sessions: Vec<(String, Arc<Mutex<SessionGrant>>)> = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .iter()
+                .filter_map(|(id, rec)| rec.grant.as_ref().map(|g| (id.clone(), Arc::clone(g))))
+                .collect()
+        };
+
+        let recheck_interval = self.grant_validator.recheck_interval();
+        let mut closed = 0;
+
+        for (id, grant_arc) in grant_sessions {
+            let mut g = grant_arc.lock().await;
+            if g.is_expired() {
+                let token_id = g.token_id.clone();
+                let profile = g.profile.clone();
+                drop(g);
+                if self.close_session(&id).await.is_ok() {
+                    tracing::info!(
+                        session_id = %id,
+                        profile = %profile,
+                        token_id = %token_id.as_deref().unwrap_or("-"),
+                        "reaped session: sbt_ grant expired"
+                    );
+                    closed += 1;
+                }
+                continue;
+            }
+
+            if g.last_recheck.elapsed() < recheck_interval {
+                continue;
+            }
+
+            match self.grant_validator.recheck_grant(&g).await {
+                IntrospectOutcome::Active {
+                    token_id,
+                    expires_at,
+                } => {
+                    g.consecutive_failures = 0;
+                    g.last_recheck = Instant::now();
+                    if expires_at < g.expires_at {
+                        g.expires_at = expires_at;
+                    }
+                    if token_id.is_some() {
+                        g.token_id = token_id;
+                    }
+                    if g.is_expired() {
+                        drop(g);
+                        if self.close_session(&id).await.is_ok() {
+                            closed += 1;
+                        }
+                    }
+                }
+                IntrospectOutcome::Inactive { reason } => {
+                    let token_id = g.token_id.clone();
+                    let profile = g.profile.clone();
+                    drop(g);
+                    if self.close_session(&id).await.is_ok() {
+                        tracing::warn!(
+                            session_id = %id,
+                            profile = %profile,
+                            token_id = %token_id.as_deref().unwrap_or("-"),
+                            reason = %reason,
+                            "reaped session: sbt_ grant revoked or invalid on periodic recheck"
+                        );
+                        closed += 1;
+                    }
+                }
+                IntrospectOutcome::Unreachable { reason } => {
+                    g.consecutive_failures = g.consecutive_failures.saturating_add(1);
+                    g.last_recheck = Instant::now();
+                    let failures = g.consecutive_failures;
+                    let token_id = g.token_id.clone();
+                    let profile = g.profile.clone();
+                    let should_close = failures >= MAX_CONSECUTIVE_RECHECK_FAILURES;
+                    drop(g);
+                    tracing::warn!(
+                        session_id = %id,
+                        profile = %profile,
+                        token_id = %token_id.as_deref().unwrap_or("-"),
+                        consecutive_failures = failures,
+                        reason = %reason,
+                        "periodic sbt_ grant re-introspection failed"
+                    );
+                    if should_close && self.close_session(&id).await.is_ok() {
+                        tracing::warn!(
+                            session_id = %id,
+                            profile = %profile,
+                            token_id = %token_id.as_deref().unwrap_or("-"),
+                            "reaped session: exceeded consecutive sbt_ grant recheck failures"
+                        );
+                        closed += 1;
+                    }
+                }
+            }
+        }
+
+        closed
+    }
 }
 
-/// Spawn a background task that periodically reaps idle sessions and Lightpanda processes.
+/// Spawn a background task that periodically reaps idle sessions, enforces grant
+/// expiry/re-introspection (S14), and reaps idle Lightpanda processes.
 pub fn spawn_idle_reaper(state: AppState) -> tokio::task::JoinHandle<()> {
+    let tick = if state.grant_validator.mode() == SecretBrokerMode::Off {
+        StdDuration::from_secs(15)
+    } else {
+        StdDuration::from_secs(15).min(
+            state
+                .grant_validator
+                .recheck_interval()
+                .max(StdDuration::from_millis(50)),
+        )
+    };
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(StdDuration::from_secs(15));
+        let mut interval = tokio::time::interval(tick);
         loop {
             interval.tick().await;
             state.reap_idle().await;
@@ -451,6 +703,8 @@ struct CreateSessionReq {
     profile: Option<String>,
     #[serde(default)]
     engine: Option<EngineMode>,
+    #[serde(default)]
+    grant: Option<String>,
 }
 
 async fn create_session_handler(
@@ -463,9 +717,9 @@ async fn create_session_handler(
         Ok(c) => c,
         Err(e) => return scrubbed_error(&state, e),
     };
-    let (profile, engine) = match req {
-        Some(Json(r)) => (r.profile, r.engine),
-        None => (None, None),
+    let (profile, engine, grant) = match req {
+        Some(Json(r)) => (r.profile, r.engine, r.grant),
+        None => (None, None, None),
     };
     if let Err(e) = state.mcp_auth.enforce_or_log(
         &client,
@@ -475,6 +729,15 @@ async fn create_session_handler(
     ) {
         return scrubbed_error(&state, e);
     }
+    let session_grant = match state
+        .grant_validator
+        .authorize_session_create(&client, profile.as_deref(), grant.as_deref())
+        .await
+    {
+        Ok(g) => g,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let grant_expires_at = session_grant.as_ref().map(|g| g.expires_at.to_rfc3339());
     let (resolved_engine, engine_policy) = match state.resolve_session_engine_for_client(
         &client,
         profile.as_deref(),
@@ -486,14 +749,22 @@ async fn create_session_handler(
     };
     let owner = (state.mcp_auth.mode() != McpAuthMode::Off).then(|| client.name.clone());
     match state
-        .create_session_with_policy(profile, resolved_engine, owner, engine_policy)
+        .create_session_with_grant(
+            profile,
+            resolved_engine,
+            owner,
+            engine_policy,
+            session_grant,
+        )
         .await
     {
-        Ok(session_id) => scrubbed_json(
-            &state,
-            StatusCode::CREATED,
-            &json!({ "session_id": session_id }),
-        ),
+        Ok(session_id) => {
+            let mut body = json!({ "session_id": session_id });
+            if let Some(exp) = grant_expires_at {
+                body["grant_expires_at"] = Value::String(exp);
+            }
+            scrubbed_json(&state, StatusCode::CREATED, &body)
+        }
         Err(e) => scrubbed_error(&state, e),
     }
 }
@@ -1438,12 +1709,21 @@ async fn dispatch_mcp_tool(
                 .get("profile")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let grant = args
+                .get("grant")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             state.mcp_auth.enforce_or_log(
                 client,
                 profile.as_deref(),
                 "session_create",
                 client.check_profile(profile.as_deref()),
             )?;
+            let session_grant = state
+                .grant_validator
+                .authorize_session_create(client, profile.as_deref(), grant.as_deref())
+                .await?;
+            let grant_expires_at = session_grant.as_ref().map(|g| g.expires_at.to_rfc3339());
             let engine: Option<EngineMode> = args
                 .get("engine")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -1459,9 +1739,19 @@ async fn dispatch_mcp_tool(
                 Some(client.name.clone())
             };
             let sid = state
-                .create_session_with_policy(profile, resolved_engine, owner, engine_policy)
+                .create_session_with_grant(
+                    profile,
+                    resolved_engine,
+                    owner,
+                    engine_policy,
+                    session_grant,
+                )
                 .await?;
-            Ok(json!({ "session_id": sid }))
+            let mut body = json!({ "session_id": sid });
+            if let Some(exp) = grant_expires_at {
+                body["grant_expires_at"] = Value::String(exp);
+            }
+            Ok(body)
         }
         "session_close" => {
             let sid = req_str(args, "session_id")?;
@@ -1637,6 +1927,10 @@ fn mcp_tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["auto", "http", "lightpanda"],
                         "description": "Browser engine tier: 'auto' (default: fast Tier-0 HTTP/DOM, auto-escalates to Lightpanda on SPA shells), 'http' (Tier-0 native HTTP+DOM only, fastest for static HTML/forms), or 'lightpanda' (Tier-1 Zig+V8 CDP for JS-heavy SPAs)."
+                    },
+                    "grant": {
+                        "type": "string",
+                        "description": "Optional secret-broker sbt_ grant token authorizing access to the requested profile (required when secret_broker.mode = 'required')."
                     }
                 },
                 "required": []

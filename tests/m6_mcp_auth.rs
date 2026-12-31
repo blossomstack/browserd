@@ -62,6 +62,7 @@ async fn mcp_auth_enforce_mode_blocks_unauth_and_enforces_profile_allowlist() {
             allowed_profiles: vec!["blossomstack-marketing".to_string()],
             allow_ephemeral: false,
             allow_engines: vec!["*".to_string()],
+            space_id: None,
         },
         McpClientConfig {
             name: "admin".to_string(),
@@ -69,6 +70,7 @@ async fn mcp_auth_enforce_mode_blocks_unauth_and_enforces_profile_allowlist() {
             allowed_profiles: vec!["*".to_string()],
             allow_ephemeral: false,
             allow_engines: vec!["*".to_string()],
+            space_id: None,
         },
     ];
 
@@ -365,6 +367,7 @@ async fn mcp_auth_log_mode_allows_through_without_blocking() {
         allowed_profiles: vec!["blossomstack-marketing".to_string()],
         allow_ephemeral: false,
         allow_engines: vec!["*".to_string()],
+        space_id: None,
     }];
 
     let daemon = spawn_daemon(cfg, Arc::new(SecretBroker::new_in_memory())).await;
@@ -414,6 +417,7 @@ fn glob_allowlists_and_ephemeral_sessions() {
         allowed_profiles: vec!["cnmedia-*".into()],
         allow_ephemeral: false,
         allow_engines: vec!["*".into()],
+        space_id: None,
     };
     assert!(c.check_profile(Some("cnmedia-x")).is_ok());
     assert!(c.check_profile(Some("google-ai-ultra")).is_err());
@@ -443,6 +447,7 @@ async fn rest_api_is_behind_the_same_auth_as_mcp() {
         allowed_profiles: vec!["blossomstack-marketing".to_string()],
         allow_ephemeral: true,
         allow_engines: vec!["*".to_string()],
+        space_id: None,
     }];
     let daemon = spawn_daemon(cfg, Arc::new(SecretBroker::new_in_memory())).await;
     let http = reqwest::Client::new();
@@ -549,6 +554,7 @@ async fn per_client_allow_engines_enforce_and_log_modes() {
             allowed_profiles: vec!["*".into()],
             allow_ephemeral: true,
             allow_engines: vec!["chrome".into()],
+            space_id: None,
         }],
     };
     assert!(McpAuthorizer::from_config(&bad_cfg).is_err());
@@ -568,6 +574,7 @@ async fn per_client_allow_engines_enforce_and_log_modes() {
             allowed_profiles: vec!["*".into()],
             allow_ephemeral: true,
             allow_engines: vec!["http".into()],
+            space_id: None,
         },
         McpClientConfig {
             name: "full".into(),
@@ -575,6 +582,7 @@ async fn per_client_allow_engines_enforce_and_log_modes() {
             allowed_profiles: vec!["*".into()],
             allow_ephemeral: true,
             allow_engines: vec!["*".into()],
+            space_id: None,
         },
     ];
 
@@ -723,6 +731,7 @@ async fn allow_engines_blocks_domain_lightpanda_and_skips_spa_escalation() {
         allowed_profiles: vec!["*".into()],
         allow_ephemeral: true,
         allow_engines: vec!["auto".into(), "http".into()],
+        space_id: None,
     }];
 
     let daemon_spa = spawn_daemon(cfg_spa, Arc::new(SecretBroker::new_in_memory())).await;
@@ -772,6 +781,7 @@ async fn allow_engines_blocks_domain_lightpanda_and_skips_spa_escalation() {
         allowed_profiles: vec!["*".into()],
         allow_ephemeral: true,
         allow_engines: vec!["auto".into(), "http".into()],
+        space_id: None,
     }];
 
     let daemon_dom = spawn_daemon(cfg_domain, Arc::new(SecretBroker::new_in_memory())).await;
@@ -863,6 +873,7 @@ async fn allow_engines_auto_respects_http_allowlist_and_auto_alone_allows_both()
             allowed_profiles: vec!["*".into()],
             allow_ephemeral: true,
             allow_engines: vec!["auto".into(), "lightpanda".into()],
+            space_id: None,
         },
         McpClientConfig {
             name: "auto-only".into(),
@@ -870,6 +881,7 @@ async fn allow_engines_auto_respects_http_allowlist_and_auto_alone_allows_both()
             allowed_profiles: vec!["*".into()],
             allow_ephemeral: true,
             allow_engines: vec!["auto".into()],
+            space_id: None,
         },
     ];
 

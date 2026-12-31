@@ -22,12 +22,27 @@ mode = "log"
 # allowed_profiles = ["blossomstack-marketing"]
 # allow_ephemeral = true
 # allow_engines = ["http", "auto"]
+# # Optional canonical secret-broker space ID bound to this client bearer (required for sbt_ grants)
+# space_id = "b8ywrvat"
 #
 # [[mcp.clients]]
 # name = "admin"
 # token_sha256 = "sha256:<64-hex-chars>"
 # allowed_profiles = ["*"]
 # allow_engines = ["*"]
+
+[secret_broker]
+# secret-broker `sbt_` grant introspection mode: "off" | "optional" | "required"
+# Env override: BROWSERD_SECRET_BROKER_MODE
+mode = "off"
+# Base URL of secret-broker (env: BROWSERD_SECRET_BROKER_URL)
+# url = "https://secrets.lan.tthh.ca"
+# Tool bearer credential for POST /v1/introspect with audience "svc:browserd"
+# Env override: BROWSERD_SECRET_BROKER_CREDENTIAL (never commit raw credentials)
+# credential = "change-me-or-set-BROWSERD_SECRET_BROKER_CREDENTIAL"
+# Re-introspection interval in seconds for active grant-backed sessions (default: 300)
+# Env override: BROWSERD_SECRET_BROKER_RECHECK_SECS
+grant_recheck_secs = 300
 
 [lightpanda]
 binary = "lightpanda"
