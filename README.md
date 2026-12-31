@@ -63,7 +63,7 @@ cargo run --release -- --mcp-stdio
 - `GET /ui` — Embedded zero-build secret-sharing & status web console (admin bearer token stored only in `sessionStorage`)
 - `GET /health`
 - `GET /admin/status` (Bearer-protected)
-- `POST /sessions` (optional `{ "profile": "my-profile", "engine": "auto"|"http"|"lightpanda" }`) → `{ "session_id": "..." }`
+- `POST /sessions` (optional `{ "profile": "my-profile", "engine": "auto"|"http"|"lightpanda", "grant": "sbt_..." }`) → `{ "session_id": "..." }` (includes `"grant_expires_at"` when grant-backed)
 - `DELETE /sessions/{id}`
 - `POST /sessions/{id}/navigate` `{ "url": "https://example.com" }`
 - `GET /sessions/{id}/snapshot`
@@ -151,6 +151,41 @@ Allowlist details:
 - Sessions and handoffs belong to the client that created them. Restricted clients can't touch another client's resources or ownerless ones (stdio/`off`-mode).
 - The REST API (`/sessions*`, `/secrets`) uses the same mode and client tokens as `/mcp`, and also accepts the admin token as an unrestricted identity (Web UI/CLI). `GET /sessions/{id}/cookies` needs an unrestricted identity (`*` or admin). `/health` and `/ui` stay open; `/admin/*` still requires the admin token.
 - Log-mode violations log client, reason, peer IP, `X-Forwarded-For` and User-Agent, never tokens.
+
+### `secret-broker` `sbt_` Grant Introspection for Profile Access
+
+`browserd` can optionally require or accept short-lived `sbt_` grant tokens from `secret-broker` at `session_create` (both MCP `session_create` and REST `POST /sessions`) while keeping static per-space bearer tokens for caller identity:
+
+- **Modes (`[secret_broker].mode` or `BROWSERD_SECRET_BROKER_MODE`):**
+  - `off` (default): `sbt_` grants are disabled; existing static per-client allowlists work unchanged.
+  - `optional`: requests without a `grant` keep existing static-token behavior; requests with a `grant` are introspected against `secret-broker` and fail closed on any error.
+  - `required`: named profile access requires a valid `sbt_` grant (fail closed). Ephemeral sessions (no profile) continue to follow `allow_ephemeral`.
+- **Verification (`POST /v1/introspect`):** Sends `{ "token": "<grant>", "audience": "svc:browserd" }` authenticated with `[secret_broker].credential` (`BROWSERD_SECRET_BROKER_CREDENTIAL`). Accepts only if `active == true`, `audience == "svc:browserd"`, `claims.profile == profile`, `space == client.space_id` (canonical space ID bound to the caller's static bearer token), `expires_at` is in the future, and the client's `allowed_profiles` allowlist also permits the profile. Any non-200 response, network error, or mismatch fails closed with `403 Forbidden`.
+- **Session-scoped lifetime & periodic re-introspection:** Each grant decision is bound strictly to that session (never shared across sessions or callers), the session lifetime is capped at the grant's `expires_at`, and active grant-backed sessions are re-introspected every `grant_recheck_secs` (default `300`, env `BROWSERD_SECRET_BROKER_RECHECK_SECS`). Revoked or expired grants close the session immediately; two consecutive broker-unreachable recheck failures also close it (and overdue inline requests fail closed). Raw `sbt_` tokens and broker credentials are never logged.
+
+Example configuration:
+
+```toml
+[[mcp.clients]]
+name = "random"
+token_sha256 = "sha256:<64-hex-from-token-gen>"
+allowed_profiles = ["work"]
+space_id = "b8ywrvat"
+
+[secret_broker]
+mode = "optional" # "off" | "optional" | "required"
+url = "https://secrets.lan.tthh.ca"
+grant_recheck_secs = 300
+```
+
+Environment variables:
+
+```bash
+BROWSERD_SECRET_BROKER_MODE=optional
+BROWSERD_SECRET_BROKER_URL=https://secrets.lan.tthh.ca
+BROWSERD_SECRET_BROKER_CREDENTIAL=<svc:browserd-tool-credential>
+BROWSERD_SECRET_BROKER_RECHECK_SECS=300
+```
 
 ### BrowserdKey iOS Companion App & Mobile Chrome Share Extension (`ios/`)
 

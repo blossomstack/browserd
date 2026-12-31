@@ -88,6 +88,8 @@ pub struct McpClientIdentity {
     pub allow_ephemeral: bool,
     /// Allowed browser engines (`"*"`, `"auto"`, `"http"`, `"lightpanda"`).
     pub allow_engines: Vec<String>,
+    /// Optional canonical secret-broker space ID bound to this client bearer token (D4).
+    pub space_id: Option<String>,
 }
 
 /// Glob match where `*` matches any run of characters (including none).
@@ -120,6 +122,7 @@ impl McpClientIdentity {
             allowed_profiles: vec!["*".to_string()],
             allow_ephemeral: true,
             allow_engines: vec!["*".to_string()],
+            space_id: None,
         }
     }
 
@@ -240,6 +243,7 @@ struct CompiledClient {
     allowed_profiles: Vec<String>,
     allow_ephemeral: bool,
     allow_engines: Vec<String>,
+    space_id: Option<String>,
 }
 
 fn normalize_allow_engine(raw: &str) -> Result<String> {
@@ -280,6 +284,12 @@ impl McpAuthorizer {
                 allowed_profiles: c.allowed_profiles.clone(),
                 allow_ephemeral: c.allow_ephemeral,
                 allow_engines,
+                space_id: c
+                    .space_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             });
         }
         Ok(Self {
@@ -341,6 +351,7 @@ impl McpAuthorizer {
                     allowed_profiles: Vec::new(),
                     allow_ephemeral: false,
                     allow_engines: Vec::new(),
+                    space_id: None,
                 })
             }
             (McpAuthMode::Enforce, Err(e)) => Err(e),
@@ -407,6 +418,7 @@ impl McpAuthorizer {
                 allowed_profiles: c.allowed_profiles.clone(),
                 allow_ephemeral: c.allow_ephemeral,
                 allow_engines: c.allow_engines.clone(),
+                space_id: c.space_id.clone(),
             }),
             None => Err(BrowserError::Unauthorized(
                 "invalid MCP bearer token".to_string(),
