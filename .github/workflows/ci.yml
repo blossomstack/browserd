@@ -73,12 +73,12 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:9223/sessions)" = 401
           id=$(curl -sf "${auth[@]}" -H 'Content-Type: application/json' -d '{}' \
             -X POST http://localhost:9223/sessions | jq -r .id) || { docker logs bwd-chromium; exit 1; }
-          docker exec bwd-chromium pgrep -f Xvfb
-          docker exec bwd-chromium pgrep -f chromium
+          docker exec bwd-chromium pgrep -x Xvfb
+          docker exec bwd-chromium pgrep -x chromium
           curl -sf "${auth[@]}" http://localhost:9223/sessions | jq -e --arg id "$id" '.ids == [$id]'
           curl -sf "${auth[@]}" -X DELETE "http://localhost:9223/sessions/$id"
           sleep 1
-          if docker exec bwd-chromium pgrep -f 'Xvfb|chromium'; then
+          if docker exec bwd-chromium pgrep -x 'Xvfb|chromium'; then
             echo "processes survived teardown"; exit 1
           fi
           curl -sf http://localhost:9223/health | jq -e '.active_sessions == 0'
