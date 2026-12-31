@@ -27,6 +27,13 @@ pub struct StoredCookie {
     pub http_only: bool,
     #[serde(default)]
     pub expires: Option<i64>,
+    /// `SameSite` attribute as reported by CDP (`Strict` / `Lax` / `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<String>,
+    /// Host-only cookie (no `Domain` attribute). Defaults to `false` for legacy
+    /// profiles / handoffs, which were always treated as domain cookies.
+    #[serde(default)]
+    pub host_only: bool,
 }
 
 fn default_path() -> String {
@@ -299,6 +306,20 @@ struct JsonCookieInput {
     http_only: Option<bool>,
     #[serde(default, alias = "expirationDate")]
     expires: Option<f64>,
+    #[serde(default, alias = "sameSite")]
+    same_site: Option<String>,
+    #[serde(default, alias = "hostOnly")]
+    host_only: Option<bool>,
+}
+
+/// Normalize Chrome extension / CDP / Cookie-Editor `sameSite` spellings to CDP's.
+pub fn normalize_same_site(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "strict" => Some("Strict".to_string()),
+        "lax" => Some("Lax".to_string()),
+        "none" | "no_restriction" => Some("None".to_string()),
+        _ => None,
+    }
 }
 
 /// Parse cookies from any of 3 formats:
@@ -335,6 +356,13 @@ pub fn parse_cookies_input(raw: &str, origin: &str) -> Result<Vec<StoredCookie>>
             if name.is_empty() {
                 continue;
             }
+            // Chrome/CDP encode host-only cookies as a domain without a leading dot.
+            let host_only = item.host_only.unwrap_or_else(|| {
+                item.domain
+                    .as_deref()
+                    .map(|d| !d.trim().is_empty() && !d.trim().starts_with('.'))
+                    .unwrap_or(true)
+            });
             let domain = item
                 .domain
                 .as_deref()
@@ -356,6 +384,8 @@ pub fn parse_cookies_input(raw: &str, origin: &str) -> Result<Vec<StoredCookie>>
                 secure: item.secure.unwrap_or(default_secure),
                 http_only: item.http_only.unwrap_or(false),
                 expires: item.expires.filter(|&e| e > 0.0).map(|e| e as i64),
+                same_site: item.same_site.as_deref().and_then(normalize_same_site),
+                host_only,
             });
         }
         if out.is_empty() {
@@ -417,6 +447,8 @@ pub fn parse_cookies_input(raw: &str, origin: &str) -> Result<Vec<StoredCookie>>
                 secure,
                 http_only,
                 expires,
+                same_site: None,
+                host_only: false,
             });
         }
         if !out.is_empty() {
@@ -449,6 +481,8 @@ pub fn parse_cookies_input(raw: &str, origin: &str) -> Result<Vec<StoredCookie>>
                     secure: default_secure,
                     http_only: false,
                     expires: None,
+                    same_site: None,
+                    host_only: false,
                 });
             }
         }
@@ -510,6 +544,8 @@ fn parse_set_cookie(raw: &str, default_host: &str) -> Option<StoredCookie> {
         secure,
         http_only,
         expires: None,
+        same_site: None,
+        host_only: false,
     })
 }
 
@@ -529,6 +565,8 @@ mod tests {
             secure: false,
             http_only: true,
             expires: None,
+            same_site: None,
+            host_only: false,
         }]);
 
         let saved_path = jar

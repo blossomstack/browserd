@@ -64,6 +64,8 @@ max_sessions = 2
 idle_timeout_secs = 300
 viewport_width = 1440
 viewport_height = 900
+# Keep equal to the sidecar's LAUNCHER_STARTUP_TIMEOUT_MS; browserd waits 2x + 15 s for a spawn.
+startup_timeout_ms = 15000
 # Optional explicit desktop User-Agent (when unset, headed Chromium uses its native desktop UA)
 # user_agent = "Mozilla/5.0 ..."
 

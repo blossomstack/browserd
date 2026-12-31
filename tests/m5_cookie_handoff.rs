@@ -122,6 +122,19 @@ fn cookie_parser_supports_header_json_and_netscape_formats() {
     assert!(json_parsed[0].http_only);
     assert_eq!(json_parsed[0].expires, Some(1893456000));
     assert_eq!(json_parsed[1].domain, "app.example.com");
+    assert!(
+        !json_parsed[0].host_only,
+        "leading-dot domain is a domain cookie"
+    );
+    assert!(json_parsed[1].host_only, "domain-less cookie is host-only");
+
+    let chrome_ext = r#"[{"name":"a","value":"1","domain":"app.example.com","hostOnly":true,"sameSite":"no_restriction"},
+      {"name":"b","value":"2","domain":".example.com","sameSite":"lax"}]"#;
+    let ext = parse_cookies_input(chrome_ext, origin).unwrap();
+    assert!(ext[0].host_only);
+    assert_eq!(ext[0].same_site.as_deref(), Some("None"));
+    assert!(!ext[1].host_only);
+    assert_eq!(ext[1].same_site.as_deref(), Some("Lax"));
 
     // 3. Netscape cookies.txt
     let netscape = "\

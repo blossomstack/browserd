@@ -13,7 +13,7 @@ use crate::config::{ChromiumConfig, Config, EffectiveDomainProfile};
 use crate::distiller::{distill_html, DomSnapshot};
 use crate::error::{BrowserError, Result};
 use crate::secrets::{canonical_origin, SecretBroker};
-use crate::session_jar::{SessionJar, StoredCookie};
+use crate::session_jar::{normalize_same_site, SessionJar, StoredCookie};
 
 /// Selector matching interactive elements in the exact document order assigned by `distiller.rs`.
 const INTERACTIVE_SELECTOR: &str =
@@ -53,20 +53,56 @@ impl SlotLedger {
 /// Enforces the `max_sessions` cap and tears down sidecar sessions cleanly on close/drop.
 pub struct ChromiumLauncherManager {
     config: ChromiumConfig,
-    http: reqwest::Client,
+    /// Client for `POST /sessions` (see [`spawn_request_timeout`]).
+    spawn_http: reqwest::Client,
+    /// Client for quick control calls (`GET`/`DELETE /sessions`).
+    ctl_http: reqwest::Client,
     slots: StdMutex<SlotLedger>,
+}
+
+/// Launcher worst case for `POST /sessions` is Xvfb readiness (5 s) + Chromium CDP
+/// readiness (`LAUNCHER_STARTUP_TIMEOUT_MS`, kept equal to `startup_timeout_ms`) plus
+/// process spawn. Give browserd ample headroom so it never abandons a spawn the
+/// launcher is about to complete: 2x startup + 15 s (45 s with defaults).
+pub fn spawn_request_timeout(startup_timeout_ms: u64) -> Duration {
+    Duration::from_millis(startup_timeout_ms.max(5_000) * 2 + 15_000)
+}
+
+/// Releases a reserved-but-unfulfilled slot on every exit path, including when the
+/// awaiting future is cancelled (e.g. the MCP client disconnects mid-spawn).
+struct PendingSlot<'a> {
+    mgr: &'a ChromiumLauncherManager,
+}
+
+impl PendingSlot<'_> {
+    fn fulfil(self, id: &str) {
+        let mut l = self.mgr.ledger();
+        l.pending = l.pending.saturating_sub(1);
+        l.held.insert(id.to_string());
+        drop(l);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for PendingSlot<'_> {
+    fn drop(&mut self) {
+        let mut l = self.mgr.ledger();
+        l.pending = l.pending.saturating_sub(1);
+    }
 }
 
 impl ChromiumLauncherManager {
     pub fn new(config: ChromiumConfig) -> Self {
-        let timeout_ms = config.startup_timeout_ms.max(5_000) + 5_000;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let build = |t: Duration| {
+            reqwest::Client::builder()
+                .timeout(t)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        };
         Self {
+            spawn_http: build(spawn_request_timeout(config.startup_timeout_ms)),
+            ctl_http: build(Duration::from_secs(10)),
             config,
-            http,
             slots: StdMutex::new(SlotLedger::default()),
         }
     }
@@ -117,13 +153,13 @@ impl ChromiumLauncherManager {
             .filter(|s| !s.is_empty())
     }
 
-    fn try_reserve_slot(&self) -> bool {
+    fn try_reserve_slot(&self) -> Option<PendingSlot<'_>> {
         let mut l = self.ledger();
         if l.in_use() >= self.config.max_sessions {
-            return false;
+            return None;
         }
         l.pending += 1;
-        true
+        Some(PendingSlot { mgr: self })
     }
 
     /// Drop locally-held slots whose sidecar session no longer exists (reaped by the
@@ -132,7 +168,7 @@ impl ChromiumLauncherManager {
         // Only consider IDs held *before* the listing request, so a session spawned
         // concurrently (absent from a stale listing) is never pruned.
         let candidates: HashSet<String> = self.ledger().held.clone();
-        let mut req = self.http.get(format!("{base}/sessions"));
+        let mut req = self.ctl_http.get(format!("{base}/sessions"));
         if let Some(tok) = self.bearer_token() {
             req = req.bearer_auth(tok);
         }
@@ -152,45 +188,45 @@ impl ChromiumLauncherManager {
     }
 
     /// Ask the launcher sidecar to spawn an isolated Xvfb + headed Chromium instance.
-    pub async fn spawn_session(&self, user_agent: Option<&str>) -> Result<LauncherSession> {
+    ///
+    /// The User-Agent is applied per page over CDP (with matching client hints), not as
+    /// a launch flag, so it can change per profile/domain without a respawn.
+    pub async fn spawn_session(&self) -> Result<LauncherSession> {
         let base = self.base_url()?.to_string();
-        if !self.try_reserve_slot() {
-            self.prune_stale_slots(&base).await;
-            if !self.try_reserve_slot() {
-                let cap = self.config.max_sessions;
-                return Err(BrowserError::TooManyRequests(format!(
-                    "chromium max_sessions cap reached ({cap}/{cap})"
-                )));
+        let slot = match self.try_reserve_slot() {
+            Some(s) => s,
+            None => {
+                self.prune_stale_slots(&base).await;
+                self.try_reserve_slot().ok_or_else(|| self.cap_error())?
             }
-        }
+        };
 
-        let result = self.spawn_reserved(&base, user_agent).await;
-        let mut l = self.ledger();
-        l.pending = l.pending.saturating_sub(1);
-        if let Ok(ref s) = result {
-            l.held.insert(s.id.clone());
-        }
-        result
+        let session = match self.spawn_reserved(&base).await {
+            // The launcher's own cap can lag ours by an in-flight DELETE from a just-
+            // closed session; retry once shortly after.
+            Err(BrowserError::TooManyRequests(_)) => {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                self.spawn_reserved(&base).await?
+            }
+            other => other?,
+        };
+        slot.fulfil(&session.id);
+        Ok(session)
     }
 
-    async fn spawn_reserved(
-        &self,
-        base: &str,
-        user_agent: Option<&str>,
-    ) -> Result<LauncherSession> {
-        let mut body = json!({
+    fn cap_error(&self) -> BrowserError {
+        let cap = self.config.max_sessions;
+        BrowserError::TooManyRequests(format!("chromium max_sessions cap reached ({cap}/{cap})"))
+    }
+
+    async fn spawn_reserved(&self, base: &str) -> Result<LauncherSession> {
+        let body = json!({
             "viewport_width": self.config.viewport_width,
             "viewport_height": self.config.viewport_height,
             "idle_timeout_secs": self.config.idle_timeout_secs,
         });
-        if let Some(ua) = user_agent.or(self.config.user_agent.as_deref()) {
-            let trimmed = ua.trim();
-            if !trimmed.is_empty() {
-                body["user_agent"] = Value::String(trimmed.to_string());
-            }
-        }
 
-        let mut req = self.http.post(format!("{base}/sessions")).json(&body);
+        let mut req = self.spawn_http.post(format!("{base}/sessions")).json(&body);
         if let Some(tok) = self.bearer_token() {
             req = req.bearer_auth(tok);
         }
@@ -243,7 +279,9 @@ impl ChromiumLauncherManager {
     pub async fn destroy_session(&self, session_id: &str) {
         self.ledger().held.remove(session_id);
         if let Ok(base) = self.base_url() {
-            let mut req = self.http.delete(format!("{base}/sessions/{session_id}"));
+            let mut req = self
+                .ctl_http
+                .delete(format!("{base}/sessions/{session_id}"));
             if let Some(tok) = self.bearer_token() {
                 req = req.bearer_auth(tok);
             }
@@ -283,20 +321,33 @@ fn build_ws_url(base_http: &str, ws_path: &str) -> Result<String> {
 
 /// Opt-in Tier-2 Headed Chromium (Xvfb) Backend implementing `BrowserBackend` over CDP.
 /// Spawns an isolated Chromium instance on demand via `browserd-chromium-launcher` and
-/// destroys it cleanly on session close/reap/drop.
+/// destroys it cleanly on session close/reap/drop. If the sidecar reaps or loses the
+/// instance, the next action transparently respawns it, re-seeds cookies from the jar
+/// and reloads the last URL.
 pub struct ChromiumBackend {
     config: Arc<Config>,
     launcher: Arc<ChromiumLauncherManager>,
     session_jar: Arc<SessionJar>,
-    client: Option<CdpClient>,
+    client: Option<Arc<CdpClient>>,
     launcher_session_id: Option<String>,
     cdp_session_id: Option<String>,
+    /// Background `Fetch.requestPaused` handler adding per-origin headers.
+    header_task: Option<tokio::task::JoinHandle<()>>,
     current_url: Option<Url>,
     current_snapshot: Option<DomSnapshot>,
     filled_values: HashMap<String, String>,
     secret_filled_refs: HashSet<String>,
     configured_host: Option<String>,
+    applied_ua: Option<String>,
+    init_script_ids: Vec<String>,
     closed: bool,
+}
+
+/// Outcome of [`ChromiumBackend::ensure_connected`].
+#[derive(PartialEq, Eq)]
+enum Connection {
+    Existing,
+    Fresh,
 }
 
 impl ChromiumBackend {
@@ -312,13 +363,20 @@ impl ChromiumBackend {
             client: None,
             launcher_session_id: None,
             cdp_session_id: None,
+            header_task: None,
             current_url: None,
             current_snapshot: None,
             filled_values: HashMap::new(),
             secret_filled_refs: HashSet::new(),
             configured_host: None,
+            applied_ua: None,
+            init_script_ids: Vec::new(),
             closed: false,
         }
+    }
+
+    fn live_client(&self) -> Option<&Arc<CdpClient>> {
+        self.client.as_ref().filter(|c| !c.is_closed())
     }
 
     async fn cdp_call(&self, method: &str, params: Value) -> Result<Value> {
@@ -328,30 +386,38 @@ impl ChromiumBackend {
             .await
     }
 
-    async fn ensure_connected(&mut self) -> Result<()> {
+    /// Drop the CDP connection + sidecar session and all per-instance state.
+    async fn teardown_instance(&mut self) {
+        if let Some(task) = self.header_task.take() {
+            task.abort();
+        }
+        if let Some(client) = self.client.take() {
+            client.close().await;
+        }
+        if let Some(id) = self.launcher_session_id.take() {
+            self.launcher.destroy_session(&id).await;
+        }
+        self.cdp_session_id = None;
+        self.configured_host = None;
+        self.applied_ua = None;
+        self.init_script_ids.clear();
+    }
+
+    async fn ensure_connected(&mut self) -> Result<Connection> {
         if self.closed {
             return Err(BrowserError::NoActivePage);
         }
-        if let Some(ref client) = self.client {
-            if !client.is_closed() {
-                return Ok(());
-            }
+        if self.live_client().is_some() {
+            return Ok(Connection::Existing);
+        }
+        if self.client.is_some() {
             // The sidecar reaped (idle) or lost (crash) this Chromium instance: release
-            // the stale slot and transparently respawn, re-seeding cookies from the jar.
+            // the stale slot before respawning.
             tracing::info!("chromium CDP connection closed; respawning sidecar session");
-            if let Some(client) = self.client.take() {
-                client.close().await;
-            }
-            if let Some(id) = self.launcher_session_id.take() {
-                self.launcher.destroy_session(&id).await;
-            }
-            self.cdp_session_id = None;
-            self.configured_host = None;
+            self.teardown_instance().await;
         }
 
-        let initial_ua = self.session_jar.user_agent();
-        let launcher_session = self.launcher.spawn_session(initial_ua.as_deref()).await?;
-
+        let launcher_session = self.launcher.spawn_session().await?;
         let timeout = Duration::from_millis(
             self.config
                 .defaults
@@ -365,7 +431,7 @@ impl ChromiumBackend {
         )
         .await
         {
-            Ok(c) => c,
+            Ok(c) => Arc::new(c),
             Err(e) => {
                 self.launcher.destroy_session(&launcher_session.id).await;
                 return Err(e);
@@ -399,10 +465,26 @@ impl ChromiumBackend {
         self.cdp_session_id = cdp_session_id;
         self.client = Some(client);
 
-        // Enable core CDP domains
+        // NOTE: deliberately no `Runtime.enable` — it is a well-known CDP bot-detection
+        // signal and `Runtime.evaluate` works without it.
         let _ = self.cdp_call("Page.enable", json!({})).await;
         let _ = self.cdp_call("Network.enable", json!({})).await;
-        let _ = self.cdp_call("Runtime.enable", json!({})).await;
+
+        // Global default headers go everywhere; per-domain headers are added only to
+        // matching requests by the Fetch interceptor.
+        let mut defaults: Vec<(&String, &String)> = self.config.defaults.headers.iter().collect();
+        defaults.sort();
+        let hdr_map: serde_json::Map<String, Value> = defaults
+            .into_iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        let _ = self
+            .cdp_call(
+                "Network.setExtraHTTPHeaders",
+                json!({ "headers": Value::Object(hdr_map) }),
+            )
+            .await;
+        self.start_domain_header_interceptor().await;
 
         // Carry over existing cookies from SessionJar (e.g. encrypted profile or 1-click extension handoff)
         let cookies = self.session_jar.export_cookies();
@@ -410,7 +492,91 @@ impl ChromiumBackend {
             self.push_cookies_to_cdp(&cookies).await;
         }
 
+        Ok(Connection::Fresh)
+    }
+
+    /// Ensure a live instance; if it had to be (re)spawned, reload the last page so
+    /// ref-based actions keep working after a sidecar idle-reap or crash.
+    async fn ensure_live_page(&mut self) -> Result<()> {
+        if self.ensure_connected().await? == Connection::Fresh {
+            if let Some(url) = self.current_url.clone() {
+                tracing::info!(url = %url, "reloading page after chromium respawn");
+                self.load(&url).await?;
+            }
+        }
         Ok(())
+    }
+
+    /// Per-domain `headers` (beyond `[defaults]`) must only reach matching hosts, never
+    /// third-party subresources: intercept requests with the Fetch domain and add them
+    /// per request URL. Only enabled when some domain profile actually defines headers.
+    async fn start_domain_header_interceptor(&mut self) {
+        let any_domain_headers = self.config.domains.values().any(|d| !d.headers.is_empty());
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if !any_domain_headers {
+            return;
+        }
+        let mut events = client.subscribe();
+        if self
+            .cdp_call(
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let config = Arc::clone(&self.config);
+        let sid = self.cdp_session_id.clone();
+        self.header_task = Some(tokio::spawn(async move {
+            loop {
+                let ev = match events.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
+                if ev.method != "Fetch.requestPaused" {
+                    continue;
+                }
+                let Some(request_id) = ev.params.get("requestId").cloned() else {
+                    continue;
+                };
+                let mut params = json!({ "requestId": request_id });
+                let url = ev.params.pointer("/request/url").and_then(|v| v.as_str());
+                let extra = url
+                    .and_then(|u| Url::parse(u).ok())
+                    .map(|u| domain_only_headers(&config, u.host_str().unwrap_or("")))
+                    .unwrap_or_default();
+                if !extra.is_empty() {
+                    let mut merged: Vec<(String, String)> = ev
+                        .params
+                        .pointer("/request/headers")
+                        .and_then(|h| h.as_object())
+                        .map(|h| {
+                            h.iter()
+                                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (k, v) in extra {
+                        merged.retain(|(mk, _)| !mk.eq_ignore_ascii_case(&k));
+                        merged.push((k, v));
+                    }
+                    params["headers"] = Value::Array(
+                        merged
+                            .into_iter()
+                            .map(|(name, value)| json!({ "name": name, "value": value }))
+                            .collect(),
+                    );
+                }
+                let _ = client
+                    .call_with_session("Fetch.continueRequest", params, sid.as_deref())
+                    .await;
+            }
+        }));
     }
 
     async fn push_cookies_to_cdp(&self, cookies: &[StoredCookie]) {
@@ -418,18 +584,30 @@ impl ChromiumBackend {
             let mut param = json!({
                 "name": c.name,
                 "value": c.value,
-                "domain": c.domain,
                 "path": c.path,
                 "secure": c.secure,
                 "httpOnly": c.http_only,
             });
+            let host = c.domain.trim_start_matches('.');
+            if c.host_only {
+                // A `domain` would widen a host-only cookie to all subdomains.
+                let scheme = if c.secure { "https" } else { "http" };
+                param["url"] = json!(format!("{scheme}://{host}{}", c.path));
+            } else {
+                param["domain"] = json!(format!(".{host}"));
+            }
             if let Some(exp) = c.expires {
                 param["expires"] = json!(exp as f64);
+            }
+            if let Some(ss) = c.same_site.as_deref().and_then(normalize_same_site) {
+                param["sameSite"] = json!(ss);
             }
             let _ = self.cdp_call("Network.setCookie", param).await;
         }
     }
 
+    /// Apply per-host UA / init scripts / resource blocking, resetting whatever the
+    /// previous host configured so nothing leaks across hosts.
     async fn apply_domain_hooks(&mut self, url: &Url) -> Result<()> {
         let host = url.host_str().unwrap_or("").to_ascii_lowercase();
         if self.configured_host.as_deref() == Some(host.as_str()) {
@@ -446,50 +624,60 @@ impl ChromiumBackend {
             .user_agent()
             .or(profile.domain_user_agent.clone())
             .or_else(|| self.launcher.config().user_agent.clone());
-        if let Some(ua) = effective_ua {
-            let _ = self
-                .cdp_call("Network.setUserAgentOverride", json!({ "userAgent": ua }))
-                .await;
+        if effective_ua != self.applied_ua {
+            // An empty userAgent clears the override (back to native Chromium UA).
+            let params = match effective_ua.as_deref() {
+                Some(ua) => ua_override_params(ua),
+                None => json!({ "userAgent": "" }),
+            };
+            let _ = self.cdp_call("Network.setUserAgentOverride", params).await;
+            self.applied_ua = effective_ua;
         }
 
-        // Extra HTTP headers
-        if !profile.headers.is_empty() {
-            let mut hdr_map = serde_json::Map::new();
-            for (k, v) in &profile.headers {
-                hdr_map.insert(k.clone(), Value::String(v.clone()));
-            }
+        for id in std::mem::take(&mut self.init_script_ids) {
             let _ = self
                 .cdp_call(
-                    "Network.setExtraHTTPHeaders",
-                    json!({ "headers": Value::Object(hdr_map) }),
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({ "identifier": id }),
                 )
                 .await;
         }
-
-        // Init scripts injected on document creation
         for script in &profile.init_scripts {
-            let _ = self
+            if let Ok(res) = self
                 .cdp_call(
                     "Page.addScriptToEvaluateOnNewDocument",
                     json!({ "source": script }),
                 )
-                .await;
+                .await
+            {
+                if let Some(id) = res.get("identifier").and_then(|v| v.as_str()) {
+                    self.init_script_ids.push(id.to_string());
+                }
+            }
         }
 
-        // Resource type blocking via Network.setBlockedURLs
+        // Always set (an empty list clears the previous host's blocking).
         let blocked_urls = resource_types_to_blocked_patterns(&profile.block_resource_types);
-        if !blocked_urls.is_empty() {
-            let _ = self
-                .cdp_call("Network.setBlockedURLs", json!({ "urls": blocked_urls }))
-                .await;
-        }
+        let _ = self
+            .cdp_call("Network.setBlockedURLs", json!({ "urls": blocked_urls }))
+            .await;
 
         self.configured_host = Some(host);
         Ok(())
     }
 
+    /// Re-apply hooks when a click/submit navigated to another host.
+    async fn reapply_hooks_if_host_changed(&mut self) {
+        if let Some(url) = self.current_url.clone() {
+            let host = url.host_str().map(str::to_ascii_lowercase);
+            if host.is_some() && host != self.configured_host {
+                let _ = self.apply_domain_hooks(&url).await;
+            }
+        }
+    }
+
     async fn sync_cookies_from_cdp(&self) {
-        if self.client.is_none() {
+        if self.live_client().is_none() {
             return;
         }
         if let Ok(res) = self.cdp_call("Network.getAllCookies", json!({})).await {
@@ -513,6 +701,10 @@ impl ChromiumBackend {
                         .and_then(|v| v.as_f64())
                         .filter(|&e| e > 0.0)
                         .map(|e| e as i64);
+                    let same_site = item
+                        .get("sameSite")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
 
                     if !name.is_empty() && !domain.is_empty() {
                         imported.push(StoredCookie {
@@ -523,6 +715,9 @@ impl ChromiumBackend {
                             secure,
                             http_only,
                             expires,
+                            same_site,
+                            // CDP reports domain cookies with a leading dot.
+                            host_only: !domain.starts_with('.'),
                         });
                     }
                 }
@@ -660,16 +855,70 @@ impl ChromiumBackend {
         }
     }
 
-    async fn inject_value_via_cdp(&self, ref_id: &str, value: &str) -> Result<()> {
+    /// Navigate the connected instance to `target` and snapshot it.
+    async fn load(&mut self, target: &Url) -> Result<DomSnapshot> {
+        self.apply_domain_hooks(target).await?;
+        self.filled_values.clear();
+        self.secret_filled_refs.clear();
+
+        let mut events = self
+            .client
+            .as_ref()
+            .ok_or(BrowserError::NoActivePage)?
+            .subscribe();
+        let res = self
+            .cdp_call("Page.navigate", json!({ "url": target.as_str() }))
+            .await?;
+        if let Some(err) = res
+            .get("errorText")
+            .and_then(|v| v.as_str())
+            .filter(|e| !e.is_empty())
+        {
+            return Err(BrowserError::Navigation(format!("{target}: {err}")));
+        }
+
+        Self::wait_for_load_event(&mut events, 5_000).await;
+        self.current_url = Some(target.clone());
+        self.sync_cookies_from_cdp().await;
+        self.refresh_live_snapshot().await
+    }
+
+    /// Set an element's value in a single `Runtime.evaluate`. When `guard` is given
+    /// (secret fills), the live document's origin, the element kind, and its form's
+    /// action origin are re-verified in that same evaluation, so a redirect or
+    /// re-render after the snapshot cannot steer the secret elsewhere.
+    async fn inject_value_via_cdp(
+        &self,
+        ref_id: &str,
+        value: &str,
+        guard: Option<SecretFillGuard<'_>>,
+    ) -> Result<()> {
         let idx = parse_ref_index(ref_id)?;
         let val_json = serde_json::to_string(value)
             .map_err(|e| BrowserError::Internal(format!("serialize value failed: {e}")))?;
+        let guard_json = match guard {
+            Some(g) => json!({ "page": g.page_origin, "form": g.form_origin }).to_string(),
+            None => "null".to_string(),
+        };
 
         let js = format!(
             r#"(function() {{
                 const els = document.querySelectorAll({selector:?});
                 const el = els[{idx}];
                 if (!el) return "NOT_FOUND";
+                const g = {guard_json};
+                if (g) {{
+                    if (location.origin !== g.page) return "ORIGIN_MISMATCH";
+                    const t = (el.type || "").toLowerCase();
+                    if (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA") return "NOT_FILLABLE";
+                    if (el.tagName === "INPUT" && ["hidden","submit","button","image","reset","checkbox","radio","file"].includes(t)) return "NOT_FILLABLE";
+                    if (el.form) {{
+                        let a;
+                        try {{ a = new URL(el.form.getAttribute("action") || location.href, location.href).origin; }}
+                        catch (e) {{ return "ORIGIN_MISMATCH"; }}
+                        if (a !== g.form) return "ORIGIN_MISMATCH";
+                    }}
+                }}
                 const proto = el.tagName === "TEXTAREA"
                     ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
                     : el.tagName === "SELECT"
@@ -686,20 +935,103 @@ impl ChromiumBackend {
                 return "OK";
             }})()"#,
             selector = INTERACTIVE_SELECTOR,
-            idx = idx,
-            val_json = val_json
         );
 
-        let res = self.eval_string(&js).await?;
-        if res == "NOT_FOUND" {
-            return Err(BrowserError::ElementNotFound(ref_id.to_string()));
+        match self.eval_string(&js).await?.as_str() {
+            "NOT_FOUND" => Err(BrowserError::ElementNotFound(ref_id.to_string())),
+            "ORIGIN_MISMATCH" => Err(BrowserError::SecurityViolation(format!(
+                "live page or form origin for {ref_id} no longer matches the snapshot; secret not filled"
+            ))),
+            "NOT_FILLABLE" => Err(BrowserError::InvalidAction {
+                ref_id: ref_id.to_string(),
+                reason: "live element cannot receive a secret".to_string(),
+            }),
+            _ => Ok(()),
         }
-        Ok(())
     }
+}
+
+struct SecretFillGuard<'a> {
+    page_origin: &'a str,
+    form_origin: &'a str,
+}
+
+/// Headers a matched `[domains."..."]` profile adds on top of `[defaults]`.
+fn domain_only_headers(config: &Config, host: &str) -> Vec<(String, String)> {
+    if host.is_empty() {
+        return Vec::new();
+    }
+    config
+        .resolve_domain(host)
+        .headers
+        .into_iter()
+        .filter(|(k, v)| config.defaults.headers.get(k) != Some(v))
+        .collect()
+}
+
+/// `Network.setUserAgentOverride` params with `platform` + client-hint metadata derived
+/// from the UA, so `navigator.platform`, `navigator.userAgentData` and `Sec-CH-UA*`
+/// agree with the (e.g. macOS) UA instead of leaking the sidecar's Linux.
+fn ua_override_params(ua: &str) -> Value {
+    let (platform, ch_platform, platform_version) = if ua.contains("Windows") {
+        ("Win32", "Windows", "10.0.0".to_string())
+    } else if ua.contains("Android") {
+        ("Linux armv8l", "Android", String::new())
+    } else if ua.contains("Mac OS X") || ua.contains("Macintosh") {
+        let v = ua
+            .split("Mac OS X ")
+            .nth(1)
+            .and_then(|s| s.split([')', ';']).next())
+            .map(|s| s.replace('_', "."))
+            .unwrap_or_default();
+        ("MacIntel", "macOS", v)
+    } else {
+        ("Linux x86_64", "Linux", String::new())
+    };
+    let mut params = json!({ "userAgent": ua, "platform": platform });
+
+    let version_of = |token: &str| {
+        ua.split(token)
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .map(str::to_string)
+    };
+    // Only Chromium-family UAs expose client hints.
+    if let Some(full) = version_of("Chrome/") {
+        let major = full.split('.').next().unwrap_or("").to_string();
+        let (brand, brand_full) = match version_of("Edg/") {
+            Some(edge) => ("Microsoft Edge", edge),
+            None => ("Google Chrome", full.clone()),
+        };
+        let brand_major = brand_full.split('.').next().unwrap_or("").to_string();
+        params["userAgentMetadata"] = json!({
+            "brands": [
+                { "brand": "Not_A Brand", "version": "24" },
+                { "brand": "Chromium", "version": major },
+                { "brand": brand, "version": brand_major },
+            ],
+            "fullVersionList": [
+                { "brand": "Not_A Brand", "version": "24.0.0.0" },
+                { "brand": "Chromium", "version": full },
+                { "brand": brand, "version": brand_full },
+            ],
+            "platform": ch_platform,
+            "platformVersion": platform_version,
+            "architecture": if ch_platform == "Android" { "arm" } else { "x86" },
+            "model": "",
+            "mobile": ua.contains("Mobile"),
+            "bitness": "64",
+            "wow64": false,
+        });
+    }
+    params
 }
 
 impl Drop for ChromiumBackend {
     fn drop(&mut self) {
+        if let Some(task) = self.header_task.take() {
+            task.abort();
+        }
         if let Some(session_id) = self.launcher_session_id.take() {
             let launcher = Arc::clone(&self.launcher);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -759,41 +1091,27 @@ impl BrowserBackend for ChromiumBackend {
             )));
         }
         self.ensure_connected().await?;
-
-        self.apply_domain_hooks(&target).await?;
-        self.filled_values.clear();
-        self.secret_filled_refs.clear();
-
-        let mut events = self
-            .client
-            .as_ref()
-            .ok_or(BrowserError::NoActivePage)?
-            .subscribe();
-        self.cdp_call("Page.navigate", json!({ "url": target.as_str() }))
-            .await?;
-
-        Self::wait_for_load_event(&mut events, 5_000).await;
-        self.current_url = Some(target);
-        self.sync_cookies_from_cdp().await;
-        self.refresh_live_snapshot().await
+        self.load(&target).await
     }
 
     async fn snapshot(&self) -> Result<DomSnapshot> {
         if let Some(ref url) = self.current_url {
-            if self.client.is_some() {
+            if self.live_client().is_some() {
                 let html = self.fetch_html().await?;
                 let live_values = self.fetch_live_input_values().await;
                 let distilled = distill_html(url, &html, &live_values, &self.secret_filled_refs);
                 return Ok(distilled.snapshot);
             }
         }
+        // Instance reaped/lost (nothing was driven since the last action, which is why it
+        // went idle): serve the last snapshot; the next action respawns and reloads.
         self.current_snapshot
             .clone()
             .ok_or(BrowserError::NoActivePage)
     }
 
     async fn click(&mut self, ref_id: &str) -> Result<DomSnapshot> {
-        self.ensure_connected().await?;
+        self.ensure_live_page().await?;
         let idx = parse_ref_index(ref_id)?;
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
@@ -816,11 +1134,13 @@ impl BrowserBackend for ChromiumBackend {
 
         Self::wait_for_load_event(&mut events, 2_000).await;
         self.sync_cookies_from_cdp().await;
-        self.refresh_live_snapshot().await
+        let snap = self.refresh_live_snapshot().await;
+        self.reapply_hooks_if_host_changed().await;
+        snap
     }
 
     async fn fill(&mut self, ref_id: &str, value: &str) -> Result<()> {
-        self.ensure_connected().await?;
+        self.ensure_live_page().await?;
         let snap = self
             .current_snapshot
             .as_ref()
@@ -838,7 +1158,7 @@ impl BrowserBackend for ChromiumBackend {
         }
 
         let is_password = el.is_password();
-        self.inject_value_via_cdp(ref_id, value).await?;
+        self.inject_value_via_cdp(ref_id, value, None).await?;
         if is_password {
             self.filled_values.remove(ref_id);
         } else {
@@ -856,7 +1176,7 @@ impl BrowserBackend for ChromiumBackend {
         secret_handle: &str,
         broker: &SecretBroker,
     ) -> Result<()> {
-        self.ensure_connected().await?;
+        self.ensure_live_page().await?;
         let current_url = self
             .current_url
             .as_ref()
@@ -904,7 +1224,15 @@ impl BrowserBackend for ChromiumBackend {
             form_action_origin.as_deref(),
         )?;
 
-        self.inject_value_via_cdp(ref_id, secret.expose()).await?;
+        // ...and re-verify the same origins against the *live* document atomically.
+        let guard = SecretFillGuard {
+            page_origin: &current_page_origin,
+            form_origin: form_action_origin
+                .as_deref()
+                .unwrap_or(&current_page_origin),
+        };
+        self.inject_value_via_cdp(ref_id, secret.expose(), Some(guard))
+            .await?;
         self.filled_values.remove(ref_id);
         self.secret_filled_refs.insert(ref_id.to_string());
         let _ = self.refresh_live_snapshot().await;
@@ -912,7 +1240,7 @@ impl BrowserBackend for ChromiumBackend {
     }
 
     async fn submit(&mut self, ref_id: Option<&str>) -> Result<DomSnapshot> {
-        self.ensure_connected().await?;
+        self.ensure_live_page().await?;
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
@@ -960,7 +1288,9 @@ impl BrowserBackend for ChromiumBackend {
 
         Self::wait_for_load_event(&mut events, 3_000).await;
         self.sync_cookies_from_cdp().await;
-        self.refresh_live_snapshot().await
+        let snap = self.refresh_live_snapshot().await;
+        self.reapply_hooks_if_host_changed().await;
+        snap
     }
 
     async fn cookies(&self) -> Result<Vec<CookieInfo>> {
@@ -977,25 +1307,23 @@ impl BrowserBackend for ChromiumBackend {
         self.session_jar.import_cookies(cookies.clone());
         if let Some(ref ua) = user_agent {
             self.session_jar.set_user_agent(Some(ua.clone()));
-            if self.client.is_some() {
+            if self.live_client().is_some() {
                 let _ = self
-                    .cdp_call("Network.setUserAgentOverride", json!({ "userAgent": ua }))
+                    .cdp_call("Network.setUserAgentOverride", ua_override_params(ua))
                     .await;
+                self.applied_ua = Some(ua.clone());
             }
         }
-        if self.client.is_some() && !cookies.is_empty() {
+        if self.live_client().is_some() && !cookies.is_empty() {
             self.push_cookies_to_cdp(&cookies).await;
         }
         Ok(count)
     }
 
     async fn close(&mut self) -> Result<()> {
-        if let Some(client) = self.client.take() {
-            client.close().await;
-        }
-        if let Some(session_id) = self.launcher_session_id.take() {
-            self.launcher.destroy_session(&session_id).await;
-        }
+        // Persist cookies set asynchronously after the last action (e.g. by page JS).
+        self.sync_cookies_from_cdp().await;
+        self.teardown_instance().await;
         self.filled_values.clear();
         self.secret_filled_refs.clear();
         self.current_snapshot = None;

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -24,6 +24,11 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use browserd::auth::constant_time_eq;
+
+/// Prefix of per-session temp `--user-data-dir` directories (swept at startup).
+const USER_DATA_DIR_PREFIX: &str = "browserd-chromium-";
+/// Max time to wait for the Xvfb display socket to appear.
+const XVFB_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,6 +48,11 @@ struct Cli {
     /// Default idle timeout in seconds before reaping an inactive session
     #[arg(long, env = "LAUNCHER_IDLE_TIMEOUT_SECS", default_value_t = 300)]
     idle_timeout_secs: u64,
+
+    /// Reap sessions that no client attached to (via /cdp/{id}) within this many seconds,
+    /// e.g. when the creating request was cancelled or timed out
+    #[arg(long, env = "LAUNCHER_UNCLAIMED_TIMEOUT_SECS", default_value_t = 60)]
+    unclaimed_timeout_secs: u64,
 
     /// Chromium binary path or name
     #[arg(long, env = "CHROMIUM_BIN", default_value = "chromium")]
@@ -105,35 +115,122 @@ fn check_bind_auth(bind: &str, has_token: bool, allow_unauthenticated: bool) -> 
     }
 }
 
+/// Owns a child spawned as its own process-group leader. Dropping it SIGKILLs the
+/// whole group (Chromium zygote/GPU/renderers, not just the leader), so every exit
+/// path — including a cancelled future — tears the tree down.
+struct ProcessGroupGuard {
+    child: Option<Child>,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn has_exited(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+            None => true,
+        }
+    }
+
+    fn signal_group(pid: Option<u32>, sig: i32) {
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            // SAFETY: plain kill(2) on a process group we created via process_group(0).
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), sig);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (pid, sig);
+    }
+
+    /// Graceful SIGTERM -> wait -> SIGKILL of the whole process group.
+    async fn shutdown(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let pid = child.id();
+        #[cfg(unix)]
+        Self::signal_group(pid, libc::SIGTERM);
+        #[cfg(not(unix))]
+        let _ = child.start_kill();
+        if tokio::time::timeout(Duration::from_millis(1500), child.wait())
+            .await
+            .is_err()
+        {
+            #[cfg(unix)]
+            Self::signal_group(pid, libc::SIGKILL);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+        // Also catch grandchildren left behind if the leader exited first.
+        #[cfg(unix)]
+        Self::signal_group(pid, libc::SIGKILL);
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            Self::signal_group(child.id(), libc::SIGKILL);
+            // Dropped tokio children are reaped by tokio's orphan queue.
+            let _ = child.start_kill();
+        }
+    }
+}
+
+/// Removes a per-session temp directory (Chromium's on-disk cookie store) on drop.
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(path = %path.display(), "failed to remove temp user-data-dir: {e}");
+                }
+            }
+        }
+    }
+}
+
 struct ManagedChromiumSession {
     id: String,
     display: u32,
     upstream_ws_url: String,
-    user_data_dir: PathBuf,
-    chromium: Child,
-    xvfb: Child,
+    // Field order matters for drop: kill Chromium before Xvfb, then remove the dir.
+    chromium: ProcessGroupGuard,
+    xvfb: ProcessGroupGuard,
+    #[allow(dead_code)] // held only for its Drop (removes the dir)
+    user_data_dir: TempDirGuard,
     last_activity: Arc<Mutex<Instant>>,
     idle_timeout: Duration,
+    created: Instant,
+    /// Set once a client attaches via `/cdp/{id}`.
+    claimed: Arc<AtomicBool>,
 }
 
 impl ManagedChromiumSession {
     async fn shutdown(mut self) {
-        kill_child_process_group(&mut self.chromium).await;
-        kill_child_process_group(&mut self.xvfb).await;
-        if let Err(e) = tokio::fs::remove_dir_all(&self.user_data_dir).await {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(
-                    session_id = %self.id,
-                    path = %self.user_data_dir.display(),
-                    "failed to remove temp user-data-dir: {e}"
-                );
-            }
-        }
+        self.chromium.shutdown().await;
+        self.xvfb.shutdown().await;
         tracing::info!(
             session_id = %self.id,
             xvfb_display = self.display,
             "destroyed Chromium + Xvfb session"
         );
+        // TempDirGuard removes the user-data-dir on drop.
     }
 }
 
@@ -146,9 +243,9 @@ struct LauncherInner {
 #[derive(Clone)]
 struct LauncherState {
     inner: Arc<Mutex<LauncherInner>>,
-    http: reqwest::Client,
     max_sessions: usize,
     default_idle_timeout_secs: u64,
+    unclaimed_timeout: Duration,
     chromium_bin: String,
     xvfb_bin: String,
     default_viewport_width: u32,
@@ -158,6 +255,9 @@ struct LauncherState {
     no_sandbox: bool,
     startup_timeout_ms: u64,
     temp_dir: PathBuf,
+    /// Root holding X11 lock files and the `.X11-unix` socket dir (always `/tmp` for Xvfb;
+    /// overridable in tests).
+    x_tmp_dir: PathBuf,
 }
 
 impl LauncherState {
@@ -175,19 +275,15 @@ impl LauncherState {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let temp_dir = cli.temp_dir.clone().unwrap_or_else(std::env::temp_dir);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             inner: Arc::new(Mutex::new(LauncherInner {
                 sessions: HashMap::new(),
                 pending_slots: 0,
                 used_displays: HashSet::new(),
             })),
-            http,
             max_sessions: cli.max_sessions,
             default_idle_timeout_secs: cli.idle_timeout_secs,
+            unclaimed_timeout: Duration::from_secs(cli.unclaimed_timeout_secs),
             chromium_bin: cli.chromium_bin.clone(),
             xvfb_bin: cli.xvfb_bin.clone(),
             default_viewport_width: cli.viewport_width,
@@ -197,6 +293,7 @@ impl LauncherState {
             no_sandbox: cli.no_sandbox,
             startup_timeout_ms: cli.startup_timeout_ms,
             temp_dir,
+            x_tmp_dir: PathBuf::from("/tmp"),
         }
     }
 
@@ -223,6 +320,7 @@ impl LauncherState {
         Ok(())
     }
 
+    /// Reap sessions that are idle, never claimed by a client, or whose Chromium/Xvfb died.
     async fn reap_idle_sessions(&self) -> usize {
         let mut to_reap = Vec::new();
         {
@@ -230,12 +328,15 @@ impl LauncherState {
             let mut expired_ids = Vec::new();
             for (id, sess) in inner.sessions.iter_mut() {
                 let elapsed = sess.last_activity.lock().await.elapsed();
-                let crashed = matches!(sess.chromium.try_wait(), Ok(Some(_)))
-                    || matches!(sess.xvfb.try_wait(), Ok(Some(_)));
+                let crashed = sess.chromium.has_exited() || sess.xvfb.has_exited();
+                let unclaimed = !sess.claimed.load(Ordering::SeqCst)
+                    && sess.created.elapsed() >= self.unclaimed_timeout;
                 if crashed {
                     tracing::warn!(session_id = %id, "Chromium or Xvfb exited; reaping session");
+                } else if unclaimed {
+                    tracing::info!(session_id = %id, "no client attached; reaping session");
                 }
-                if crashed || elapsed >= sess.idle_timeout {
+                if crashed || unclaimed || elapsed >= sess.idle_timeout {
                     expired_ids.push(id.clone());
                 }
             }
@@ -263,6 +364,25 @@ impl LauncherState {
             sess.shutdown().await;
         }
     }
+}
+
+/// Delete leftover per-session user-data-dirs (they hold Chromium's cookie DB) from a
+/// previous crash/SIGKILL of the launcher.
+fn sweep_stale_user_data_dirs(temp_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(USER_DATA_DIR_PREFIX)
+            && entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+            && std::fs::remove_dir_all(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn build_router(state: LauncherState) -> Router {
@@ -312,6 +432,34 @@ struct CreateSessionReq {
     idle_timeout_secs: Option<u64>,
 }
 
+struct SpawnParams {
+    session_id: String,
+    display: u32,
+    width: u32,
+    height: u32,
+    user_agent: Option<String>,
+    idle_timeout: Duration,
+}
+
+/// Spawn and register a session, releasing the reserved slot/display on every path.
+/// Runs as a detached task so it completes (or cleans up) even if the HTTP request
+/// that started it is cancelled; an orphaned success is reaped as unclaimed.
+async fn spawn_and_register(state: LauncherState, p: SpawnParams) -> Result<(), String> {
+    let result = spawn_xvfb_and_chromium(&state, &p).await;
+    let mut inner = state.inner.lock().await;
+    inner.pending_slots = inner.pending_slots.saturating_sub(1);
+    match result {
+        Ok(session) => {
+            inner.sessions.insert(p.session_id.clone(), session);
+            Ok(())
+        }
+        Err(msg) => {
+            inner.used_displays.remove(&p.display);
+            Err(msg)
+        }
+    }
+}
+
 async fn create_session_handler(
     State(state): State<LauncherState>,
     headers: HeaderMap,
@@ -355,7 +503,7 @@ async fn create_session_handler(
             )
                 .into_response();
         }
-        let Some(disp) = pick_free_display(&inner.used_displays) else {
+        let Some(disp) = pick_free_display(&state.x_tmp_dir, &inner.used_displays) else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": "no free Xvfb display available" })),
@@ -368,25 +516,18 @@ async fn create_session_handler(
     };
 
     let session_id = Uuid::new_v4().to_string();
-    let spawn_result = spawn_xvfb_and_chromium(
-        &state,
-        &session_id,
-        display_num,
+    let params = SpawnParams {
+        session_id: session_id.clone(),
+        display: display_num,
         width,
         height,
-        user_agent.as_deref(),
-        Duration::from_secs(idle_secs),
-    )
-    .await;
+        user_agent,
+        idle_timeout: Duration::from_secs(idle_secs),
+    };
+    let task = tokio::spawn(spawn_and_register(state.clone(), params));
 
-    match spawn_result {
-        Ok(session) => {
-            {
-                let mut inner = state.inner.lock().await;
-                inner.pending_slots = inner.pending_slots.saturating_sub(1);
-                inner.sessions.insert(session_id.clone(), session);
-            }
-            let ws_path = format!("/cdp/{session_id}");
+    match task.await {
+        Ok(Ok(())) => {
             tracing::info!(
                 session_id = %session_id,
                 xvfb_display = display_num,
@@ -398,17 +539,12 @@ async fn create_session_handler(
                 StatusCode::CREATED,
                 Json(json!({
                     "id": session_id,
-                    "ws_path": ws_path,
+                    "ws_path": format!("/cdp/{session_id}"),
                 })),
             )
                 .into_response()
         }
-        Err(msg) => {
-            {
-                let mut inner = state.inner.lock().await;
-                inner.pending_slots = inner.pending_slots.saturating_sub(1);
-                inner.used_displays.remove(&display_num);
-            }
+        Ok(Err(msg)) => {
             tracing::error!(
                 session_id = %session_id,
                 xvfb_display = display_num,
@@ -420,6 +556,11 @@ async fn create_session_handler(
             )
                 .into_response()
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("spawn task failed: {e}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -443,7 +584,8 @@ async fn delete_session_handler(
 
     match removed {
         Some(sess) => {
-            sess.shutdown().await;
+            // Detached so a cancelled DELETE still finishes the teardown.
+            let _ = tokio::spawn(sess.shutdown()).await;
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
         None => (
@@ -466,10 +608,10 @@ async fn cdp_proxy_handler(
 
     let lookup = {
         let inner = state.inner.lock().await;
-        inner
-            .sessions
-            .get(&id)
-            .map(|s| (s.upstream_ws_url.clone(), Arc::clone(&s.last_activity)))
+        inner.sessions.get(&id).map(|s| {
+            s.claimed.store(true, Ordering::SeqCst);
+            (s.upstream_ws_url.clone(), Arc::clone(&s.last_activity))
+        })
     };
 
     let Some((upstream_ws_url, last_activity)) = lookup else {
@@ -548,47 +690,49 @@ async fn proxy_cdp_ws(
     }
 }
 
-fn pick_free_display(used: &HashSet<u32>) -> Option<u32> {
-    for n in 99..1000 {
-        if used.contains(&n) {
-            continue;
-        }
-        let lock_file = format!("/tmp/.X{n}-lock");
-        if !Path::new(&lock_file).exists() {
-            return Some(n);
-        }
-    }
-    None
+fn pick_free_display(x_tmp_dir: &Path, used: &HashSet<u32>) -> Option<u32> {
+    (99..1000).find(|n| !used.contains(n) && !x_tmp_dir.join(format!(".X{n}-lock")).exists())
 }
 
-fn pick_ephemeral_port() -> Result<u16, String> {
-    let listener = StdTcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("failed to bind ephemeral CDP port: {e}"))?;
-    listener
-        .local_addr()
-        .map(|a| a.port())
-        .map_err(|e| format!("failed to read local_addr: {e}"))
+/// Read Chromium's `DevToolsActivePort` file (`<port>\n<ws path>`), written once the
+/// DevTools server is listening. Avoids a bind-then-release ephemeral port race.
+fn read_devtools_active_port(user_data_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(user_data_dir.join("DevToolsActivePort")).ok()?;
+    let mut lines = raw.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let path = lines.next()?.trim();
+    if port == 0 || !path.starts_with('/') {
+        return None;
+    }
+    Some(format!("ws://127.0.0.1:{port}{path}"))
 }
 
 async fn spawn_xvfb_and_chromium(
     state: &LauncherState,
-    session_id: &str,
-    display: u32,
-    width: u32,
-    height: u32,
-    user_agent: Option<&str>,
-    idle_timeout: Duration,
+    p: &SpawnParams,
 ) -> Result<ManagedChromiumSession, String> {
-    let cdp_port = pick_ephemeral_port()?;
-    let user_data_dir = state
-        .temp_dir
-        .join(format!("browserd-chromium-{session_id}"));
-    tokio::fs::create_dir_all(&user_data_dir)
+    let user_data_dir = TempDirGuard {
+        path: Some(
+            state
+                .temp_dir
+                .join(format!("{USER_DATA_DIR_PREFIX}{}", p.session_id)),
+        ),
+    };
+    tokio::fs::create_dir_all(user_data_dir.path())
         .await
         .map_err(|e| format!("failed to create temp user-data-dir: {e}"))?;
 
+    let display = p.display;
     let display_arg = format!(":{display}");
-    let screen_spec = format!("{width}x{height}x24");
+    let screen_spec = format!("{}x{}x24", p.width, p.height);
+
+    // pick_free_display saw no lock file, so any socket left at this path is stale
+    // (from a SIGKILLed Xvfb) and would make the readiness check pass prematurely.
+    let x11_socket = state
+        .x_tmp_dir
+        .join(".X11-unix")
+        .join(format!("X{display}"));
+    let _ = std::fs::remove_file(&x11_socket);
 
     let mut xvfb_cmd = Command::new(&state.xvfb_bin);
     xvfb_cmd
@@ -603,33 +747,25 @@ async fn spawn_xvfb_and_chromium(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
     #[cfg(unix)]
     xvfb_cmd.process_group(0);
 
-    let mut xvfb = match xvfb_cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = tokio::fs::remove_dir_all(&user_data_dir).await;
-            return Err(format!("failed to spawn Xvfb ('{}'): {e}", state.xvfb_bin));
-        }
-    };
+    let mut xvfb = ProcessGroupGuard::new(
+        xvfb_cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn Xvfb ('{}'): {e}", state.xvfb_bin))?,
+    );
 
-    // Wait briefly for Xvfb socket to appear
-    let x11_socket = format!("/tmp/.X11-unix/X{display}");
-    let xvfb_deadline = Instant::now() + Duration::from_secs(5);
+    let xvfb_deadline = Instant::now() + XVFB_READY_TIMEOUT;
     loop {
-        if Path::new(&x11_socket).exists() {
+        if x11_socket.exists() {
             break;
         }
-        if let Ok(Some(status)) = xvfb.try_wait() {
-            let _ = tokio::fs::remove_dir_all(&user_data_dir).await;
-            return Err(format!("Xvfb exited immediately with status {status}"));
+        if xvfb.has_exited() {
+            return Err("Xvfb exited immediately".to_string());
         }
         if Instant::now() >= xvfb_deadline {
-            kill_child_process_group(&mut xvfb).await;
-            let _ = tokio::fs::remove_dir_all(&user_data_dir).await;
             return Err(format!("Xvfb display :{display} did not become ready"));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -647,105 +783,79 @@ async fn spawn_xvfb_and_chromium(
             "--metrics-recording-only",
             "--password-store=basic",
             "--use-mock-keychain",
+            "--disk-cache-size=33554432",
             "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0",
         ])
-        .arg(format!("--window-size={width},{height}"))
-        .arg(format!("--user-data-dir={}", user_data_dir.display()))
-        .arg(format!("--remote-debugging-port={cdp_port}"));
+        .arg(format!("--window-size={},{}", p.width, p.height))
+        .arg(format!(
+            "--user-data-dir={}",
+            user_data_dir.path().display()
+        ));
 
     if state.no_sandbox {
         chrome_cmd.arg("--no-sandbox");
     }
-    if let Some(ua) = user_agent {
+    if let Some(ref ua) = p.user_agent {
         chrome_cmd.arg(format!("--user-agent={ua}"));
     }
     chrome_cmd
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
     #[cfg(unix)]
     chrome_cmd.process_group(0);
 
-    let mut chromium = match chrome_cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            kill_child_process_group(&mut xvfb).await;
-            let _ = tokio::fs::remove_dir_all(&user_data_dir).await;
+    let mut chromium = ProcessGroupGuard::new(
+        chrome_cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn Chromium ('{}'): {e}", state.chromium_bin))?,
+    );
+
+    // Poll DevToolsActivePort until the CDP server is listening. On any early return
+    // the guards SIGKILL both process groups and remove the user-data-dir.
+    let deadline = Instant::now() + Duration::from_millis(state.startup_timeout_ms);
+    let upstream_ws_url = loop {
+        if chromium.has_exited() {
+            return Err("Chromium exited early".to_string());
+        }
+        if let Some(ws) = read_devtools_active_port(user_data_dir.path()) {
+            break ws;
+        }
+        if Instant::now() >= deadline {
             return Err(format!(
-                "failed to spawn Chromium ('{}'): {e}",
-                state.chromium_bin
+                "Chromium CDP did not become ready within {} ms",
+                state.startup_timeout_ms
             ));
         }
-    };
-
-    // Poll http://127.0.0.1:{cdp_port}/json/version until webSocketDebuggerUrl is ready
-    let version_url = format!("http://127.0.0.1:{cdp_port}/json/version");
-    let deadline = Instant::now() + Duration::from_millis(state.startup_timeout_ms);
-    let mut upstream_ws_url: Option<String> = None;
-
-    while Instant::now() < deadline {
-        if let Ok(Some(status)) = chromium.try_wait() {
-            kill_child_process_group(&mut xvfb).await;
-            let _ = tokio::fs::remove_dir_all(&user_data_dir).await;
-            return Err(format!("Chromium exited early with status {status}"));
-        }
-        if let Ok(resp) = state.http.get(&version_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<Value>().await {
-                    if let Some(ws) = val.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-                        upstream_ws_url = Some(ws.to_string());
-                        break;
-                    }
-                }
-            }
-        }
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    let Some(upstream_ws_url) = upstream_ws_url else {
-        kill_child_process_group(&mut chromium).await;
-        kill_child_process_group(&mut xvfb).await;
-        let _ = tokio::fs::remove_dir_all(&user_data_dir).await;
-        return Err(format!(
-            "Chromium CDP did not become ready on port {cdp_port} within {} ms",
-            state.startup_timeout_ms
-        ));
     };
 
     Ok(ManagedChromiumSession {
-        id: session_id.to_string(),
+        id: p.session_id.clone(),
         display,
         upstream_ws_url,
-        user_data_dir,
         chromium,
         xvfb,
+        user_data_dir,
         last_activity: Arc::new(Mutex::new(Instant::now())),
-        idle_timeout,
+        idle_timeout: p.idle_timeout,
+        created: Instant::now(),
+        claimed: Arc::new(AtomicBool::new(false)),
     })
 }
 
-async fn kill_child_process_group(child: &mut Child) {
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        let pgid = -(pid as libc::pid_t);
-        unsafe {
-            libc::kill(pgid, libc::SIGTERM);
+/// Xvfb (non-root) needs a world-writable sticky `/tmp/.X11-unix`, e.g. on a fresh tmpfs.
+fn ensure_x11_socket_dir(x_tmp_dir: &Path) {
+    let dir = x_tmp_dir.join(".X11-unix");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777));
         }
-        let exited = tokio::time::timeout(Duration::from_millis(1500), child.wait()).await;
-        if exited.is_ok() {
-            return;
-        }
-        unsafe {
-            libc::kill(pgid, libc::SIGKILL);
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        return;
     }
-
-    let _ = child.kill().await;
-    let _ = child.wait().await;
 }
 
 #[tokio::main]
@@ -766,6 +876,15 @@ async fn main() -> anyhow::Result<()> {
     if state.token.is_none() {
         tracing::warn!("LAUNCHER_TOKEN is unset: /sessions and /cdp/* are unauthenticated");
     }
+    std::fs::create_dir_all(&state.temp_dir)?;
+    let swept = sweep_stale_user_data_dirs(&state.temp_dir);
+    if swept > 0 {
+        tracing::warn!(
+            count = swept,
+            "removed stale Chromium user-data-dirs from a previous run"
+        );
+    }
+    ensure_x11_socket_dir(&state.x_tmp_dir);
 
     // Periodic idle reaper
     let reaper_state = state.clone();
@@ -824,6 +943,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use serde_json::Value;
     use tower::ServiceExt;
 
     fn test_state(max_sessions: usize, token: Option<&str>) -> LauncherState {
@@ -831,6 +951,7 @@ mod tests {
             bind: "127.0.0.1:0".to_string(),
             max_sessions,
             idle_timeout_secs: 60,
+            unclaimed_timeout_secs: 60,
             chromium_bin: "nonexistent-chromium-bin".to_string(),
             xvfb_bin: "nonexistent-xvfb-bin".to_string(),
             viewport_width: 1440,
@@ -934,6 +1055,237 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["ids"], json!([]));
+    }
+
+    /// Fake Xvfb + Chromium scripts. The fake Chromium forks a background child (like a
+    /// zygote) and records both PIDs so tests can assert the whole group was killed.
+    #[cfg(unix)]
+    struct FakeBrowser {
+        _root: tempfile::TempDir,
+        state: LauncherState,
+        pid_file: PathBuf,
+    }
+
+    #[cfg(unix)]
+    fn fake_browser(chromium_ready: bool, startup_timeout_ms: u64) -> FakeBrowser {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let x_tmp = root.path().join("xtmp");
+        std::fs::create_dir_all(x_tmp.join(".X11-unix")).unwrap();
+        let temp_dir = root.path().join("profiles");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let pid_file = root.path().join("pids");
+
+        let xvfb = root.path().join("fake-xvfb");
+        std::fs::write(
+            &xvfb,
+            format!(
+                "#!/bin/sh\ntouch \"{}/X${{1#:}}\"\nexec sleep 300\n",
+                x_tmp.join(".X11-unix").display()
+            ),
+        )
+        .unwrap();
+        let ready = if chromium_ready {
+            r#"printf '9222\n/devtools/browser/fake\n' > "$d/DevToolsActivePort""#
+        } else {
+            ""
+        };
+        let chromium = root.path().join("fake-chromium");
+        std::fs::write(
+            &chromium,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --user-data-dir=*) d=\"${{a#--user-data-dir=}}\";; esac; done\n\
+                 echo $$ >> \"{pids}\"\nsleep 300 &\necho $! >> \"{pids}\"\n{ready}\nwait\n",
+                pids = pid_file.display()
+            ),
+        )
+        .unwrap();
+        for f in [&xvfb, &chromium] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut state = test_state(1, None);
+        state.chromium_bin = chromium.display().to_string();
+        state.xvfb_bin = xvfb.display().to_string();
+        state.temp_dir = temp_dir;
+        state.x_tmp_dir = x_tmp;
+        state.startup_timeout_ms = startup_timeout_ms;
+        state.unclaimed_timeout = Duration::ZERO;
+        FakeBrowser {
+            _root: root,
+            state,
+            pid_file,
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        // Zombies count as dead: they hold no resources beyond the PID entry.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+        if let Some(stat) = stat {
+            return !stat.contains(") Z ");
+        }
+        // SAFETY: signal 0 only checks for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    async fn wait_until<F: Fn() -> bool>(f: F) -> bool {
+        for _ in 0..100 {
+            if f() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    async fn create_with_timeout(state: &LauncherState, ms: u64) -> Option<StatusCode> {
+        let app = build_router(state.clone());
+        let fut = app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_millis(ms), fut)
+            .await
+            .ok()
+            .map(|r| r.unwrap().status())
+    }
+
+    #[cfg(unix)]
+    fn recorded_pids(f: &FakeBrowser) -> Vec<i32> {
+        std::fs::read_to_string(&f.pid_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    async fn assert_fully_released(f: &FakeBrowser) {
+        let st = f.state.clone();
+        let released = wait_until(|| {
+            st.inner
+                .try_lock()
+                .map(|i| {
+                    i.pending_slots == 0 && i.sessions.is_empty() && i.used_displays.is_empty()
+                })
+                .unwrap_or(false)
+        })
+        .await;
+        assert!(released, "slot/display not released");
+        let pids = recorded_pids(f);
+        assert_eq!(pids.len(), 2, "fake chromium should record leader + child");
+        assert!(
+            wait_until(|| pids.iter().all(|&p| !pid_alive(p))).await,
+            "chromium process group survived: {pids:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&f.state.temp_dir).unwrap().count(),
+            0,
+            "temp user-data-dir left behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_create_that_fails_releases_slot_and_kills_group() {
+        let f = fake_browser(false, 800);
+        // Client gives up long before the launcher's startup timeout.
+        assert_eq!(create_with_timeout(&f.state, 200).await, None);
+        assert_fully_released(&f).await;
+        // Capacity is back: a fresh create is attempted (and fails on readiness, not 429).
+        assert_eq!(
+            create_with_timeout(&f.state, 5_000).await,
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_create_that_succeeds_is_reaped_as_unclaimed() {
+        let f = fake_browser(true, 5_000);
+        // Cancel almost immediately; the detached task still finishes the spawn.
+        assert_eq!(create_with_timeout(&f.state, 1).await, None);
+        let st = f.state.clone();
+        assert!(
+            wait_until(|| st
+                .inner
+                .try_lock()
+                .map(|i| i.sessions.len() == 1)
+                .unwrap_or(false))
+            .await,
+            "detached spawn did not register the session"
+        );
+        assert_eq!(f.state.reap_idle_sessions().await, 1);
+        assert_fully_released(&f).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_kills_whole_process_group_and_removes_dir() {
+        let mut f = fake_browser(true, 5_000);
+        f.state.unclaimed_timeout = Duration::from_secs(600);
+        assert_eq!(
+            create_with_timeout(&f.state, 5_000).await,
+            Some(StatusCode::CREATED)
+        );
+        let id = f
+            .state
+            .inner
+            .lock()
+            .await
+            .sessions
+            .keys()
+            .next()
+            .cloned()
+            .unwrap();
+        let resp = build_router(f.state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/sessions/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_fully_released(&f).await;
+    }
+
+    #[test]
+    fn sweeps_only_stale_user_data_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("browserd-chromium-old/Default")).unwrap();
+        std::fs::write(
+            root.path().join("browserd-chromium-old/Default/Cookies"),
+            "x",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("unrelated")).unwrap();
+        assert_eq!(sweep_stale_user_data_dirs(root.path()), 1);
+        assert!(!root.path().join("browserd-chromium-old").exists());
+        assert!(root.path().join("unrelated").exists());
+    }
+
+    #[test]
+    fn reads_devtools_active_port() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(read_devtools_active_port(root.path()), None);
+        std::fs::write(
+            root.path().join("DevToolsActivePort"),
+            "40123\n/devtools/browser/abc\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_devtools_active_port(root.path()).as_deref(),
+            Some("ws://127.0.0.1:40123/devtools/browser/abc")
+        );
     }
 
     #[tokio::test]

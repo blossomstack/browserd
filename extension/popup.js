@@ -59,6 +59,7 @@ function serializeCookiesForBrowserd(cookies) {
       path: c.path || "/",
       secure: Boolean(c.secure),
       httpOnly: Boolean(c.httpOnly),
+      hostOnly: Boolean(c.hostOnly),
     };
     if (c.sameSite) {
       item.sameSite = c.sameSite;

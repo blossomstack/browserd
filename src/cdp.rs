@@ -177,7 +177,7 @@ impl CdpClient {
             .map_err(|_| BrowserError::Internal(format!("CDP response channel closed: {method}")))?
     }
 
-    pub async fn close(self) {
+    pub async fn close(&self) {
         let _ = self.sink.lock().await.close().await;
         self.reader_handle.abort();
     }

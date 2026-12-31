@@ -538,23 +538,6 @@ pub struct HybridBackend {
 }
 
 impl HybridBackend {
-    pub fn new(
-        config: Arc<Config>,
-        lp_manager: Arc<LightpandaProcessManager>,
-        session_jar: Arc<SessionJar>,
-        profile: Option<(PathBuf, String, String)>,
-    ) -> Self {
-        let chromium_launcher = Arc::new(ChromiumLauncherManager::new(config.chromium.clone()));
-        Self::with_engine_override(
-            config,
-            lp_manager,
-            chromium_launcher,
-            session_jar,
-            profile,
-            None,
-        )
-    }
-
     pub fn with_engine_override(
         config: Arc<Config>,
         lp_manager: Arc<LightpandaProcessManager>,
@@ -691,6 +674,13 @@ pub fn looks_like_spa_shell(html: &str, snap: &DomSnapshot) -> bool {
 impl BrowserBackend for HybridBackend {
     async fn navigate(&mut self, url: &str) -> Result<DomSnapshot> {
         let engine = self.resolve_engine_for_url(url);
+        if engine != EngineMode::Chromium {
+            // Routed away from Chromium: free its slot now (cookies are synced into the
+            // shared jar on close) instead of holding it until the idle reap.
+            if let Some(mut t2) = self.tier2.take() {
+                let _ = t2.close().await;
+            }
+        }
         let snap = match engine {
             EngineMode::Chromium => {
                 if !self.engine_policy.allow_chromium {
@@ -967,13 +957,15 @@ impl BrowserBackend for HybridBackend {
     }
 
     async fn close(&mut self) -> Result<()> {
+        // Close Chromium first: it syncs late cookies into the jar before teardown,
+        // so they make it into the persisted profile below.
+        if let Some(ref mut t2) = self.tier2 {
+            let _ = t2.close().await;
+        }
         self.save_profile_if_enabled();
         let _ = self.tier0.close().await;
         if let Some(ref mut t1) = self.tier1 {
             let _ = t1.close().await;
-        }
-        if let Some(ref mut t2) = self.tier2 {
-            let _ = t2.close().await;
         }
         Ok(())
     }

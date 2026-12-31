@@ -214,17 +214,23 @@ For sites with strict anti-bot / JS fingerprinting gates (`glama.ai`, `mcpserver
 - **Zero idle overhead:** The sidecar idles at ~5 MB RAM with no `Xvfb` or `chromium` running. `POST /sessions` spawns an isolated `Xvfb` display + headed `chromium` (`--disable-blink-features=AutomationControlled`, realistic desktop UA, `1440x900` viewport, clean temp `--user-data-dir`) and proxies CDP over a single internal port (`/cdp/{id}`).
 - **Clean teardown:** `DELETE /sessions/{id}` and the sidecar's idle reaper kill both `chromium` and `Xvfb` process groups (`kill(-pgid)`) and delete the temp user-data-dir so RAM drops back near zero.
 - **Fail-closed when unconfigured:** When `[chromium].launcher_url` / `BROWSERD_CHROMIUM_URL` is unset, `chromium` requests return `503 Service Unavailable` without affecting `http` or `lightpanda`.
-- **Per-client RBAC:** `chromium` is opt-in under `allow_engines` (`["*"]`, `["auto", "chromium"]`, or `["chromium"]`; clients with `allow_engines = ["auto"]` cannot use `chromium`).
+- **Per-client RBAC:** `chromium` is opt-in under `allow_engines` (`["*"]`, `["auto", "chromium"]`, or `["chromium"]`; clients with `allow_engines = ["auto"]` cannot use `chromium`). **Note:** `"*"` — the `token-gen --engine` default — includes `chromium`, so existing `"*"` tokens can use it as soon as a launcher is configured; restrict them to `["auto"]` if that is not wanted.
 - **Full profile & secret parity:** Reuses encrypted profile cookies (`Network.setCookie` / `Network.getAllCookies` + 1-click extension handoff), 3-guard origin-bound `fill_secret`, DOM password masking, and outbound `SecretScrubber`.
 
 - **Authenticated sidecar:** `/sessions` and the `/cdp/{id}` WebSocket proxy require `Authorization: Bearer $LAUNCHER_TOKEN`. The launcher refuses to start on a non-loopback bind without a token (override: `LAUNCHER_ALLOW_UNAUTHENTICATED=true`, not recommended). Chromium only navigates `http(s)://` URLs; its own DevTools port binds to `127.0.0.1` inside the sidecar.
-- **Self-healing slots:** if the sidecar idle-reaps or loses a Chromium instance while the browserd session is still open, browserd frees the slot (reconciled against `GET /sessions`) and respawns transparently on next use, re-seeding cookies from the session jar.
+- **Self-healing slots:** if the sidecar idle-reaps or loses a Chromium instance while the browserd session is still open, browserd frees the slot (reconciled against `GET /sessions`). `snapshot` serves the last snapshot; the next `navigate`/`click`/`fill`/`fill_secret`/`submit` respawns Chromium, re-seeds cookies from the session jar and reloads the last URL before acting. Navigating an `auto` session away from a chromium-routed domain releases its Chromium immediately.
+- **Live secret guards:** `fill_secret` re-checks the live `location.origin`, element kind and form-action origin inside the same `Runtime.evaluate` that sets the value, so a JS redirect or re-render after the snapshot cannot steer a secret elsewhere.
 
-Enable the sidecar with Docker Compose:
+- **Cancellation-safe lifecycle:** spawns run in a detached task with RAII guards, so a cancelled/timed-out `POST /sessions` still releases its slot/display, SIGKILLs the whole Chromium + Xvfb process groups and deletes the temp dir; a spawn whose requester went away is reaped as *unclaimed* after `LAUNCHER_UNCLAIMED_TIMEOUT_SECS` (60). browserd waits `2 × startup_timeout_ms + 15 s` for a spawn — well above the launcher's worst case. Stale `browserd-chromium-*` dirs are swept at launcher startup.
+- **Per-origin headers & hooks:** `[defaults]` headers apply to all requests; `[domains."..."]` headers are added only to requests for that host (CDP `Fetch` interception), never to third-party subresources. UA override, init scripts and resource blocking are reset when moving between hosts. A handoff UA is applied with matching `navigator.platform` and client hints (`Sec-CH-UA*`).
+
+> **Accepted risk — no renderer sandbox.** Inside an unprivileged container Chromium runs with `--no-sandbox`, and all sessions share one UID. A renderer exploit from a hostile page would get code execution in the sidecar and could read other *concurrent* sessions' cookie stores or drive their local DevTools ports. Mitigations: the sidecar holds no browserd secrets (vault/admin tokens never enter it), its state lives on `tmpfs` and is deleted per session, and Chromium is kept up to date by rebuilding the image. For sensitive profiles set `max_sessions = 1` (no concurrent neighbours), or run the sidecar with a Chrome seccomp profile and `LAUNCHER_NO_SANDBOX=false`.
+
+Enable the sidecar with Docker Compose (the same env file feeds browserd's `env_file` and the sidecar's `${BROWSERD_CHROMIUM_TOKEN}` interpolation):
 
 ```bash
-BROWSERD_CHROMIUM_TOKEN=$(openssl rand -hex 32) \
-  docker compose -f deploy/docker-compose.yml --profile chromium up -d
+echo "BROWSERD_CHROMIUM_TOKEN=$(openssl rand -hex 32)" >> .env
+docker compose -f deploy/docker-compose.yml --env-file .env --profile chromium up -d
 ```
 
 And configure `browserd` via `config.toml` or env vars:
@@ -239,8 +245,8 @@ BROWSERD_CHROMIUM_IDLE_TIMEOUT_SECS=300
 #### Infra checklist (`blossomstack/ops` `stacks/browserd/docker-compose.yml`)
 
 1. Add a `browserd-chromium` service built from this repo's `deploy/Dockerfile.chromium` (same git ref as `browserd`), on the existing internal bridge network only — **no `ports:`** (use `expose: ["9223"]`).
-2. Set `init: true`, `shm_size: "1g"`, `mem_limit: "1536m"` (≈600 MB per active session at `max_sessions=2`), `pids_limit: 1024`, `restart: unless-stopped`.
-3. Sidecar env: `LAUNCHER_TOKEN` (random 32+ bytes), optional `LAUNCHER_MAX_SESSIONS` / `LAUNCHER_IDLE_TIMEOUT_SECS` (defaults `2` / `300`). Do **not** pass browserd's vault/admin secrets to this container.
+2. Set `init: true`, `shm_size: "1g"`, `mem_limit: "1536m"` (≈600 MB per active session at `max_sessions=2`), `pids_limit: 1024`, `restart: unless-stopped`, and `tmpfs: ["/tmp:mode=1777,size=256m"]` so Chromium's cookie DBs never touch the container's writable layer.
+3. Sidecar env: `LAUNCHER_TOKEN` (random 32+ bytes), optional `LAUNCHER_MAX_SESSIONS` / `LAUNCHER_IDLE_TIMEOUT_SECS` (defaults `2` / `300`), `LAUNCHER_STARTUP_TIMEOUT_MS` equal to browserd's `[chromium].startup_timeout_ms` (default `15000`). Do **not** pass browserd's vault/admin secrets to this container. If the token comes from an env file, make sure compose *interpolation* reads it (`--env-file`), not just browserd's `env_file:`.
 4. `browserd` env: `BROWSERD_CHROMIUM_URL=http://browserd-chromium:9223` and `BROWSERD_CHROMIUM_TOKEN=<same token>`; keep `BROWSERD_CHROMIUM_MAX_SESSIONS` ≤ the sidecar's cap.
 5. Grant access per client via `allow_engines` (add `"chromium"`), and/or route domains with `[domains."glama.ai"] engine = "chromium"`.
 6. The main `browserd` image is unchanged (no Chromium inside); without `BROWSERD_CHROMIUM_URL`, `chromium` requests return `503` and other engines are unaffected.

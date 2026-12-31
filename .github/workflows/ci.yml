@@ -62,7 +62,9 @@ jobs:
           fi
       - name: Starts idle and answers /health
         run: |
+          # Same tmpfs /tmp as deploy/docker-compose.yml
           docker run -d --name bwd-chromium --init --shm-size=1g -p 9223:9223 \
+            --tmpfs /tmp:mode=1777,size=256m \
             -e LAUNCHER_TOKEN=ci browserd-chromium:ci
           for _ in $(seq 1 30); do curl -sf http://localhost:9223/health && exit 0; sleep 1; done
           docker logs bwd-chromium; exit 1
@@ -82,4 +84,5 @@ jobs:
             echo "processes survived teardown"; exit 1
           fi
           curl -sf http://localhost:9223/health | jq -e '.active_sessions == 0'
+          test -z "$(docker exec bwd-chromium ls /tmp/chromium)" || { echo "user-data-dir left behind"; exit 1; }
 
