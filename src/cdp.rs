@@ -132,6 +132,11 @@ impl CdpClient {
         })
     }
 
+    /// True once the underlying WebSocket has closed (remote hang-up or error).
+    pub fn is_closed(&self) -> bool {
+        self.reader_handle.is_finished()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
         self.events_tx.subscribe()
     }

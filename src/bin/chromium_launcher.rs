@@ -79,6 +79,30 @@ struct Cli {
     /// Base directory for temporary per-session --user-data-dir profiles
     #[arg(long, env = "LAUNCHER_TEMP_DIR")]
     temp_dir: Option<PathBuf>,
+
+    /// Allow running without LAUNCHER_TOKEN on a non-loopback bind (NOT recommended:
+    /// anyone on the network could drive Chromium sessions holding decrypted profile cookies)
+    #[arg(long, env = "LAUNCHER_ALLOW_UNAUTHENTICATED", default_value_t = false, action = clap::ArgAction::Set)]
+    allow_unauthenticated: bool,
+}
+
+/// Refuse to expose the unauthenticated launcher beyond loopback unless explicitly allowed.
+fn check_bind_auth(bind: &str, has_token: bool, allow_unauthenticated: bool) -> Result<(), String> {
+    if has_token || allow_unauthenticated {
+        return Ok(());
+    }
+    let loopback = bind
+        .parse::<std::net::SocketAddr>()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or_else(|_| bind.starts_with("localhost:"));
+    if loopback {
+        Ok(())
+    } else {
+        Err(format!(
+            "refusing to listen on non-loopback {bind} without LAUNCHER_TOKEN \
+             (set LAUNCHER_TOKEN, or LAUNCHER_ALLOW_UNAUTHENTICATED=true to override)"
+        ))
+    }
 }
 
 struct ManagedChromiumSession {
@@ -204,9 +228,14 @@ impl LauncherState {
         {
             let mut inner = self.inner.lock().await;
             let mut expired_ids = Vec::new();
-            for (id, sess) in &inner.sessions {
+            for (id, sess) in inner.sessions.iter_mut() {
                 let elapsed = sess.last_activity.lock().await.elapsed();
-                if elapsed >= sess.idle_timeout {
+                let crashed = matches!(sess.chromium.try_wait(), Ok(Some(_)))
+                    || matches!(sess.xvfb.try_wait(), Ok(Some(_)));
+                if crashed {
+                    tracing::warn!(session_id = %id, "Chromium or Xvfb exited; reaping session");
+                }
+                if crashed || elapsed >= sess.idle_timeout {
                     expired_ids.push(id.clone());
                 }
             }
@@ -219,7 +248,6 @@ impl LauncherState {
         }
         let count = to_reap.len();
         for sess in to_reap {
-            tracing::info!(session_id = %sess.id, "reaping idle Chromium session");
             sess.shutdown().await;
         }
         count
@@ -240,7 +268,10 @@ impl LauncherState {
 fn build_router(state: LauncherState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
-        .route("/sessions", post(create_session_handler))
+        .route(
+            "/sessions",
+            post(create_session_handler).get(list_sessions_handler),
+        )
         .route("/sessions/{id}", delete(delete_session_handler))
         .route("/cdp/{id}", get(cdp_proxy_handler))
         .with_state(state)
@@ -259,6 +290,14 @@ async fn health_handler(State(state): State<LauncherState>) -> Response {
         })),
     )
         .into_response()
+}
+
+async fn list_sessions_handler(State(state): State<LauncherState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = state.verify_auth(&headers) {
+        return resp;
+    }
+    let ids: Vec<String> = state.inner.lock().await.sessions.keys().cloned().collect();
+    (StatusCode::OK, Json(json!({ "ids": ids }))).into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -348,11 +387,6 @@ async fn create_session_handler(
                 inner.sessions.insert(session_id.clone(), session);
             }
             let ws_path = format!("/cdp/{session_id}");
-            let host = headers
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("127.0.0.1:9223");
-            let ws_url = format!("ws://{host}{ws_path}");
             tracing::info!(
                 session_id = %session_id,
                 xvfb_display = display_num,
@@ -365,7 +399,6 @@ async fn create_session_handler(
                 Json(json!({
                     "id": session_id,
                     "ws_path": ws_path,
-                    "ws_url": ws_url,
                 })),
             )
                 .into_response()
@@ -585,14 +618,19 @@ async fn spawn_xvfb_and_chromium(
 
     // Wait briefly for Xvfb socket to appear
     let x11_socket = format!("/tmp/.X11-unix/X{display}");
-    let xvfb_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < xvfb_deadline {
+    let xvfb_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
         if Path::new(&x11_socket).exists() {
             break;
         }
         if let Ok(Some(status)) = xvfb.try_wait() {
             let _ = tokio::fs::remove_dir_all(&user_data_dir).await;
             return Err(format!("Xvfb exited immediately with status {status}"));
+        }
+        if Instant::now() >= xvfb_deadline {
+            kill_child_process_group(&mut xvfb).await;
+            let _ = tokio::fs::remove_dir_all(&user_data_dir).await;
+            return Err(format!("Xvfb display :{display} did not become ready"));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -723,6 +761,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let state = LauncherState::from_cli(&cli);
+    check_bind_auth(&cli.bind, state.token.is_some(), cli.allow_unauthenticated)
+        .map_err(anyhow::Error::msg)?;
+    if state.token.is_none() {
+        tracing::warn!("LAUNCHER_TOKEN is unset: /sessions and /cdp/* are unauthenticated");
+    }
 
     // Periodic idle reaper
     let reaper_state = state.clone();
@@ -797,6 +840,7 @@ mod tests {
             no_sandbox: true,
             startup_timeout_ms: 1000,
             temp_dir: None,
+            allow_unauthenticated: false,
         };
         LauncherState::from_cli(&cli)
     }
@@ -851,6 +895,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn non_loopback_bind_requires_token_unless_overridden() {
+        assert!(check_bind_auth("0.0.0.0:9223", false, false).is_err());
+        assert!(check_bind_auth("0.0.0.0:9223", true, false).is_ok());
+        assert!(check_bind_auth("0.0.0.0:9223", false, true).is_ok());
+        assert!(check_bind_auth("127.0.0.1:9223", false, false).is_ok());
+        assert!(check_bind_auth("[::1]:9223", false, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn list_sessions_requires_auth_and_starts_empty() {
+        let app = build_router(test_state(2, Some("tok")));
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/sessions")
+                    .header(header::AUTHORIZATION, "Bearer tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ids"], json!([]));
     }
 
     #[tokio::test]

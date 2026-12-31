@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,18 +28,33 @@ pub struct LauncherSession {
 #[derive(Debug, Deserialize)]
 struct CreateLauncherSessionResp {
     id: String,
-    #[serde(default)]
-    ws_path: Option<String>,
-    #[serde(default)]
-    ws_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListLauncherSessionsResp {
+    ids: Vec<String>,
+}
+
+#[derive(Default)]
+struct SlotLedger {
+    /// Launcher session IDs currently held by browserd sessions.
+    held: HashSet<String>,
+    /// Slots reserved for in-flight `POST /sessions` calls.
+    pending: usize,
+}
+
+impl SlotLedger {
+    fn in_use(&self) -> usize {
+        self.held.len() + self.pending
+    }
 }
 
 /// Manages on-demand headed Chromium sessions via the `browserd-chromium-launcher` sidecar.
-/// Enforces `max_sessions` cap and tears down sidecar sessions cleanly on close/drop.
+/// Enforces the `max_sessions` cap and tears down sidecar sessions cleanly on close/drop.
 pub struct ChromiumLauncherManager {
     config: ChromiumConfig,
     http: reqwest::Client,
-    active_sessions: AtomicUsize,
+    slots: StdMutex<SlotLedger>,
 }
 
 impl ChromiumLauncherManager {
@@ -53,7 +67,7 @@ impl ChromiumLauncherManager {
         Self {
             config,
             http,
-            active_sessions: AtomicUsize::new(0),
+            slots: StdMutex::new(SlotLedger::default()),
         }
     }
 
@@ -65,8 +79,12 @@ impl ChromiumLauncherManager {
         &self.config
     }
 
+    fn ledger(&self) -> std::sync::MutexGuard<'_, SlotLedger> {
+        self.slots.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn active_sessions(&self) -> usize {
-        self.active_sessions.load(Ordering::SeqCst)
+        self.ledger().in_use()
     }
 
     pub fn status_summary(&self) -> Value {
@@ -99,38 +117,62 @@ impl ChromiumLauncherManager {
             .filter(|s| !s.is_empty())
     }
 
-    fn try_reserve_slot(&self) -> Result<()> {
-        let cap = self.config.max_sessions;
-        loop {
-            let cur = self.active_sessions.load(Ordering::SeqCst);
-            if cur >= cap {
-                return Err(BrowserError::TooManyRequests(format!(
-                    "chromium max_sessions cap reached ({cur}/{cap})"
-                )));
-            }
-            if self
-                .active_sessions
-                .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                return Ok(());
-            }
+    fn try_reserve_slot(&self) -> bool {
+        let mut l = self.ledger();
+        if l.in_use() >= self.config.max_sessions {
+            return false;
         }
+        l.pending += 1;
+        true
     }
 
-    fn release_slot(&self) {
-        let _ = self
-            .active_sessions
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                Some(v.saturating_sub(1))
-            });
+    /// Drop locally-held slots whose sidecar session no longer exists (reaped by the
+    /// launcher's idle timer or crashed). The owning backend reconnects on next use.
+    async fn prune_stale_slots(&self, base: &str) {
+        let mut req = self.http.get(format!("{base}/sessions"));
+        if let Some(tok) = self.bearer_token() {
+            req = req.bearer_auth(tok);
+        }
+        let Ok(resp) = req.send().await else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(list) = resp.json::<ListLauncherSessionsResp>().await else {
+            return;
+        };
+        let live: HashSet<String> = list.ids.into_iter().collect();
+        self.ledger().held.retain(|id| live.contains(id));
     }
 
     /// Ask the launcher sidecar to spawn an isolated Xvfb + headed Chromium instance.
     pub async fn spawn_session(&self, user_agent: Option<&str>) -> Result<LauncherSession> {
         let base = self.base_url()?.to_string();
-        self.try_reserve_slot()?;
+        if !self.try_reserve_slot() {
+            self.prune_stale_slots(&base).await;
+            if !self.try_reserve_slot() {
+                let cap = self.config.max_sessions;
+                return Err(BrowserError::TooManyRequests(format!(
+                    "chromium max_sessions cap reached ({cap}/{cap})"
+                )));
+            }
+        }
 
+        let result = self.spawn_reserved(&base, user_agent).await;
+        let mut l = self.ledger();
+        l.pending = l.pending.saturating_sub(1);
+        if let Ok(ref s) = result {
+            l.held.insert(s.id.clone());
+        }
+        result
+    }
+
+    async fn spawn_reserved(
+        &self,
+        base: &str,
+        user_agent: Option<&str>,
+    ) -> Result<LauncherSession> {
         let mut body = json!({
             "viewport_width": self.config.viewport_width,
             "viewport_height": self.config.viewport_height,
@@ -148,19 +190,14 @@ impl ChromiumLauncherManager {
             req = req.bearer_auth(tok);
         }
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                self.release_slot();
-                return Err(BrowserError::ServiceUnavailable(format!(
-                    "failed to reach chromium launcher sidecar: {e}"
-                )));
-            }
-        };
+        let resp = req.send().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!(
+                "failed to reach chromium launcher sidecar: {e}"
+            ))
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
-            self.release_slot();
             let err_text = resp.text().await.unwrap_or_default();
             let detail = serde_json::from_str::<Value>(&err_text)
                 .ok()
@@ -175,24 +212,21 @@ impl ChromiumLauncherManager {
             });
         }
 
-        let parsed: CreateLauncherSessionResp = match resp.json().await {
-            Ok(p) => p,
-            Err(e) => {
-                self.release_slot();
-                return Err(BrowserError::ServiceUnavailable(format!(
-                    "invalid response from chromium launcher: {e}"
-                )));
-            }
-        };
+        let parsed: CreateLauncherSessionResp = resp.json().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!(
+                "invalid response from chromium launcher: {e}"
+            ))
+        })?;
+        if !is_valid_session_id(&parsed.id) {
+            return Err(BrowserError::ServiceUnavailable(
+                "chromium launcher returned an invalid session id".to_string(),
+            ));
+        }
 
-        let ws_url = if let Some(ref ws_path) = parsed.ws_path {
-            build_ws_url(&base, ws_path)?
-        } else if let Some(ref ws_url) = parsed.ws_url {
-            ws_url.clone()
-        } else {
-            build_ws_url(&base, &format!("/cdp/{}", parsed.id))?
-        };
-
+        // SECURITY: the CDP URL is always derived from the configured launcher origin
+        // (never taken verbatim from the response) so the bearer token cannot be
+        // redirected to another host.
+        let ws_url = build_ws_url(base, &format!("/cdp/{}", parsed.id))?;
         Ok(LauncherSession {
             id: parsed.id,
             ws_url,
@@ -200,7 +234,9 @@ impl ChromiumLauncherManager {
     }
 
     /// Tear down a sidecar Chromium session (`DELETE /sessions/{id}`) and release the slot.
+    /// Idempotent: releasing an already-pruned slot is a no-op.
     pub async fn destroy_session(&self, session_id: &str) {
+        self.ledger().held.remove(session_id);
         if let Ok(base) = self.base_url() {
             let mut req = self.http.delete(format!("{base}/sessions/{session_id}"));
             if let Some(tok) = self.bearer_token() {
@@ -213,8 +249,11 @@ impl ChromiumLauncherManager {
                 );
             }
         }
-        self.release_slot();
     }
+}
+
+fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn build_ws_url(base_http: &str, ws_path: &str) -> Result<String> {
@@ -288,8 +327,21 @@ impl ChromiumBackend {
         if self.closed {
             return Err(BrowserError::NoActivePage);
         }
-        if self.client.is_some() {
-            return Ok(());
+        if let Some(ref client) = self.client {
+            if !client.is_closed() {
+                return Ok(());
+            }
+            // The sidecar reaped (idle) or lost (crash) this Chromium instance: release
+            // the stale slot and transparently respawn, re-seeding cookies from the jar.
+            tracing::info!("chromium CDP connection closed; respawning sidecar session");
+            if let Some(client) = self.client.take() {
+                client.close().await;
+            }
+            if let Some(id) = self.launcher_session_id.take() {
+                self.launcher.destroy_session(&id).await;
+            }
+            self.cdp_session_id = None;
+            self.configured_host = None;
         }
 
         let initial_ua = self.session_jar.user_agent();
@@ -685,7 +737,6 @@ fn resource_types_to_blocked_patterns(types: &[String]) -> Vec<String> {
 #[async_trait]
 impl BrowserBackend for ChromiumBackend {
     async fn navigate(&mut self, url: &str) -> Result<DomSnapshot> {
-        self.ensure_connected().await?;
         let target = if let Ok(abs) = Url::parse(url) {
             abs
         } else if let Some(ref base) = self.current_url {
@@ -694,6 +745,15 @@ impl BrowserBackend for ChromiumBackend {
         } else {
             return Err(BrowserError::InvalidUrl(format!("invalid URL '{url}'")));
         };
+        // SECURITY: a real Chromium would happily open file://, chrome://, view-source:,
+        // etc. inside the sidecar. Only web origins are reachable through browserd.
+        if !matches!(target.scheme(), "http" | "https") {
+            return Err(BrowserError::InvalidUrl(format!(
+                "unsupported URL scheme '{}' for chromium engine (only http/https)",
+                target.scheme()
+            )));
+        }
+        self.ensure_connected().await?;
 
         self.apply_domain_hooks(&target).await?;
         self.filled_values.clear();

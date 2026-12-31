@@ -55,8 +55,31 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: docker build -f deploy/Dockerfile.chromium -t browserd-chromium:ci .
+      - name: Refuses to start unauthenticated on a non-loopback bind
+        run: |
+          if docker run --rm browserd-chromium:ci; then
+            echo "launcher started without LAUNCHER_TOKEN"; exit 1
+          fi
       - name: Starts idle and answers /health
         run: |
-          docker run -d --name bwd-chromium --init --shm-size=1g -p 9223:9223 browserd-chromium:ci
+          docker run -d --name bwd-chromium --init --shm-size=1g -p 9223:9223 \
+            -e LAUNCHER_TOKEN=ci browserd-chromium:ci
           for _ in $(seq 1 30); do curl -sf http://localhost:9223/health && exit 0; sleep 1; done
           docker logs bwd-chromium; exit 1
+      - name: Spawns headed Chromium + Xvfb on demand and tears it down
+        run: |
+          set -euo pipefail
+          auth=(-H "Authorization: Bearer ci")
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:9223/sessions)" = 401
+          id=$(curl -sf "${auth[@]}" -H 'Content-Type: application/json' -d '{}' \
+            -X POST http://localhost:9223/sessions | jq -r .id) || { docker logs bwd-chromium; exit 1; }
+          docker exec bwd-chromium pgrep -f Xvfb
+          docker exec bwd-chromium pgrep -f chromium
+          curl -sf "${auth[@]}" http://localhost:9223/sessions | jq -e --arg id "$id" '.ids == [$id]'
+          curl -sf "${auth[@]}" -X DELETE "http://localhost:9223/sessions/$id"
+          sleep 1
+          if docker exec bwd-chromium pgrep -f 'Xvfb|chromium'; then
+            echo "processes survived teardown"; exit 1
+          fi
+          curl -sf http://localhost:9223/health | jq -e '.active_sessions == 0'
+

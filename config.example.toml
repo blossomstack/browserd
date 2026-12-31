@@ -55,7 +55,8 @@ idle_timeout_secs = 300
 # Env override: BROWSERD_CHROMIUM_URL
 # When unset, `chromium` engine requests fail closed (503) without affecting http/lightpanda.
 # launcher_url = "http://browserd-chromium:9223"
-# Optional shared bearer secret between browserd and sidecar (env: BROWSERD_CHROMIUM_TOKEN)
+# Shared bearer secret between browserd and sidecar (env: BROWSERD_CHROMIUM_TOKEN).
+# Must match the sidecar LAUNCHER_TOKEN; the sidecar refuses non-loopback binds without one.
 # launcher_token = "change-me-or-set-BROWSERD_CHROMIUM_TOKEN"
 # Max concurrent Chromium sessions (env: BROWSERD_CHROMIUM_MAX_SESSIONS, default: 2)
 max_sessions = 2

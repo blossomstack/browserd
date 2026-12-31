@@ -12,7 +12,7 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 use browserd::auth::sha256_prefixed_hex;
@@ -45,6 +45,8 @@ struct MockLauncherState {
     seen_headers: Option<Value>,
     seen_init_scripts: Vec<String>,
     cdp_eval_calls_with_secret: usize,
+    // Per-session kill switches simulating the sidecar's idle reaper / a Chromium crash
+    kill: HashMap<String, Arc<Notify>>,
 }
 
 async fn spawn_mock_launcher(
@@ -58,7 +60,10 @@ async fn spawn_mock_launcher(
     }));
     let app = Router::new()
         .route("/health", get(mock_health))
-        .route("/sessions", post(mock_create_session))
+        .route(
+            "/sessions",
+            post(mock_create_session).get(mock_list_sessions),
+        )
         .route("/sessions/{id}", delete(mock_delete_session))
         .route("/cdp/{id}", get(mock_cdp_ws))
         .with_state(Arc::clone(&state));
@@ -127,6 +132,31 @@ async fn mock_create_session(
         .into_response()
 }
 
+async fn mock_list_sessions(
+    State(state): State<Arc<Mutex<MockLauncherState>>>,
+    headers: HeaderMap,
+) -> Response {
+    let st = state.lock().await;
+    if !check_mock_token(&headers, st.expected_token.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+    let ids: Vec<&String> = st.active_sessions.iter().collect();
+    (StatusCode::OK, Json(json!({ "ids": ids }))).into_response()
+}
+
+/// Simulate the sidecar reaping a session out from under browserd (idle timer / crash).
+async fn mock_reap(state: &Arc<Mutex<MockLauncherState>>, id: &str) {
+    let mut st = state.lock().await;
+    st.active_sessions.remove(id);
+    if let Some(k) = st.kill.remove(id) {
+        k.notify_one();
+    }
+}
+
 async fn mock_delete_session(
     State(state): State<Arc<Mutex<MockLauncherState>>>,
     headers: HeaderMap,
@@ -167,13 +197,29 @@ async fn mock_cdp_ws(
             st.cdp_ws_auth_seen += 1;
         }
     }
-    ws.on_upgrade(move |socket| handle_mock_cdp_socket(socket, state))
+    let kill = Arc::new(Notify::new());
+    state.lock().await.kill.insert(id, Arc::clone(&kill));
+    ws.on_upgrade(move |socket| handle_mock_cdp_socket(socket, state, kill))
 }
 
-async fn handle_mock_cdp_socket(socket: WebSocket, state: Arc<Mutex<MockLauncherState>>) {
+async fn handle_mock_cdp_socket(
+    socket: WebSocket,
+    state: Arc<Mutex<MockLauncherState>>,
+    kill: Arc<Notify>,
+) {
     let (mut sender, mut receiver) = socket.split();
 
-    while let Some(Ok(msg)) = receiver.next().await {
+    loop {
+        let msg = tokio::select! {
+            m = receiver.next() => m,
+            _ = kill.notified() => {
+                let _ = sender.send(Message::Close(None)).await;
+                break;
+            }
+        };
+        let Some(Ok(msg)) = msg else {
+            break;
+        };
         let Message::Text(text) = msg else {
             continue;
         };
@@ -940,4 +986,105 @@ async fn allow_engines_rbac_and_domain_routing_for_chromium() {
         .bearer_auth(tok_only_chrome)
         .send()
         .await;
+}
+
+#[tokio::test]
+async fn sidecar_reaped_session_frees_slot_and_reconnects_transparently() {
+    let (launcher_url, launcher_state) = spawn_mock_launcher(2, None).await;
+    let cfg = Config {
+        chromium: ChromiumConfig {
+            launcher_url: Some(launcher_url),
+            max_sessions: 1,
+            ..ChromiumConfig::default()
+        },
+        ..Config::default()
+    };
+    let (base, state) = spawn_browserd(cfg, SecretBroker::new_in_memory(), None).await;
+    let client = reqwest::Client::new();
+
+    let mut sids = Vec::new();
+    for _ in 0..2 {
+        let v: Value = client
+            .post(format!("{base}/sessions"))
+            .json(&json!({ "engine": "chromium" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        sids.push(v["session_id"].as_str().unwrap().to_string());
+    }
+    let nav = |sid: &str| {
+        client
+            .post(format!("{base}/sessions/{sid}/navigate"))
+            .json(&json!({ "url": "https://glama.test/" }))
+            .send()
+    };
+
+    assert_eq!(nav(&sids[0]).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(state.chromium_launcher.active_sessions(), 1);
+
+    // Sidecar idle-reaps s1's Chromium while the browserd session stays open.
+    let first_id = launcher_state.lock().await.spawned_ids[0].clone();
+    mock_reap(&launcher_state, &first_id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Local cap is full, but the stale slot is pruned against GET /sessions -> s2 succeeds.
+    assert_eq!(nav(&sids[1]).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(state.chromium_launcher.active_sessions(), 1);
+    assert_eq!(
+        client
+            .delete(format!("{base}/sessions/{}", sids[1]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(state.chromium_launcher.active_sessions(), 0);
+
+    // s1 detects its dead CDP socket and respawns a fresh sidecar session.
+    assert_eq!(nav(&sids[0]).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(state.chromium_launcher.active_sessions(), 1);
+    assert_eq!(launcher_state.lock().await.spawned_ids.len(), 3);
+}
+
+#[tokio::test]
+async fn chromium_rejects_non_web_url_schemes() {
+    let (launcher_url, launcher_state) = spawn_mock_launcher(2, None).await;
+    let cfg = Config {
+        chromium: ChromiumConfig {
+            launcher_url: Some(launcher_url),
+            ..ChromiumConfig::default()
+        },
+        ..Config::default()
+    };
+    let (base, _state) = spawn_browserd(cfg, SecretBroker::new_in_memory(), None).await;
+    let client = reqwest::Client::new();
+    let v: Value = client
+        .post(format!("{base}/sessions"))
+        .json(&json!({ "engine": "chromium" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = v["session_id"].as_str().unwrap();
+    for url in [
+        "file:///etc/passwd",
+        "chrome://settings",
+        "view-source:https://a.test/",
+    ] {
+        let r = client
+            .post(format!("{base}/sessions/{sid}/navigate"))
+            .json(&json!({ "url": url }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_client_error(), "{url} -> {}", r.status());
+    }
+    // Rejected before any Chromium was spawned.
+    assert!(launcher_state.lock().await.spawned_ids.is_empty());
 }

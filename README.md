@@ -217,21 +217,33 @@ For sites with strict anti-bot / JS fingerprinting gates (`glama.ai`, `mcpserver
 - **Per-client RBAC:** `chromium` is opt-in under `allow_engines` (`["*"]`, `["auto", "chromium"]`, or `["chromium"]`; clients with `allow_engines = ["auto"]` cannot use `chromium`).
 - **Full profile & secret parity:** Reuses encrypted profile cookies (`Network.setCookie` / `Network.getAllCookies` + 1-click extension handoff), 3-guard origin-bound `fill_secret`, DOM password masking, and outbound `SecretScrubber`.
 
+- **Authenticated sidecar:** `/sessions` and the `/cdp/{id}` WebSocket proxy require `Authorization: Bearer $LAUNCHER_TOKEN`. The launcher refuses to start on a non-loopback bind without a token (override: `LAUNCHER_ALLOW_UNAUTHENTICATED=true`, not recommended). Chromium only navigates `http(s)://` URLs; its own DevTools port binds to `127.0.0.1` inside the sidecar.
+- **Self-healing slots:** if the sidecar idle-reaps or loses a Chromium instance while the browserd session is still open, browserd frees the slot (reconciled against `GET /sessions`) and respawns transparently on next use, re-seeding cookies from the session jar.
+
 Enable the sidecar with Docker Compose:
 
 ```bash
-docker compose -f deploy/docker-compose.yml --profile chromium up -d
+BROWSERD_CHROMIUM_TOKEN=$(openssl rand -hex 32) \
+  docker compose -f deploy/docker-compose.yml --profile chromium up -d
 ```
 
 And configure `browserd` via `config.toml` or env vars:
 
 ```bash
 BROWSERD_CHROMIUM_URL=http://browserd-chromium:9223
+BROWSERD_CHROMIUM_TOKEN=<same-secret-as-LAUNCHER_TOKEN>
 BROWSERD_CHROMIUM_MAX_SESSIONS=2
 BROWSERD_CHROMIUM_IDLE_TIMEOUT_SECS=300
-# Optional shared bearer secret (also set LAUNCHER_TOKEN on sidecar)
-BROWSERD_CHROMIUM_TOKEN=<random-secret>
 ```
+
+#### Infra checklist (`blossomstack/ops` `stacks/browserd/docker-compose.yml`)
+
+1. Add a `browserd-chromium` service built from this repo's `deploy/Dockerfile.chromium` (same git ref as `browserd`), on the existing internal bridge network only — **no `ports:`** (use `expose: ["9223"]`).
+2. Set `init: true`, `shm_size: "1g"`, `mem_limit: "1536m"` (≈600 MB per active session at `max_sessions=2`), `pids_limit: 1024`, `restart: unless-stopped`.
+3. Sidecar env: `LAUNCHER_TOKEN` (random 32+ bytes), optional `LAUNCHER_MAX_SESSIONS` / `LAUNCHER_IDLE_TIMEOUT_SECS` (defaults `2` / `300`). Do **not** pass browserd's vault/admin secrets to this container.
+4. `browserd` env: `BROWSERD_CHROMIUM_URL=http://browserd-chromium:9223` and `BROWSERD_CHROMIUM_TOKEN=<same token>`; keep `BROWSERD_CHROMIUM_MAX_SESSIONS` ≤ the sidecar's cap.
+5. Grant access per client via `allow_engines` (add `"chromium"`), and/or route domains with `[domains."glama.ai"] engine = "chromium"`.
+6. The main `browserd` image is unchanged (no Chromium inside); without `BROWSERD_CHROMIUM_URL`, `chromium` requests return `503` and other engines are unaffected.
 
 ### Docker Compose Deployment (`deploy/`)
 
