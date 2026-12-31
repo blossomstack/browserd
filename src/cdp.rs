@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -26,7 +27,10 @@ pub struct CdpEvent {
 }
 
 /// Pure-Rust Chrome DevTools Protocol (CDP) client over WebSocket (`tokio-tungstenite`).
+type FetchSink = Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<CdpEvent>>>>;
+
 pub struct CdpClient {
+    fetch_tx: FetchSink,
     sink: Arc<Mutex<WsSink>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     events_tx: broadcast::Sender<CdpEvent>,
@@ -39,8 +43,29 @@ impl CdpClient {
     /// Connect to a CDP WebSocket URL (e.g. `ws://127.0.0.1:9222/devtools/browser/...`)
     /// or an HTTP debugging endpoint (`http://127.0.0.1:9222`) via `/json/version` discovery.
     pub async fn connect(endpoint: &str, timeout: Duration) -> Result<Self> {
+        Self::connect_with_bearer(endpoint, timeout, None).await
+    }
+
+    /// Connect to a CDP WebSocket URL with an optional `Authorization: Bearer <token>` header.
+    pub async fn connect_with_bearer(
+        endpoint: &str,
+        timeout: Duration,
+        bearer: Option<&str>,
+    ) -> Result<Self> {
         let ws_url = resolve_cdp_ws_url(endpoint, timeout).await?;
-        let (ws_stream, _) = tokio::time::timeout(timeout, connect_async(&ws_url))
+        let mut request = ws_url.as_str().into_client_request().map_err(|e| {
+            BrowserError::Internal(format!("invalid CDP WebSocket URL ({ws_url}): {e}"))
+        })?;
+        if let Some(tok) = bearer.map(str::trim).filter(|t| !t.is_empty()) {
+            let hdr =
+                axum::http::HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| {
+                    BrowserError::Config("invalid launcher_token header value".to_string())
+                })?;
+            request
+                .headers_mut()
+                .insert(axum::http::header::AUTHORIZATION, hdr);
+        }
+        let (ws_stream, _) = tokio::time::timeout(timeout, connect_async(request))
             .await
             .map_err(|_| BrowserError::Internal(format!("CDP connect timed out: {ws_url}")))?
             .map_err(|e| {
@@ -51,9 +76,11 @@ impl CdpClient {
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (events_tx, _) = broadcast::channel(128);
+        let fetch_tx: FetchSink = Arc::new(std::sync::Mutex::new(None));
 
         let pending_reader = Arc::clone(&pending);
         let events_reader = events_tx.clone();
+        let fetch_reader = Arc::clone(&fetch_tx);
 
         let reader_handle = tokio::spawn(async move {
             while let Some(msg_res) = stream.next().await {
@@ -79,10 +106,25 @@ impl CdpClient {
                             } else if let Some(method) = val.get("method").and_then(|m| m.as_str())
                             {
                                 let params = val.get("params").cloned().unwrap_or(Value::Null);
-                                let _ = events_reader.send(CdpEvent {
+                                let ev = CdpEvent {
                                     method: method.to_string(),
                                     params,
-                                });
+                                };
+                                // Paused requests must never be dropped (a lagging broadcast
+                                // receiver would stall them forever): route them losslessly.
+                                let ev = if ev.method == "Fetch.requestPaused" {
+                                    let sink =
+                                        fetch_reader.lock().unwrap_or_else(|p| p.into_inner());
+                                    match sink.as_ref() {
+                                        Some(tx) => tx.send(ev).err().map(|e| e.0),
+                                        None => Some(ev),
+                                    }
+                                } else {
+                                    Some(ev)
+                                };
+                                if let Some(ev) = ev {
+                                    let _ = events_reader.send(ev);
+                                }
                             }
                         }
                     }
@@ -101,6 +143,7 @@ impl CdpClient {
         });
 
         Ok(Self {
+            fetch_tx,
             sink: Arc::new(Mutex::new(sink)),
             pending,
             events_tx,
@@ -108,6 +151,19 @@ impl CdpClient {
             reader_handle,
             timeout,
         })
+    }
+
+    /// True once the underlying WebSocket has closed (remote hang-up or error).
+    pub fn is_closed(&self) -> bool {
+        self.reader_handle.is_finished()
+    }
+
+    /// Lossless, unbounded stream of `Fetch.requestPaused` events (diverted from the
+    /// lossy broadcast). Only one subscriber; a new call replaces the previous one.
+    pub fn subscribe_fetch_paused(&self) -> tokio::sync::mpsc::UnboundedReceiver<CdpEvent> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.fetch_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        rx
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
@@ -150,7 +206,7 @@ impl CdpClient {
             .map_err(|_| BrowserError::Internal(format!("CDP response channel closed: {method}")))?
     }
 
-    pub async fn close(self) {
+    pub async fn close(&self) {
         let _ = self.sink.lock().await.close().await;
         self.reader_handle.abort();
     }

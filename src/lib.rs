@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod backend;
 pub mod cdp;
+pub mod chromium;
 pub mod config;
 pub mod distiller;
 pub mod error;

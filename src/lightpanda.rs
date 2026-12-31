@@ -236,6 +236,8 @@ impl LightpandaBackend {
                             secure,
                             http_only,
                             expires,
+                            same_site: None,
+                            host_only: false,
                         });
                     }
                 }

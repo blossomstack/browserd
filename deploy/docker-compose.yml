@@ -10,6 +10,42 @@ services:
     networks:
       - browserd-net
 
+  # Opt-in on-demand headed Chromium (Xvfb) sidecar for anti-bot resilience.
+  # Put BROWSERD_CHROMIUM_URL=http://browserd-chromium:9223 and BROWSERD_CHROMIUM_TOKEN
+  # in ../.env (read by browserd via env_file), then start with the SAME file used for
+  # interpolation, so the sidecar receives the token too:
+  #   docker compose -f deploy/docker-compose.yml --env-file .env --profile chromium up -d
+  # Without a token the launcher refuses to start (fail-closed).
+  # Idles at ~5 MB RAM (spawns Xvfb + Chromium only when requested and reaps on close/idle).
+  browserd-chromium:
+    profiles: ["chromium"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.chromium
+    container_name: browserd-chromium
+    restart: unless-stopped
+    init: true
+    shm_size: "1g"
+    # ~500-700 MB per active headed Chromium; sized for the default max_sessions=2
+    mem_limit: "1536m"
+    pids_limit: 1024
+    # Chromium's per-session profile dirs (cookie DB) and X11 sockets live only in RAM,
+    # so nothing survives a crash/restart on disk. Counts toward mem_limit.
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+    # Strictly internal to the Docker bridge network — NEVER exposed to LAN
+    expose:
+      - "9223"
+    environment:
+      LAUNCHER_BIND: "0.0.0.0:9223"
+      LAUNCHER_MAX_SESSIONS: "${BROWSERD_CHROMIUM_MAX_SESSIONS:-2}"
+      LAUNCHER_IDLE_TIMEOUT_SECS: "${BROWSERD_CHROMIUM_IDLE_TIMEOUT_SECS:-300}"
+      LAUNCHER_TOKEN: "${BROWSERD_CHROMIUM_TOKEN:-}"
+      # Keep equal to browserd's [chromium].startup_timeout_ms (browserd waits 2x + 15 s)
+      LAUNCHER_STARTUP_TIMEOUT_MS: "15000"
+    networks:
+      - browserd-net
+
   browserd:
     build:
       context: ..

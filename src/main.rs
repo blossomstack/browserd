@@ -65,6 +65,22 @@ struct Cli {
     #[arg(long, env = "BROWSERD_SECRET_BROKER_RECHECK_SECS")]
     secret_broker_recheck_secs: Option<u64>,
 
+    /// Base URL of the opt-in headed Chromium sidecar launcher (e.g. http://browserd-chromium:9223)
+    #[arg(long, env = "BROWSERD_CHROMIUM_URL")]
+    chromium_url: Option<String>,
+
+    /// Optional shared bearer token for the Chromium sidecar launcher (never logged)
+    #[arg(long, env = "BROWSERD_CHROMIUM_TOKEN")]
+    chromium_token: Option<String>,
+
+    /// Maximum concurrent headed Chromium sessions (default 2)
+    #[arg(long, env = "BROWSERD_CHROMIUM_MAX_SESSIONS")]
+    chromium_max_sessions: Option<usize>,
+
+    /// Idle timeout in seconds for headed Chromium sessions (default 300)
+    #[arg(long, env = "BROWSERD_CHROMIUM_IDLE_TIMEOUT_SECS")]
+    chromium_idle_timeout_secs: Option<u64>,
+
     /// Run MCP JSON-RPC 2.0 server over stdin/stdout instead of HTTP
     #[arg(long)]
     mcp_stdio: bool,
@@ -109,7 +125,7 @@ enum Commands {
         #[arg(long = "profile", default_value = "*")]
         profiles: Vec<String>,
 
-        /// Allowed browser engine (repeatable: *, auto, http, lightpanda; default "*")
+        /// Allowed browser engine (repeatable: *, auto, http, lightpanda, chromium; default "*")
         #[arg(long = "engine", default_value = "*")]
         engines: Vec<String>,
 
@@ -430,6 +446,24 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(secs) = cli.secret_broker_recheck_secs {
         cfg.secret_broker.grant_recheck_secs = secs;
+    }
+    if let Some(url) = cli.chromium_url {
+        let trimmed = url.trim().to_string();
+        if !trimmed.is_empty() {
+            cfg.chromium.launcher_url = Some(trimmed);
+        }
+    }
+    if let Some(token) = cli.chromium_token {
+        let trimmed = token.trim().to_string();
+        if !trimmed.is_empty() {
+            cfg.chromium.launcher_token = Some(trimmed);
+        }
+    }
+    if let Some(max) = cli.chromium_max_sessions {
+        cfg.chromium.max_sessions = max;
+    }
+    if let Some(secs) = cli.chromium_idle_timeout_secs {
+        cfg.chromium.idle_timeout_secs = secs;
     }
     if cfg.secret_broker.mode != SecretBrokerMode::Off {
         let has_url = cfg

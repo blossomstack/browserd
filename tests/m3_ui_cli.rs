@@ -216,6 +216,9 @@ async fn mcp_streamable_http_compliance() {
         .unwrap();
     let engine_prop = &sc["inputSchema"]["properties"]["engine"];
     assert_eq!(engine_prop["type"], "string");
-    assert_eq!(engine_prop["enum"], json!(["auto", "http", "lightpanda"]));
+    assert_eq!(
+        engine_prop["enum"],
+        json!(["auto", "http", "lightpanda", "chromium"])
+    );
     assert!(!engine_prop["description"].as_str().unwrap_or("").is_empty());
 }

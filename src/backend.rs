@@ -11,6 +11,7 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cdp::LightpandaProcessManager;
+use crate::chromium::{ChromiumBackend, ChromiumLauncherManager};
 use crate::config::{Config, EffectiveDomainProfile, EngineMode, McpAuthMode};
 use crate::distiller::{distill_html, DomSnapshot, ElementKind};
 use crate::error::{BrowserError, Result};
@@ -488,6 +489,7 @@ impl BrowserBackend for Tier0HttpBackend {
 pub enum ActiveTier {
     Tier0,
     Tier1,
+    Chromium,
 }
 
 struct ProfilePersistence {
@@ -503,6 +505,7 @@ pub struct SessionEnginePolicy {
     pub mode: McpAuthMode,
     pub allow_http: bool,
     pub allow_lightpanda: bool,
+    pub allow_chromium: bool,
 }
 
 impl SessionEnginePolicy {
@@ -513,17 +516,21 @@ impl SessionEnginePolicy {
             mode: McpAuthMode::Off,
             allow_http: true,
             allow_lightpanda: true,
+            allow_chromium: true,
         }
     }
 }
 
-/// Automatic Tier-0 (HTTP) -> Tier-1 (Lightpanda CDP) router sharing one encrypted `SessionJar`.
+/// Automatic Tier-0 (HTTP) -> Tier-1 (Lightpanda CDP) router plus opt-in Tier-2
+/// (headed Chromium sidecar) sharing one encrypted `SessionJar`.
 pub struct HybridBackend {
     config: Arc<Config>,
     lp_manager: Arc<LightpandaProcessManager>,
+    chromium_launcher: Arc<ChromiumLauncherManager>,
     session_jar: Arc<SessionJar>,
     tier0: Tier0HttpBackend,
     tier1: Option<LightpandaBackend>,
+    tier2: Option<ChromiumBackend>,
     active_tier: ActiveTier,
     engine_override: Option<EngineMode>,
     engine_policy: SessionEnginePolicy,
@@ -531,18 +538,10 @@ pub struct HybridBackend {
 }
 
 impl HybridBackend {
-    pub fn new(
-        config: Arc<Config>,
-        lp_manager: Arc<LightpandaProcessManager>,
-        session_jar: Arc<SessionJar>,
-        profile: Option<(PathBuf, String, String)>,
-    ) -> Self {
-        Self::with_engine_override(config, lp_manager, session_jar, profile, None)
-    }
-
     pub fn with_engine_override(
         config: Arc<Config>,
         lp_manager: Arc<LightpandaProcessManager>,
+        chromium_launcher: Arc<ChromiumLauncherManager>,
         session_jar: Arc<SessionJar>,
         profile: Option<(PathBuf, String, String)>,
         engine_override: Option<EngineMode>,
@@ -550,6 +549,7 @@ impl HybridBackend {
         Self::with_policy(
             config,
             lp_manager,
+            chromium_launcher,
             session_jar,
             profile,
             engine_override,
@@ -560,6 +560,7 @@ impl HybridBackend {
     pub fn with_policy(
         config: Arc<Config>,
         lp_manager: Arc<LightpandaProcessManager>,
+        chromium_launcher: Arc<ChromiumLauncherManager>,
         session_jar: Arc<SessionJar>,
         profile: Option<(PathBuf, String, String)>,
         engine_override: Option<EngineMode>,
@@ -574,9 +575,11 @@ impl HybridBackend {
         Self {
             config,
             lp_manager,
+            chromium_launcher,
             session_jar,
             tier0,
             tier1: None,
+            tier2: None,
             active_tier: ActiveTier::Tier0,
             engine_override,
             engine_policy,
@@ -597,6 +600,17 @@ impl HybridBackend {
             ));
         }
         self.tier1.as_mut().unwrap()
+    }
+
+    fn ensure_chromium(&mut self) -> &mut ChromiumBackend {
+        if self.tier2.is_none() {
+            self.tier2 = Some(ChromiumBackend::new(
+                Arc::clone(&self.config),
+                Arc::clone(&self.chromium_launcher),
+                Arc::clone(&self.session_jar),
+            ));
+        }
+        self.tier2.as_mut().unwrap()
     }
 
     fn save_profile_if_enabled(&self) {
@@ -660,7 +674,39 @@ pub fn looks_like_spa_shell(html: &str, snap: &DomSnapshot) -> bool {
 impl BrowserBackend for HybridBackend {
     async fn navigate(&mut self, url: &str) -> Result<DomSnapshot> {
         let engine = self.resolve_engine_for_url(url);
+        if engine != EngineMode::Chromium {
+            // Routed away from Chromium: free its slot now (cookies are synced into the
+            // shared jar on close) instead of holding it until the idle reap.
+            if let Some(mut t2) = self.tier2.take() {
+                let _ = t2.close().await;
+            }
+        }
         let snap = match engine {
+            EngineMode::Chromium => {
+                if !self.engine_policy.allow_chromium {
+                    match self.engine_policy.mode {
+                        McpAuthMode::Enforce => {
+                            return Err(BrowserError::Forbidden(format!(
+                                "client '{}' is not allowed to use engine 'chromium'",
+                                self.engine_policy.client_name
+                            )));
+                        }
+                        McpAuthMode::Log => {
+                            tracing::warn!(
+                                client = %self.engine_policy.client_name,
+                                profile = %self.engine_policy.profile.as_deref().unwrap_or("<none>"),
+                                engine = "chromium",
+                                action = "navigate_domain_engine",
+                                mode = "log",
+                                "mcp authz violation: resolved engine outside allow_engines (allowed in log mode)"
+                            );
+                        }
+                        McpAuthMode::Off => {}
+                    }
+                }
+                self.active_tier = ActiveTier::Chromium;
+                self.ensure_chromium().navigate(url).await?
+            }
             EngineMode::Lightpanda => {
                 if !self.engine_policy.allow_lightpanda {
                     match self.engine_policy.mode {
@@ -811,6 +857,13 @@ impl BrowserBackend for HybridBackend {
                     .snapshot()
                     .await
             }
+            ActiveTier::Chromium => {
+                self.tier2
+                    .as_ref()
+                    .ok_or(BrowserError::NoActivePage)?
+                    .snapshot()
+                    .await
+            }
         }
     }
 
@@ -818,6 +871,7 @@ impl BrowserBackend for HybridBackend {
         let snap = match self.active_tier {
             ActiveTier::Tier0 => self.tier0.click(ref_id).await?,
             ActiveTier::Tier1 => self.ensure_tier1().click(ref_id).await?,
+            ActiveTier::Chromium => self.ensure_chromium().click(ref_id).await?,
         };
         self.save_profile_if_enabled();
         Ok(snap)
@@ -827,6 +881,7 @@ impl BrowserBackend for HybridBackend {
         match self.active_tier {
             ActiveTier::Tier0 => self.tier0.fill(ref_id, value).await,
             ActiveTier::Tier1 => self.ensure_tier1().fill(ref_id, value).await,
+            ActiveTier::Chromium => self.ensure_chromium().fill(ref_id, value).await,
         }
     }
 
@@ -843,6 +898,11 @@ impl BrowserBackend for HybridBackend {
                     .fill_secret(ref_id, secret_handle, broker)
                     .await
             }
+            ActiveTier::Chromium => {
+                self.ensure_chromium()
+                    .fill_secret(ref_id, secret_handle, broker)
+                    .await
+            }
         }
     }
 
@@ -850,6 +910,7 @@ impl BrowserBackend for HybridBackend {
         let snap = match self.active_tier {
             ActiveTier::Tier0 => self.tier0.submit(ref_id).await?,
             ActiveTier::Tier1 => self.ensure_tier1().submit(ref_id).await?,
+            ActiveTier::Chromium => self.ensure_chromium().submit(ref_id).await?,
         };
         self.save_profile_if_enabled();
         Ok(snap)
@@ -861,6 +922,13 @@ impl BrowserBackend for HybridBackend {
             ActiveTier::Tier1 => {
                 if let Some(ref t1) = self.tier1 {
                     t1.cookies().await
+                } else {
+                    Ok(self.session_jar.list_info())
+                }
+            }
+            ActiveTier::Chromium => {
+                if let Some(ref t2) = self.tier2 {
+                    t2.cookies().await
                 } else {
                     Ok(self.session_jar.list_info())
                 }
@@ -879,13 +947,21 @@ impl BrowserBackend for HybridBackend {
             self.session_jar.set_user_agent(user_agent.clone());
         }
         if let Some(ref mut t1) = self.tier1 {
-            let _ = t1.import_cookies(cookies, user_agent).await;
+            let _ = t1.import_cookies(cookies.clone(), user_agent.clone()).await;
+        }
+        if let Some(ref mut t2) = self.tier2 {
+            let _ = t2.import_cookies(cookies, user_agent).await;
         }
         self.save_profile_if_enabled();
         Ok(count)
     }
 
     async fn close(&mut self) -> Result<()> {
+        // Close Chromium first: it syncs late cookies into the jar before teardown,
+        // so they make it into the persisted profile below.
+        if let Some(ref mut t2) = self.tier2 {
+            let _ = t2.close().await;
+        }
         self.save_profile_if_enabled();
         let _ = self.tier0.close().await;
         if let Some(ref mut t1) = self.tier1 {
@@ -898,6 +974,7 @@ impl BrowserBackend for HybridBackend {
         match self.active_tier {
             ActiveTier::Tier0 => self.tier0.current_url(),
             ActiveTier::Tier1 => self.tier1.as_ref().and_then(|t| t.current_url()),
+            ActiveTier::Chromium => self.tier2.as_ref().and_then(|t| t.current_url()),
         }
     }
 
@@ -905,6 +982,7 @@ impl BrowserBackend for HybridBackend {
         match self.active_tier {
             ActiveTier::Tier0 => self.tier0.current_origin(),
             ActiveTier::Tier1 => self.tier1.as_ref().and_then(|t| t.current_origin()),
+            ActiveTier::Chromium => self.tier2.as_ref().and_then(|t| t.current_origin()),
         }
     }
 
