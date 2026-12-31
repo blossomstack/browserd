@@ -351,8 +351,8 @@ impl AppState {
             return Err(BrowserError::Forbidden("session grant expired".to_string()));
         }
 
-        // S14: re-introspect inline if the recheck interval has elapsed since the last check.
-        if g.last_recheck.elapsed() >= recheck_interval {
+        // S14: re-introspect inline if the recheck interval has elapsed or a prior recheck failed.
+        if g.last_recheck.elapsed() >= recheck_interval || g.consecutive_failures > 0 {
             match self.grant_validator.recheck_grant(&g).await {
                 IntrospectOutcome::Active {
                     token_id,
@@ -390,7 +390,6 @@ impl AppState {
                 }
                 IntrospectOutcome::Unreachable { reason } => {
                     g.consecutive_failures = g.consecutive_failures.saturating_add(1);
-                    g.last_recheck = Instant::now();
                     let failures = g.consecutive_failures;
                     let token_id = g.token_id.clone();
                     let profile = g.profile.clone();

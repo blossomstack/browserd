@@ -941,3 +941,159 @@ async fn inline_reintrospection_fails_closed_on_revocation_without_background_re
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(state.session_count().await, 0);
 }
+
+#[tokio::test]
+async fn inline_retry_after_broker_unreachable_fails_closed_and_closes_on_second_failure() {
+    let site = spawn_target_site().await;
+    let mock = MockBrokerState::new("sb_cred");
+    let broker_url = spawn_mock_broker(mock.clone()).await;
+
+    let (tok_a, hash_a) = generate_bearer_token();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.defaults.engine = EngineMode::Http;
+    cfg.mcp.mode = McpAuthMode::Enforce;
+    cfg.mcp.clients = vec![McpClientConfig {
+        name: "space-a".to_string(),
+        token_sha256: hash_a,
+        allowed_profiles: vec!["work".to_string()],
+        allow_ephemeral: false,
+        allow_engines: vec!["*".to_string()],
+        space_id: Some("sp_alpha".to_string()),
+    }];
+    cfg.secret_broker = SecretBrokerConfig {
+        mode: SecretBrokerMode::Required,
+        url: Some(broker_url),
+        credential: Some("sb_cred".to_string()),
+        audience: "svc:browserd".to_string(),
+        grant_recheck_secs: 1,
+        timeout_ms: 2_000,
+    };
+
+    let grant_tok = "sbt_inline_unreach_retry_444";
+    mock.insert(
+        grant_tok,
+        MockGrantRecord {
+            active: true,
+            token_id: "tok_inline_unreach".to_string(),
+            alias: "browserd.profile.work".to_string(),
+            space: "sp_alpha".to_string(),
+            space_name: "Alpha".to_string(),
+            audience: "svc:browserd".to_string(),
+            expires_at: Utc::now() + Duration::minutes(10),
+            profile: Some("work".to_string()),
+        },
+    );
+
+    // No background reaper: test purely inline re-introspection behavior.
+    let (daemon, state) = spawn_daemon(cfg).await;
+    let client = reqwest::Client::new();
+
+    // Case 1: Broker stays down -> immediate retry MUST NOT fail open and MUST close session on 2nd failure.
+    let created: Value = client
+        .post(format!("{daemon}/sessions"))
+        .bearer_auth(&tok_a)
+        .json(&json!({ "profile": "work", "grant": grant_tok }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        client
+            .post(format!("{daemon}/sessions/{sid}/navigate"))
+            .bearer_auth(&tok_a)
+            .json(&json!({ "url": format!("{site}/ok") }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    mock.set_force_status(Some(StatusCode::SERVICE_UNAVAILABLE));
+    tokio::time::sleep(StdDuration::from_millis(1100)).await;
+
+    // 1st overdue inline request -> 403 (fail closed), session still open (1/2 failures)
+    let r1 = client
+        .get(format!("{daemon}/sessions/{sid}/snapshot"))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+    assert_eq!(state.session_count().await, 1);
+
+    // Immediate retry (no sleep) while broker is still down -> MUST still recheck, return 403, and close session (2/2 failures)
+    let r2 = client
+        .get(format!("{daemon}/sessions/{sid}/snapshot"))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+    assert_eq!(state.session_count().await, 0);
+
+    // 3rd request sees session is gone (404)
+    let r3 = client
+        .get(format!("{daemon}/sessions/{sid}/snapshot"))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::NOT_FOUND);
+
+    // Case 2: Broker recovers before 2nd failure -> immediate retry rechecks and succeeds.
+    mock.set_force_status(None);
+    let created2: Value = client
+        .post(format!("{daemon}/sessions"))
+        .bearer_auth(&tok_a)
+        .json(&json!({ "profile": "work", "grant": grant_tok }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid2 = created2["session_id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        client
+            .post(format!("{daemon}/sessions/{sid2}/navigate"))
+            .bearer_auth(&tok_a)
+            .json(&json!({ "url": format!("{site}/ok") }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    mock.set_force_status(Some(StatusCode::SERVICE_UNAVAILABLE));
+    tokio::time::sleep(StdDuration::from_millis(1100)).await;
+
+    // 1st overdue request fails closed while broker is down
+    let rec1 = client
+        .get(format!("{daemon}/sessions/{sid2}/snapshot"))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rec1.status(), StatusCode::FORBIDDEN);
+    assert_eq!(state.session_count().await, 1);
+
+    // Broker recovers -> immediate retry rechecks, resets failures, and succeeds (200 OK)
+    mock.set_force_status(None);
+    let rec2 = client
+        .get(format!("{daemon}/sessions/{sid2}/snapshot"))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rec2.status(), StatusCode::OK);
+    assert_eq!(state.session_count().await, 1);
+}
