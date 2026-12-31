@@ -120,11 +120,19 @@ fn check_bind_auth(bind: &str, has_token: bool, allow_unauthenticated: bool) -> 
 /// path — including a cancelled future — tears the tree down.
 struct ProcessGroupGuard {
     child: Option<Child>,
+    /// Captured at spawn: tokio's `Child::id()` returns `None` once the leader has been
+    /// reaped (e.g. by `try_wait`), but its process group may still have members.
+    /// The PGID stays reserved while any member lives, so signalling it is safe.
+    pgid: Option<u32>,
 }
 
 impl ProcessGroupGuard {
     fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+        let pgid = child.id();
+        Self {
+            child: Some(child),
+            pgid,
+        }
     }
 
     fn has_exited(&mut self) -> bool {
@@ -148,10 +156,11 @@ impl ProcessGroupGuard {
 
     /// Graceful SIGTERM -> wait -> SIGKILL of the whole process group.
     async fn shutdown(&mut self) {
+        let pid = self.pgid;
         let Some(mut child) = self.child.take() else {
+            Self::signal_group(pid, libc_sigkill());
             return;
         };
-        let pid = child.id();
         #[cfg(unix)]
         Self::signal_group(pid, libc::SIGTERM);
         #[cfg(not(unix))]
@@ -168,18 +177,29 @@ impl ProcessGroupGuard {
         // Also catch grandchildren left behind if the leader exited first.
         #[cfg(unix)]
         Self::signal_group(pid, libc::SIGKILL);
+        // Done: don't signal this (possibly soon reused) PGID again on drop.
+        self.pgid = None;
     }
 }
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
+        Self::signal_group(self.pgid, libc_sigkill());
         if let Some(mut child) = self.child.take() {
-            #[cfg(unix)]
-            Self::signal_group(child.id(), libc::SIGKILL);
             // Dropped tokio children are reaped by tokio's orphan queue.
             let _ = child.start_kill();
         }
     }
+}
+
+#[cfg(unix)]
+fn libc_sigkill() -> i32 {
+    libc::SIGKILL
+}
+
+#[cfg(not(unix))]
+fn libc_sigkill() -> i32 {
+    9
 }
 
 /// Removes a per-session temp directory (Chromium's on-disk cookie store) on drop.
@@ -1068,6 +1088,17 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_browser(chromium_ready: bool, startup_timeout_ms: u64) -> FakeBrowser {
+        fake_browser_with(chromium_ready, false, startup_timeout_ms)
+    }
+
+    /// `leader_exits`: the fake Chromium's main process exits right after forking its
+    /// child, leaving a live group member behind (like a surviving zygote).
+    #[cfg(unix)]
+    fn fake_browser_with(
+        chromium_ready: bool,
+        leader_exits: bool,
+        startup_timeout_ms: u64,
+    ) -> FakeBrowser {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let x_tmp = root.path().join("xtmp");
@@ -1095,8 +1126,9 @@ mod tests {
             &chromium,
             format!(
                 "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --user-data-dir=*) d=\"${{a#--user-data-dir=}}\";; esac; done\n\
-                 echo $$ >> \"{pids}\"\nsleep 300 &\necho $! >> \"{pids}\"\n{ready}\nwait\n",
-                pids = pid_file.display()
+                 echo $$ >> \"{pids}\"\nsleep 300 &\necho $! >> \"{pids}\"\n{ready}\n{tail}\n",
+                pids = pid_file.display(),
+                tail = if leader_exits { "exit 0" } else { "wait" }
             ),
         )
         .unwrap();
@@ -1255,6 +1287,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_fully_released(&f).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_is_killed_even_after_leader_was_reaped() {
+        // Leader exits (and is reaped by try_wait in the readiness loop) while its child
+        // keeps running; the guard must still kill the group via the stored PGID.
+        let f = fake_browser_with(false, true, 5_000);
+        assert_eq!(
+            create_with_timeout(&f.state, 5_000).await,
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
         assert_fully_released(&f).await;
     }
 

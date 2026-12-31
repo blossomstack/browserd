@@ -46,6 +46,7 @@ struct MockLauncherState {
     seen_init_scripts: Vec<String>,
     cdp_eval_calls_with_secret: usize,
     fetch_enabled: bool,
+    fetch_patterns: Vec<String>,
     continue_calls: Vec<Value>,
     extra_header_calls: Vec<Value>,
     removed_scripts: Vec<String>,
@@ -257,6 +258,14 @@ async fn handle_mock_cdp_socket(
                 }
                 "Fetch.enable" => {
                     st.fetch_enabled = true;
+                    st.fetch_patterns = params["patterns"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|p| p["urlPattern"].as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     json!({})
                 }
                 "Fetch.continueRequest" => {
@@ -311,7 +320,22 @@ async fn handle_mock_cdp_socket(
                         let _ = sender.send(Message::Text(resp.to_string().into())).await;
                         continue;
                     }
-                    if st.fetch_enabled {
+                    if st.fetch_enabled && url.contains("/flood") {
+                        // Overflow the 128-event broadcast with noise interleaved with
+                        // paused requests: none of the paused ones may be lost.
+                        for i in 0..200 {
+                            pending_events.push(
+                                json!({ "method": "Network.dataReceived", "params": { "i": i } }),
+                            );
+                            pending_events.push(
+                                json!({ "method": "Network.dataReceived", "params": { "i": i } }),
+                            );
+                            pending_events.push(json!({ "method": "Fetch.requestPaused", "params": {
+                                "requestId": format!("flood-{i}"),
+                                "request": { "url": format!("https://glama.test/asset-{i}.js"), "headers": {} }
+                            }}));
+                        }
+                    } else if st.fetch_enabled {
                         for u in [
                             url.clone(),
                             "https://cdn.thirdparty.test/lib.js".to_string(),
@@ -1271,8 +1295,27 @@ async fn every_action_recovers_after_sidecar_reap() {
         );
     }
 
-    // fill_secret after reap: respawn + reload, origin guards evaluated on the live page
+    // fill_secret after reap: respawns + reloads, but refuses to fill a page the agent
+    // hasn't seen; after a fresh snapshot it proceeds without another respawn.
     reap_current().await;
+    let r = client
+        .post(format!("{base}/sessions/{sid}/fill_secret"))
+        .json(&json!({ "ref": "@2", "secret_handle": "glama_pass" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(r.text().await.unwrap().contains("take a new snapshot"));
+    assert!(!launcher_state.lock().await.filled.contains_key(&1));
+    assert_eq!(
+        client
+            .get(format!("{base}/sessions/{sid}/snapshot"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
     assert_eq!(
         post_status(
             &client,
@@ -1454,4 +1497,78 @@ async fn navigation_error_text_is_reported_as_failure() {
         .await,
         StatusCode::BAD_GATEWAY
     );
+}
+
+#[tokio::test]
+async fn header_interceptor_is_scoped_and_never_drops_paused_requests() {
+    let (launcher_url, launcher_state) = spawn_mock_launcher(2, None).await;
+    let mut cfg = Config {
+        chromium: ChromiumConfig {
+            launcher_url: Some(launcher_url),
+            ..ChromiumConfig::default()
+        },
+        ..Config::default()
+    };
+    cfg.domains.insert(
+        "glama.test".to_string(),
+        DomainProfile {
+            headers: HashMap::from([("X-Glama-Auth".to_string(), "hdr".to_string())]),
+            ..DomainProfile::default()
+        },
+    );
+    cfg.domains.insert(
+        "*.cdn.test".to_string(),
+        DomainProfile {
+            headers: HashMap::from([("X-Cdn".to_string(), "1".to_string())]),
+            ..DomainProfile::default()
+        },
+    );
+    let (base, _state) = spawn_browserd(cfg, SecretBroker::new_in_memory(), None).await;
+    let client = reqwest::Client::new();
+    let sid = chromium_session(&client, &base).await;
+    assert_eq!(
+        post_status(
+            &client,
+            format!("{base}/sessions/{sid}/navigate"),
+            json!({ "url": "https://glama.test/flood" })
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    let mut continued = 0;
+    for _ in 0..100 {
+        continued = launcher_state
+            .lock()
+            .await
+            .continue_calls
+            .iter()
+            .filter(|c| c["requestId"].as_str().unwrap_or("").starts_with("flood-"))
+            .count();
+        if continued == 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(continued, 200, "paused requests were dropped");
+
+    let st = launcher_state.lock().await;
+    let mut patterns = st.fetch_patterns.clone();
+    patterns.sort();
+    assert_eq!(
+        patterns,
+        vec![
+            "*://*.cdn.test/*",
+            "*://*.cdn.test:*/*",
+            "*://cdn.test/*",
+            "*://cdn.test:*/*",
+            "*://glama.test/*",
+            "*://glama.test:*/*",
+        ]
+    );
+    assert!(st
+        .continue_calls
+        .iter()
+        .filter(|c| c["requestId"].as_str().unwrap_or("").starts_with("flood-"))
+        .all(|c| c["headers"].to_string().contains("X-Glama-Auth")));
 }

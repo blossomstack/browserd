@@ -497,33 +497,34 @@ impl ChromiumBackend {
 
     /// Ensure a live instance; if it had to be (re)spawned, reload the last page so
     /// ref-based actions keep working after a sidecar idle-reap or crash.
-    async fn ensure_live_page(&mut self) -> Result<()> {
+    /// Returns `true` when the page was reloaded.
+    async fn ensure_live_page(&mut self) -> Result<bool> {
         if self.ensure_connected().await? == Connection::Fresh {
             if let Some(url) = self.current_url.clone() {
                 tracing::info!(url = %url, "reloading page after chromium respawn");
                 self.load(&url).await?;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Per-domain `headers` (beyond `[defaults]`) must only reach matching hosts, never
     /// third-party subresources: intercept requests with the Fetch domain and add them
-    /// per request URL. Only enabled when some domain profile actually defines headers.
+    /// per request URL. Interception is scoped to the hosts that define headers, events
+    /// arrive on a lossless dedicated stream, and every paused request is always
+    /// continued (concurrently), so a slow or failing path can't stall a page load.
     async fn start_domain_header_interceptor(&mut self) {
-        let any_domain_headers = self.config.domains.values().any(|d| !d.headers.is_empty());
+        let patterns = fetch_patterns_for_header_domains(&self.config);
         let Some(client) = self.client.clone() else {
             return;
         };
-        if !any_domain_headers {
+        if patterns.is_empty() {
             return;
         }
-        let mut events = client.subscribe();
+        let mut paused = client.subscribe_fetch_paused();
         if self
-            .cdp_call(
-                "Fetch.enable",
-                json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
-            )
+            .cdp_call("Fetch.enable", json!({ "patterns": patterns }))
             .await
             .is_err()
         {
@@ -532,49 +533,18 @@ impl ChromiumBackend {
         let config = Arc::clone(&self.config);
         let sid = self.cdp_session_id.clone();
         self.header_task = Some(tokio::spawn(async move {
-            loop {
-                let ev = match events.recv().await {
-                    Ok(ev) => ev,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => break,
-                };
-                if ev.method != "Fetch.requestPaused" {
-                    continue;
-                }
+            while let Some(ev) = paused.recv().await {
                 let Some(request_id) = ev.params.get("requestId").cloned() else {
                     continue;
                 };
-                let mut params = json!({ "requestId": request_id });
-                let url = ev.params.pointer("/request/url").and_then(|v| v.as_str());
-                let extra = url
-                    .and_then(|u| Url::parse(u).ok())
-                    .map(|u| domain_only_headers(&config, u.host_str().unwrap_or("")))
-                    .unwrap_or_default();
-                if !extra.is_empty() {
-                    let mut merged: Vec<(String, String)> = ev
-                        .params
-                        .pointer("/request/headers")
-                        .and_then(|h| h.as_object())
-                        .map(|h| {
-                            h.iter()
-                                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for (k, v) in extra {
-                        merged.retain(|(mk, _)| !mk.eq_ignore_ascii_case(&k));
-                        merged.push((k, v));
-                    }
-                    params["headers"] = Value::Array(
-                        merged
-                            .into_iter()
-                            .map(|(name, value)| json!({ "name": name, "value": value }))
-                            .collect(),
-                    );
-                }
-                let _ = client
-                    .call_with_session("Fetch.continueRequest", params, sid.as_deref())
-                    .await;
+                let params = continue_params(&config, request_id, &ev.params);
+                let client = Arc::clone(&client);
+                let sid = sid.clone();
+                tokio::spawn(async move {
+                    let _ = client
+                        .call_with_session("Fetch.continueRequest", params, sid.as_deref())
+                        .await;
+                });
             }
         }));
     }
@@ -956,6 +926,68 @@ struct SecretFillGuard<'a> {
     form_origin: &'a str,
 }
 
+/// `Fetch.enable` patterns covering every host whose domain profile defines headers
+/// (exact host, or `*.suffix` / `.suffix` including the apex), with or without a port.
+/// Patterns are only a filter; header selection re-parses the real request host.
+fn fetch_patterns_for_header_domains(config: &Config) -> Vec<Value> {
+    let mut hosts: Vec<String> = Vec::new();
+    for (key, profile) in &config.domains {
+        if profile.headers.is_empty() {
+            continue;
+        }
+        let key = key.to_ascii_lowercase();
+        match key.strip_prefix("*.").or_else(|| key.strip_prefix('.')) {
+            Some(suffix) => {
+                hosts.push(suffix.to_string());
+                hosts.push(format!("*.{suffix}"));
+            }
+            None => hosts.push(key),
+        }
+    }
+    hosts.sort();
+    hosts.dedup();
+    hosts
+        .iter()
+        .flat_map(|h| [format!("*://{h}/*"), format!("*://{h}:*/*")])
+        .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
+        .collect()
+}
+
+/// `Fetch.continueRequest` params: always resumes the request, adding the matched
+/// domain's headers when the request URL's host has any.
+fn continue_params(config: &Config, request_id: Value, paused: &Value) -> Value {
+    let mut params = json!({ "requestId": request_id });
+    let extra = paused
+        .pointer("/request/url")
+        .and_then(|v| v.as_str())
+        .and_then(|u| Url::parse(u).ok())
+        .map(|u| domain_only_headers(config, u.host_str().unwrap_or("")))
+        .unwrap_or_default();
+    if extra.is_empty() {
+        return params;
+    }
+    let mut merged: Vec<(String, String)> = paused
+        .pointer("/request/headers")
+        .and_then(|h| h.as_object())
+        .map(|h| {
+            h.iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (k, v) in extra {
+        merged.retain(|(mk, _)| !mk.eq_ignore_ascii_case(&k));
+        merged.push((k, v));
+    }
+    params["headers"] = Value::Array(
+        merged
+            .into_iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect(),
+    );
+    params
+}
+
 /// Headers a matched `[domains."..."]` profile adds on top of `[defaults]`.
 fn domain_only_headers(config: &Config, host: &str) -> Vec<(String, String)> {
     if host.is_empty() {
@@ -1176,7 +1208,14 @@ impl BrowserBackend for ChromiumBackend {
         secret_handle: &str,
         broker: &SecretBroker,
     ) -> Result<()> {
-        self.ensure_live_page().await?;
+        if self.ensure_live_page().await? {
+            // Never put a secret into a reloaded page the agent hasn't seen: refs may
+            // now point at a different field.
+            return Err(BrowserError::InvalidAction {
+                ref_id: ref_id.to_string(),
+                reason: "chromium session was respawned and the page reloaded; take a new snapshot before fill_secret".to_string(),
+            });
+        }
         let current_url = self
             .current_url
             .as_ref()
