@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>browserd Cookie Handoff</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="popup">
+  <header>
+    <div class="brand">
+      <img src="icons/icon32.png" alt="browserd" />
+      <div>
+        <h1>browserd</h1>
+        <div class="subtitle">1-Click Cookie Handoff</div>
+      </div>
+    </div>
+    <button id="openOptionsBtn" type="button" class="link-btn" title="Extension Settings">Settings</button>
+  </header>
+
+  <div id="statusMsg" class="msg"></div>
+
+  <section id="setupView" class="card hidden">
+    <h2>Setup Required</h2>
+    <p style="margin:0 0 10px 0;color:var(--muted);font-size:12px">
+      Configure your <span class="mono">browserd</span> URL and <span class="mono">BROWSERD_ADMIN_TOKEN</span> once to enable 1-click cookie handoff.
+    </p>
+    <button id="setupOpenOptionsBtn" type="button" class="primary-full">Open Settings</button>
+  </section>
+
+  <div id="mainView" class="hidden">
+    <section class="card">
+      <div class="row" style="margin-bottom:4px">
+        <h2 style="margin:0">Active Tab</h2>
+        <span id="cookieCountBadge" class="badge">reading...</span>
+      </div>
+      <div id="tabOrigin" class="meta-line mono">—</div>
+      <div id="tabCookieSummary" class="meta-sub">Inspecting cookies...</div>
+    </section>
+
+    <section class="card">
+      <div class="row" style="margin-bottom:8px">
+        <h2 style="margin:0">Destination</h2>
+        <span id="handoffBadge" class="badge">loading...</span>
+      </div>
+
+      <div id="targetsContainer" class="target-list"></div>
+
+      <div id="adhocProfileBox" class="field hidden" style="margin-top:10px">
+        <label for="profileInput">Target Profile Name (encrypted on disk)</label>
+        <input
+          id="profileInput"
+          type="text"
+          list="profileSuggestions"
+          placeholder="e.g. default or marketing"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <datalist id="profileSuggestions"></datalist>
+        <div class="hint">Pick an existing profile or enter a new name (<span class="mono">A-Z, a-z, 0-9, -, _</span>).</div>
+      </div>
+    </section>
+
+    <button id="sendBtn" type="button" class="primary-full" disabled>
+      Send to browserd
+    </button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

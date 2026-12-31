@@ -121,8 +121,19 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       <span class="badge" id="handoffCount">0 pending</span>
     </div>
     <p style="margin:0 0 12px 0;font-size:0.84rem;color:var(--muted)">
-      When an agent hits a CAPTCHA or Cloudflare Turnstile, open the site in your own browser, complete verification, and paste your cookies (<span class="mono">Cookie:</span> header, Cookie-Editor JSON, or <span class="mono">cookies.txt</span>).
+      When an agent hits a CAPTCHA or Cloudflare Turnstile, open the site in your own browser, complete verification, and send your cookies via the 1-click Chrome extension or paste them below (<span class="mono">Cookie:</span> header, Cookie-Editor JSON, or <span class="mono">cookies.txt</span>).
     </p>
+    <div style="border:1px solid var(--border);background:var(--bg);border-radius:6px;padding:12px;margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+        <div style="font-weight:600;font-size:0.88rem;color:var(--accent)">1-Click Chrome Extension (Unpacked MV3)</div>
+        <a href="/ui/browserd-extension.zip" download="browserd-extension.zip" style="display:inline-block;padding:6px 12px;border-radius:6px;background:#238636;color:#fff;text-decoration:none;font-weight:600;font-size:0.82rem;border:1px solid var(--border)">Download 1-Click Chrome Extension (.zip)</a>
+      </div>
+      <ol style="margin:0;padding-left:18px;font-size:0.8rem;color:var(--muted);line-height:1.55">
+        <li>Download and unzip <span class="mono">browserd-extension.zip</span>.</li>
+        <li>Open <span class="mono">chrome://extensions</span>, enable <strong>Developer mode</strong>, click <strong>Load unpacked</strong>, and select the <span class="mono">browserd-extension</span> folder.</li>
+        <li>Open the extension's <strong>Options</strong> once to save your <span class="mono">browserd</span> URL &amp; admin token, then click the toolbar icon on any logged-in tab to send cookies in 1 click.</li>
+      </ol>
+    </div>
     <div id="handoffsList" style="margin-bottom:14px"></div>
     <form id="cookieForm">
       <input id="ckHandoffId" type="hidden" />
@@ -495,3 +506,134 @@ refreshAll();
 </body>
 </html>
 "##;
+
+const EXTENSION_FILES: &[(&str, &[u8])] = &[
+    (
+        "browserd-extension/manifest.json",
+        include_bytes!("../extension/manifest.json"),
+    ),
+    (
+        "browserd-extension/popup.html",
+        include_bytes!("../extension/popup.html"),
+    ),
+    (
+        "browserd-extension/popup.js",
+        include_bytes!("../extension/popup.js"),
+    ),
+    (
+        "browserd-extension/options.html",
+        include_bytes!("../extension/options.html"),
+    ),
+    (
+        "browserd-extension/options.js",
+        include_bytes!("../extension/options.js"),
+    ),
+    (
+        "browserd-extension/styles.css",
+        include_bytes!("../extension/styles.css"),
+    ),
+    (
+        "browserd-extension/README.md",
+        include_bytes!("../extension/README.md"),
+    ),
+    (
+        "browserd-extension/icons/icon16.png",
+        include_bytes!("../extension/icons/icon16.png"),
+    ),
+    (
+        "browserd-extension/icons/icon32.png",
+        include_bytes!("../extension/icons/icon32.png"),
+    ),
+    (
+        "browserd-extension/icons/icon48.png",
+        include_bytes!("../extension/icons/icon48.png"),
+    ),
+    (
+        "browserd-extension/icons/icon128.png",
+        include_bytes!("../extension/icons/icon128.png"),
+    ),
+];
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Build an uncompressed (Store, method 0) ZIP archive containing the clean
+/// unpacked MV3 extension files (never any secrets or runtime state).
+pub fn extension_zip_bytes() -> Vec<u8> {
+    const DOS_TIME: u16 = 0;
+    const DOS_DATE: u16 = 0x5421; // 2022-01-01
+    const UTF8_FLAG: u16 = 0x0800;
+
+    let mut out = Vec::with_capacity(32 * 1024);
+    let mut central_dir = Vec::with_capacity(2048);
+
+    for &(name, data) in EXTENSION_FILES {
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let data_len = data.len() as u32;
+        let crc = crc32_ieee(data);
+        let local_offset = out.len() as u32;
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&UTF8_FLAG.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 (stored)
+        out.extend_from_slice(&DOS_TIME.to_le_bytes());
+        out.extend_from_slice(&DOS_DATE.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory file header
+        central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central_dir.extend_from_slice(&UTF8_FLAG.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // method 0 (stored)
+        central_dir.extend_from_slice(&DOS_TIME.to_le_bytes());
+        central_dir.extend_from_slice(&DOS_DATE.to_le_bytes());
+        central_dir.extend_from_slice(&crc.to_le_bytes());
+        central_dir.extend_from_slice(&data_len.to_le_bytes());
+        central_dir.extend_from_slice(&data_len.to_le_bytes());
+        central_dir.extend_from_slice(&name_len.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central_dir.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central_dir.extend_from_slice(&local_offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central_dir.len() as u32;
+    let entry_count = EXTENSION_FILES.len() as u16;
+
+    out.extend_from_slice(&central_dir);
+
+    // End of central directory record
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    out
+}
