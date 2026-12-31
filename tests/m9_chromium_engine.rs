@@ -1358,7 +1358,7 @@ async fn secret_fill_rechecks_live_origin_after_js_redirect() {
         StatusCode::FORBIDDEN
     );
     assert!(
-        launcher_state.lock().await.filled.get(&1).is_none(),
+        !launcher_state.lock().await.filled.contains_key(&1),
         "secret must not be filled on a mismatched live origin"
     );
 }
