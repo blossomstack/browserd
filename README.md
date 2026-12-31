@@ -60,9 +60,11 @@ cargo run --release -- --mcp-stdio
 
 ### REST API & Web UI
 
-- `GET /ui` — Embedded zero-build secret-sharing & status web console (admin bearer token stored only in `sessionStorage`)
+- `GET /ui` — Embedded zero-build secret-sharing, cookie handoff & status web console (admin bearer token stored only in `sessionStorage`)
+- `GET /ui/browserd-extension.zip` — Downloadable unpacked MV3 Chrome extension bundle for 1-click cookie & User-Agent handoff
 - `GET /health`
 - `GET /admin/status` (Bearer-protected)
+- `GET /admin/profiles` (Bearer-protected — lists existing encrypted profile names, metadata only)
 - `POST /sessions` (optional `{ "profile": "my-profile", "engine": "auto"|"http"|"lightpanda", "grant": "sbt_..." }`) → `{ "session_id": "..." }` (includes `"grant_expires_at"` when grant-backed)
 - `DELETE /sessions/{id}`
 - `POST /sessions/{id}/navigate` `{ "url": "https://example.com" }`
@@ -186,6 +188,13 @@ BROWSERD_SECRET_BROKER_URL=https://secrets.lan.tthh.ca
 BROWSERD_SECRET_BROKER_CREDENTIAL=<svc:browserd-tool-credential>
 BROWSERD_SECRET_BROKER_RECHECK_SECS=300
 ```
+
+### 1-Click Chrome Extension for Cookie Handoff (`extension/`)
+
+Zero-dependency unpacked MV3 Chromium extension (Chrome, Brave, Arc, Edge) for 1-click cookie & User-Agent handoff — including `HttpOnly`, `Secure`, `SameSite`, and `cf_clearance` cookies:
+1. Download `browserd-extension.zip` directly from `/ui#handoff` (or use `extension/` from this repo) and unzip it.
+2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `browserd-extension` folder.
+3. Open Extension **Options** once to set your `browserd` URL and `BROWSERD_ADMIN_TOKEN`, then click the toolbar icon on any logged-in tab to auto-fulfill a matching pending handoff or push cookies to a named profile in 1 click. See [`extension/README.md`](extension/README.md) for details.
 
 ### BrowserdKey iOS Companion App & Mobile Chrome Share Extension (`ios/`)
 

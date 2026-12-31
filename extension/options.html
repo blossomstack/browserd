@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>browserd Cookie Handoff — Settings</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="options">
+  <header>
+    <div class="brand">
+      <img src="icons/icon48.png" alt="browserd" />
+      <div>
+        <h1>browserd Cookie Handoff</h1>
+        <div class="subtitle">One-time extension configuration</div>
+      </div>
+    </div>
+    <span id="connBadge" class="badge">not tested</span>
+  </header>
+
+  <div id="statusMsg" class="msg"></div>
+
+  <section class="card">
+    <h2>Connection Settings</h2>
+    <form id="settingsForm">
+      <div class="field">
+        <label for="serverUrl">browserd Base URL</label>
+        <input
+          id="serverUrl"
+          type="url"
+          required
+          placeholder="http://192.168.68.60:8420"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <div class="hint">
+          Example: <span class="mono">https://browserd.lan.tthh.ca</span> or <span class="mono">http://192.168.68.60:8420</span> (no trailing path).
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="adminToken">BROWSERD_ADMIN_TOKEN</label>
+        <input
+          id="adminToken"
+          type="password"
+          required
+          placeholder="Paste admin bearer token..."
+          autocomplete="off"
+        />
+        <div class="hint">
+          Stored locally in <span class="mono">chrome.storage.local</span> on this machine only. Never synced, logged, or echoed.
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="clearBtn" type="button" class="secondary">Clear</button>
+        <button id="testBtn" type="button" class="secondary">Test Connection</button>
+        <button id="saveBtn" type="submit">Save</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>How It Works</h2>
+    <div class="hint" style="margin-top:0;font-size:12px;line-height:1.6">
+      1. Sign in or solve a CAPTCHA in any browser tab.<br />
+      2. Click the <strong>browserd Cookie Handoff</strong> toolbar icon.<br />
+      3. Pending agent handoffs for the current site are auto-selected, or pick a profile name for ad-hoc push, and click <strong>Send to browserd</strong>.
+    </div>
+  </section>
+
+  <script src="options.js"></script>
+</body>
+</html>

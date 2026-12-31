@@ -4,7 +4,7 @@ use std::time::{Duration as StdDuration, Instant};
 
 use axum::extract::ConnectInfo;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
@@ -25,7 +25,7 @@ use crate::grant::{
     GrantValidator, IntrospectOutcome, SessionGrant, MAX_CONSECUTIVE_RECHECK_FAILURES,
 };
 use crate::secrets::{canonical_origin_str, SecretBroker, SecretKind};
-use crate::session_jar::{parse_cookies_input, SessionJar};
+use crate::session_jar::{list_profiles, parse_cookies_input, SessionJar};
 use crate::ui;
 
 pub type SharedBackend = Arc<Mutex<Box<dyn BrowserBackend>>>;
@@ -613,6 +613,7 @@ pub fn spawn_idle_reaper(state: AppState) -> tokio::task::JoinHandle<()> {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/ui", get(ui_handler))
+        .route("/ui/browserd-extension.zip", get(ui_extension_zip_handler))
         .route("/health", get(health_handler))
         .route("/sessions", post(create_session_handler))
         .route("/sessions/{id}", delete(close_session_handler))
@@ -631,6 +632,7 @@ pub fn build_router(state: AppState) -> Router {
             "/admin/handoffs/{id}",
             delete(admin_handoffs_delete_handler),
         )
+        .route("/admin/profiles", get(admin_profiles_list_handler))
         .route("/admin/status", get(admin_status_handler))
         .route(
             "/mcp",
@@ -643,6 +645,23 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn ui_handler() -> Html<&'static str> {
     Html(ui::INDEX_HTML)
+}
+
+async fn ui_extension_zip_handler() -> Response {
+    let bytes = ui::extension_zip_bytes();
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/zip"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"browserd-extension.zip\"",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 fn scrubbed_json<T: Serialize>(state: &AppState, status: StatusCode, payload: &T) -> Response {
@@ -1310,6 +1329,17 @@ async fn admin_handoffs_delete_handler(
         removed
     };
     scrubbed_json(&state, StatusCode::OK, &json!({ "deleted": deleted }))
+}
+
+async fn admin_profiles_list_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+    let profiles = list_profiles(&state.config.server.data_dir);
+    scrubbed_json(&state, StatusCode::OK, &json!({ "profiles": profiles }))
 }
 
 fn handoffs_file_path(data_dir: &std::path::Path) -> std::path::PathBuf {

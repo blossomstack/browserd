@@ -4,6 +4,7 @@ FROM rust:1-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY extension ./extension
 
 RUN cargo build --release --locked --bin browserd
 

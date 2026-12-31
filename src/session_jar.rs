@@ -263,6 +263,28 @@ pub fn profile_file_path(data_dir: &Path, profile_name: &str) -> Result<PathBuf>
         .join(format!("{profile_name}.enc")))
 }
 
+/// List existing encrypted profile names (metadata only — never reads or decrypts files).
+pub fn list_profiles(data_dir: &Path) -> Vec<String> {
+    let dir = data_dir.join("profiles");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("enc") {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if validate_profile_name(stem).is_ok() {
+                names.push(stem.to_string());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 #[derive(Deserialize)]
 struct JsonCookieInput {
     name: String,
