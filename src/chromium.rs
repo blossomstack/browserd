@@ -129,6 +129,9 @@ impl ChromiumLauncherManager {
     /// Drop locally-held slots whose sidecar session no longer exists (reaped by the
     /// launcher's idle timer or crashed). The owning backend reconnects on next use.
     async fn prune_stale_slots(&self, base: &str) {
+        // Only consider IDs held *before* the listing request, so a session spawned
+        // concurrently (absent from a stale listing) is never pruned.
+        let candidates: HashSet<String> = self.ledger().held.clone();
         let mut req = self.http.get(format!("{base}/sessions"));
         if let Some(tok) = self.bearer_token() {
             req = req.bearer_auth(tok);
@@ -143,7 +146,9 @@ impl ChromiumLauncherManager {
             return;
         };
         let live: HashSet<String> = list.ids.into_iter().collect();
-        self.ledger().held.retain(|id| live.contains(id));
+        self.ledger()
+            .held
+            .retain(|id| !candidates.contains(id) || live.contains(id));
     }
 
     /// Ask the launcher sidecar to spawn an isolated Xvfb + headed Chromium instance.

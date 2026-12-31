@@ -333,7 +333,7 @@ async fn create_session_handler(
     let idle_secs = opts
         .idle_timeout_secs
         .unwrap_or(state.default_idle_timeout_secs)
-        .max(10);
+        .clamp(10, 86_400);
     let user_agent = opts
         .user_agent
         .as_deref()
@@ -521,10 +521,10 @@ async fn proxy_cdp_ws(
         }
     };
 
-    let act_u2c = Arc::clone(&last_activity);
+    // Only browserd-issued commands count as activity: a page that keeps emitting
+    // CDP events (polling, websockets) must not keep Chromium alive forever.
     let u2c = async move {
         while let Some(Ok(msg)) = up_rx.next().await {
-            *act_u2c.lock().await = Instant::now();
             let converted = match msg {
                 TungMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()),
                 TungMsg::Binary(b) => AxumWsMsg::Binary(b),
