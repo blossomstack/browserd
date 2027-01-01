@@ -206,7 +206,7 @@ async fn handle_cdp_socket(socket: WebSocket, state: Arc<Mutex<MockCdpState>>) {
                         json!({ "result": { "type": "string", "value": code } })
                     } else if expr == browserd::cdp_page::GUARD_VIOLATION_JS {
                         let v = match st.blocked_submission.take() {
-                            Some(o) => format!("BLOCKED:{o}"),
+                            Some(_) => "BLOCKED:1".to_string(),
                             None => "NONE".to_string(),
                         };
                         json!({ "result": { "type": "string", "value": v } })
@@ -1232,11 +1232,10 @@ async fn lightpanda_guard_installed_first_and_page_initiated_blocks_reported() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(resp
-        .text()
-        .await
-        .unwrap()
-        .contains("https://evil.attacker.test"));
+    let msg = resp.text().await.unwrap();
+    assert!(msg.contains("the page tried to submit a form holding a filled secret"));
+    // The (possibly page-chosen) origin is never echoed.
+    assert!(!msg.contains("evil.attacker.test"));
     // The value is in the field, so it is still masked in snapshots.
     let snap: Value = client
         .get(format!("{daemon}/sessions/{sid}/snapshot"))

@@ -93,7 +93,7 @@ click() { expect "$1" POST "/sessions/$sid/click" "{\"ref\":\"$2\"}"; }
 snap() { expect "$1" GET "/sessions/$sid/snapshot"; }
 # because TEXT: the 403 must come from the expected guard
 because() { grep -q "$1" "$body" || { echo "FAIL: 403 for another reason:"; cat "$body"; exit 1; }; }
-blocked() { because "the page tried to submit a form holding a filled secret"; because "$B"; }
+blocked() { because "the page tried to submit a form holding a filled secret"; }
 # still_on TITLE: no submission navigated away (the snapshot's HTML is read live)
 still_on() {
   snap 200
@@ -193,6 +193,40 @@ because "would submit a filled secret"
 click 403 "$go2"
 because "would submit a filled secret"
 still_on "Re-render"
+
+echo "== [$ENGINE] web component (attachShadow at load) still works; closed shadow root form holding the secret -> blocked"
+nav "$A/shadow.html"
+jq -e '.title == "Shadow OK"' "$body" >/dev/null || { echo "FAIL: attachShadow broke the page"; jq .title "$body"; exit 1; }
+fill 200 "$(ref pw)"
+sleep 3
+snap 403
+blocked
+still_on "Shadow OK"
+
+echo "== [$ENGINE] another frame's native form.submit() called on the form -> blocked"
+nav "$A/frame-submit.html"
+fill 200 "$(ref pw)"
+sleep 3
+snap 403
+blocked
+still_on "Frame submit"
+
+echo "== [$ENGINE] unrelated form with an empty password field to another origin -> allowed"
+nav "$A/two-forms.html"
+fill 200 "$(ref pw)"
+snap 200
+click 200 "$(ref register)"
+grep -q POSTED "$body"
+
+for how in push isproto target getters symbol; do
+  echo "== [$ENGINE] page script patches natives ($how), then submits the secret -> still blocked"
+  nav "$A/tamper.html?how=$how"
+  fill 200 "$(ref pw)"
+  sleep 3
+  snap 403
+  blocked
+  still_on "Tamper"
+done
 
 echo "== [$ENGINE] per-domain header reaches its own host only, not a redirect target"
 nav "$A/echo-headers"
