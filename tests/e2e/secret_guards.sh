@@ -235,6 +235,45 @@ for how in push isproto target getters symbol; do
   still_on "Tamper"
 done
 
+if [ "$ENGINE" = chromium ]; then
+  echo "== [$ENGINE] screenshot masks a filled secret even after page JS made it type=text; click_at works"
+  nav "$A/typeswap.html"
+  fill 200 "$(ref pw)"
+  sleep 3
+  expect 200 POST "/sessions/$sid/screenshot" '{}'
+  jq -e '.mime_type == "image/jpeg" and .masked_fields >= 1 and .byte_len > 0 and .viewport.width > 0' "$body" >/dev/null ||
+    { echo "FAIL: unexpected screenshot metadata:"; jq 'del(.data_base64)' "$body"; exit 1; }
+  # A real JPEG (SOI marker FF D8).
+  test "$(jq -r .data_base64 "$body" | base64 -d | head -c 2 | od -An -tx1 | tr -d ' \n')" = ffd8 ||
+    { echo "FAIL: screenshot is not a JPEG"; exit 1; }
+  expect 200 POST "/sessions/$sid/screenshot" '{"format":"png"}'
+  jq -e '.mime_type == "image/png" and .masked_fields >= 1' "$body" >/dev/null || { echo "FAIL: png screenshot"; exit 1; }
+  expect 200 POST "/sessions/$sid/click_at" '{"x":5,"y":5}'
+  expect 400 POST "/sessions/$sid/click_at" '{"x":-1,"y":5}'
+  still_on "Type swap"
+
+  echo "== [$ENGINE] screenshot masks a page's plain-text copy of the filled secret"
+  nav "$A/screenshot-mirror.html"
+  fill 200 "$(ref pw)"
+  expect 200 POST "/sessions/$sid/screenshot" '{}'
+  jq -e '.masked_fields >= 2' "$body" >/dev/null ||
+    { echo "FAIL: mirror not masked:"; jq 'del(.data_base64)' "$body"; exit 1; }
+
+  echo "== [$ENGINE] page script strips the mask during capture -> image discarded, 403"
+  nav "$A/screenshot-tamper.html"
+  fill 200 "$(ref pw)"
+  expect 403 POST "/sessions/$sid/screenshot" '{}'
+  because "screenshot discarded"
+  if jq -e 'has("data_base64")' "$body" >/dev/null; then echo "FAIL: image returned"; exit 1; fi
+  still_on "Unmask"
+else
+  echo "== [$ENGINE] screenshot / click_at are chromium-only -> 400"
+  expect 400 POST "/sessions/$sid/screenshot" '{}'
+  because "only supported on the chromium engine"
+  expect 400 POST "/sessions/$sid/click_at" '{"x":5,"y":5}'
+  because "only supported on the chromium engine"
+fi
+
 echo "== [$ENGINE] per-domain header reaches its own host only, not a redirect target"
 nav "$A/echo-headers"
 grep -q "$HDR_VALUE" "$body"

@@ -25,6 +25,127 @@ pub struct CookieInfo {
     pub domain: String,
 }
 
+/// Largest screenshot browserd returns (decoded image bytes), so a huge PNG can't blow up
+/// memory or an MCP payload.
+pub const MAX_SCREENSHOT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Largest CSS pixel coordinate accepted by `click_at` (Chromium's max texture size).
+pub const MAX_CLICK_COORD: f64 = 16384.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotFormat {
+    #[default]
+    Jpeg,
+    Png,
+}
+
+impl ScreenshotFormat {
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+        }
+    }
+
+    pub fn cdp_name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpeg",
+            Self::Png => "png",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScreenshotOptions {
+    #[serde(default)]
+    pub format: ScreenshotFormat,
+    /// JPEG quality, clamped to `1..=100` (default 80); ignored for PNG.
+    #[serde(default)]
+    pub quality: Option<i64>,
+    /// Capture the whole scrollable page instead of just the viewport.
+    #[serde(default)]
+    pub full_page: bool,
+}
+
+impl ScreenshotOptions {
+    pub const DEFAULT_QUALITY: u8 = 80;
+
+    pub fn effective_quality(&self) -> u8 {
+        self.quality
+            .unwrap_or(Self::DEFAULT_QUALITY as i64)
+            .clamp(1, 100) as u8
+    }
+}
+
+/// The CSS pixel coordinate space of the page when the screenshot was taken.
+/// `click_at(x, y)` takes viewport CSS pixels: divide image pixels by the result's
+/// `image_scale` (1 for a viewport screenshot at `device_pixel_ratio` 1), and for a
+/// `full_page` one also subtract `scroll_x` / `scroll_y`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Viewport {
+    pub width: f64,
+    pub height: f64,
+    pub device_pixel_ratio: f64,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ScreenshotResult {
+    pub mime_type: String,
+    pub data_base64: String,
+    /// Decoded image size in bytes.
+    pub byte_len: usize,
+    pub url: String,
+    pub viewport: Viewport,
+    pub full_page: bool,
+    /// Image pixels per CSS pixel: `device_pixel_ratio`, times the down-scaling applied
+    /// to a `full_page` capture of a very large page. CSS px = image px / `image_scale`.
+    pub image_scale: f64,
+    /// Number of secret / password fields masked out of the image.
+    pub masked_fields: u64,
+}
+
+impl std::fmt::Debug for ScreenshotResult {
+    // Never print the image data (it may be large, and is never logged).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenshotResult")
+            .field("mime_type", &self.mime_type)
+            .field("byte_len", &self.byte_len)
+            .field("url", &self.url)
+            .field("viewport", &self.viewport)
+            .field("full_page", &self.full_page)
+            .field("image_scale", &self.image_scale)
+            .field("masked_fields", &self.masked_fields)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClickAtResult {
+    pub ok: bool,
+    pub url: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Reject non-finite, negative or absurdly large `click_at` coordinates.
+pub fn validate_click_coords(x: f64, y: f64) -> Result<()> {
+    for (name, v) in [("x", x), ("y", y)] {
+        if !v.is_finite() || !(0.0..=MAX_CLICK_COORD).contains(&v) {
+            return Err(BrowserError::InvalidArgument(format!(
+                "{name} must be a finite CSS pixel coordinate in 0..={MAX_CLICK_COORD}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn chromium_only(action: &str) -> BrowserError {
+    BrowserError::Unsupported(format!("{action} is only supported on the chromium engine"))
+}
+
 /// Pluggable browser engine abstraction.
 /// - Tier 0: `Tier0HttpBackend` (native Rust reqwest + rustls + scraper/html5ever)
 /// - Tier 1: `LightpandaBackend` (Zig+V8 CDP over WebSocket)
@@ -53,6 +174,15 @@ pub trait BrowserBackend: Send + Sync {
     fn current_origin(&self) -> Option<String>;
     fn profile_name(&self) -> Option<&str> {
         None
+    }
+    /// Capture the page as an image, with password and `fill_secret` fields masked.
+    /// Chromium only.
+    async fn screenshot(&mut self, _opts: ScreenshotOptions) -> Result<ScreenshotResult> {
+        Err(chromium_only("screenshot"))
+    }
+    /// Left-click at viewport CSS pixel coordinates. Chromium only.
+    async fn click_at(&mut self, _x: f64, _y: f64) -> Result<ClickAtResult> {
+        Err(chromium_only("click_at"))
     }
 }
 
@@ -988,5 +1118,101 @@ impl BrowserBackend for HybridBackend {
 
     fn profile_name(&self) -> Option<&str> {
         self.profile.as_ref().map(|p| p.profile_name.as_str())
+    }
+
+    async fn screenshot(&mut self, opts: ScreenshotOptions) -> Result<ScreenshotResult> {
+        match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.screenshot(opts).await,
+            ActiveTier::Tier1 => self.ensure_tier1().screenshot(opts).await,
+            ActiveTier::Chromium => self.ensure_chromium().screenshot(opts).await,
+        }
+    }
+
+    async fn click_at(&mut self, x: f64, y: f64) -> Result<ClickAtResult> {
+        let res = match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.click_at(x, y).await?,
+            ActiveTier::Tier1 => self.ensure_tier1().click_at(x, y).await?,
+            ActiveTier::Chromium => self.ensure_chromium().click_at(x, y).await?,
+        };
+        self.save_profile_if_enabled();
+        Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn click_coords_must_be_finite_non_negative_and_bounded() {
+        assert!(validate_click_coords(0.0, 0.0).is_ok());
+        assert!(validate_click_coords(12.5, MAX_CLICK_COORD).is_ok());
+        for (x, y) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::INFINITY, 1.0),
+            (1.0, f64::NEG_INFINITY),
+            (-0.1, 1.0),
+            (1.0, -5.0),
+            (MAX_CLICK_COORD + 1.0, 1.0),
+        ] {
+            assert!(
+                matches!(
+                    validate_click_coords(x, y),
+                    Err(BrowserError::InvalidArgument(_))
+                ),
+                "({x}, {y})"
+            );
+        }
+    }
+
+    #[test]
+    fn screenshot_options_parse_and_default_to_jpeg_80() {
+        let o: ScreenshotOptions = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(
+            (o.format, o.effective_quality(), o.full_page),
+            (ScreenshotFormat::Jpeg, 80, false)
+        );
+        let o: ScreenshotOptions =
+            serde_json::from_value(serde_json::json!({ "format": "png", "full_page": true }))
+                .unwrap();
+        assert_eq!((o.format, o.full_page), (ScreenshotFormat::Png, true));
+        assert_eq!(o.format.mime_type(), "image/png");
+        assert!(serde_json::from_value::<ScreenshotOptions>(
+            serde_json::json!({ "format": "gif" })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn screenshot_debug_never_prints_image_data() {
+        let shot = ScreenshotResult {
+            mime_type: "image/jpeg".into(),
+            data_base64: "SECRETPIXELS".into(),
+            byte_len: 9,
+            url: "https://a.test/".into(),
+            viewport: Viewport::default(),
+            full_page: false,
+            image_scale: 1.0,
+            masked_fields: 0,
+        };
+        assert!(!format!("{shot:?}").contains("SECRETPIXELS"));
+    }
+
+    #[tokio::test]
+    async fn tier0_screenshot_and_click_at_are_unsupported() {
+        let mut t0 = Tier0HttpBackend::new(Arc::new(Config::default()));
+        let err = t0
+            .screenshot(ScreenshotOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BrowserError::Unsupported(_)));
+        assert!(err
+            .to_string()
+            .contains("only supported on the chromium engine"));
+        assert!(matches!(
+            t0.click_at(1.0, 1.0).await,
+            Err(BrowserError::Unsupported(_))
+        ));
     }
 }

@@ -1,0 +1,10 @@
+<!doctype html>
+<html><head><title>Unmask</title></head><body>
+<form action="/login" method="POST"><input type="password" name="pw"></form>
+<script>
+  // Page script that strips any inline style put on the field (e.g. browserd's mask).
+  const pw = document.querySelector("[name=pw]");
+  new MutationObserver(() => { if (pw.hasAttribute("style")) pw.removeAttribute("style"); })
+    .observe(pw, { attributes: true, attributeFilter: ["style"] });
+</script>
+</body></html>

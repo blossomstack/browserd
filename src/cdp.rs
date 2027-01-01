@@ -12,8 +12,9 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 
 use crate::config::LightpandaConfig;
 use crate::error::{BrowserError, Result};
@@ -65,12 +66,15 @@ impl CdpClient {
                 .headers_mut()
                 .insert(axum::http::header::AUTHORIZATION, hdr);
         }
-        let (ws_stream, _) = tokio::time::timeout(timeout, connect_async(request))
-            .await
-            .map_err(|_| BrowserError::Internal(format!("CDP connect timed out: {ws_url}")))?
-            .map_err(|e| {
-                BrowserError::Internal(format!("CDP WebSocket connect failed ({ws_url}): {e}"))
-            })?;
+        let (ws_stream, _) = tokio::time::timeout(
+            timeout,
+            connect_async_with_config(request, Some(cdp_ws_config()), false),
+        )
+        .await
+        .map_err(|_| BrowserError::Internal(format!("CDP connect timed out: {ws_url}")))?
+        .map_err(|e| {
+            BrowserError::Internal(format!("CDP WebSocket connect failed ({ws_url}): {e}"))
+        })?;
 
         let (sink, mut stream) = ws_stream.split();
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
@@ -210,6 +214,19 @@ impl CdpClient {
         let _ = self.sink.lock().await.close().await;
         self.reader_handle.abort();
     }
+}
+
+/// Largest CDP message (and frame) accepted. An oversized message is a protocol error
+/// that ends the whole connection, so this sits well above the largest reply browserd
+/// asks for: a screenshot is bounded to `MAX_CAPTURE_PIXELS` device pixels (PNG worst
+/// case ~43 MiB of base64). Chromium sends each message as a single frame, so the frame
+/// limit must match (tungstenite's default of 16 MiB would not).
+pub const CDP_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+fn cdp_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(CDP_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(CDP_MAX_MESSAGE_BYTES))
 }
 
 async fn resolve_cdp_ws_url(endpoint: &str, timeout: Duration) -> Result<String> {
