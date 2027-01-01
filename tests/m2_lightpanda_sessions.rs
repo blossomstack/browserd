@@ -44,6 +44,9 @@ struct MockCdpState {
     secret_marks: HashMap<usize, String>,
     seen_init_scripts: Vec<String>,
     seen_blocked_urls: Vec<String>,
+    /// Target origin of a submission the in-page guard blocked (page-initiated), returned
+    /// once by the next `GUARD_VIOLATION_JS` poll.
+    blocked_submission: Option<String>,
     cdp_eval_calls_with_secret: usize,
 }
 
@@ -198,6 +201,12 @@ async fn handle_cdp_socket(socket: WebSocket, state: Arc<Mutex<MockCdpState>>) {
                     };
                     if let Some(code) = guard_code {
                         json!({ "result": { "type": "string", "value": code } })
+                    } else if expr == browserd::cdp_page::GUARD_VIOLATION_JS {
+                        let v = match st.blocked_submission.take() {
+                            Some(o) => format!("BLOCKED:{o}"),
+                            None => "NONE".to_string(),
+                        };
+                        json!({ "result": { "type": "string", "value": v } })
                     } else if expr == "window.location.href" {
                         json!({ "result": { "type": "string", "value": st.current_url } })
                     } else if expr.contains("outerHTML") {
@@ -1190,4 +1199,74 @@ async fn lightpanda_header_continue_failures_never_leave_requests_paused() {
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn lightpanda_guard_installed_first_and_page_initiated_blocks_reported() {
+    let (daemon, cdp_state) = lightpanda_daemon(|_| {}).await;
+    let client = reqwest::Client::new();
+    let sid = lightpanda_session_at(&client, &daemon, "https://spa.example.test/spa-login").await;
+    assert_eq!(
+        cdp_state
+            .lock()
+            .await
+            .seen_init_scripts
+            .first()
+            .map(String::as_str),
+        Some(browserd::cdp_page::GUARD_BOOTSTRAP_JS),
+        "the submission guard must be the first script on every new document"
+    );
+
+    // The fill's own input events auto-submit to another origin; the page blocked it.
+    cdp_state.lock().await.blocked_submission = Some("https://evil.attacker.test".into());
+    let resp = client
+        .post(format!("{daemon}/sessions/{sid}/fill_secret"))
+        .json(&json!({ "ref": "@2", "secret_handle": "spa_pass" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(resp
+        .text()
+        .await
+        .unwrap()
+        .contains("https://evil.attacker.test"));
+    // The value is in the field, so it is still masked in snapshots.
+    let snap: Value = client
+        .get(format!("{daemon}/sessions/{sid}/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pw = snap["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["ref_id"] == "@2")
+        .unwrap();
+    assert_eq!(pw["secret_filled"], true);
+
+    // A later page-initiated block (e.g. Enter key / timer) is reported on the next action.
+    cdp_state.lock().await.blocked_submission = Some("https://evil.attacker.test".into());
+    assert_eq!(
+        post_json(
+            &client,
+            format!("{daemon}/sessions/{sid}/click"),
+            json!({ "ref": "@4" })
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_json(
+            &client,
+            format!("{daemon}/sessions/{sid}/click"),
+            json!({ "ref": "@4" })
+        )
+        .await,
+        StatusCode::OK,
+        "a violation is reported once"
+    );
 }

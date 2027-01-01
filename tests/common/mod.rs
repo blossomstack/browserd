@@ -1,7 +1,7 @@
 //! Shared helpers for the CDP mock servers: an emulation of the in-page guards that
 //! `browserd::cdp_page` embeds in fill / click / submit JS, evaluated against the
-//! mock's live URL + HTML. (The real JS runs against headed Chromium in the CI
-//! `chromium-e2e` job.)
+//! mock's live URL + HTML. (The real JS runs in the CI `secret-guards-e2e` job,
+//! against headed Chromium and Lightpanda.)
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -47,10 +47,12 @@ fn origin_of(base: &Url, raw: Option<&str>) -> String {
 }
 
 fn target(base: &Url, form: ElementRef<'_>, submitter: Option<ElementRef<'_>>) -> String {
-    let fa = submitter
-        .and_then(|s| s.value().attr("formaction"))
-        .filter(|s| !s.trim().is_empty());
-    origin_of(base, fa.or_else(|| form.value().attr("action")))
+    // A present `formaction` wins even when empty (empty = the document URL).
+    let raw = match submitter.and_then(|s| s.value().attr("formaction")) {
+        Some(fa) => Some(fa),
+        None => form.value().attr("action"),
+    };
+    origin_of(base, raw)
 }
 
 fn live_type(el: ElementRef<'_>) -> String {

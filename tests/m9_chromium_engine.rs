@@ -1494,8 +1494,13 @@ async fn domain_hooks_do_not_leak_across_hosts_or_to_third_parties() {
     );
     let other = hdrs_for("https://other.test/");
     assert_eq!(other, vec![None]);
-    // glama's init script is removed when moving to other.test
-    assert_eq!(st.removed_scripts, vec!["script-1".to_string()]);
+    // The submission guard is registered first and never removed; glama's init script
+    // is removed when moving to other.test.
+    assert_eq!(
+        st.seen_init_scripts.first().map(String::as_str),
+        Some(browserd::cdp_page::GUARD_BOOTSTRAP_JS)
+    );
+    assert_eq!(st.removed_scripts, vec!["script-2".to_string()]);
 }
 
 #[tokio::test]

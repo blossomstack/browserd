@@ -117,37 +117,167 @@ impl SecretFillGuard {
     }
 }
 
-/// In-page helpers for the guarded fill / click / submit JS.
-/// - `bwdOwner`: the form an element submits with, including `form="id"` owners
-///   (falls back to the attribute and the enclosing form if `.form` is unsupported).
-/// - `bwdTarget`: origin a form submission goes to: the submitter's non-empty
-///   `formaction`, else the form's `action`, else the document URL. Unparseable or
-///   opaque targets give `"null"`, which never equals an approved origin.
-/// - `bwdSubmitGuard`: refuses a submission whose target differs from the origin a
-///   secret-filled field of that form was approved for (recorded by the guarded fill).
-const GUARD_HELPERS_JS: &str = r#"
-                const bwdOrigin = (u) => { try { return new URL(u || location.href, location.href).origin; } catch (e) { return "null"; } };
-                const bwdOwner = (x) => x.form || (x.getAttribute("form") ? document.getElementById(x.getAttribute("form")) : null) || x.closest("form");
-                const bwdTarget = (f, s) => bwdOrigin((s && s.getAttribute("formaction")) || f.getAttribute("action"));
-                const bwdSubmitGuard = (f, s) => {
-                    const m = window[Symbol.for("browserd.secretFills")];
-                    if (!f || !m) return null;
-                    const target = bwdTarget(f, s);
-                    const xs = document.querySelectorAll("input, textarea");
-                    for (let i = 0; i < xs.length; i++) {
-                        const x = xs[i];
-                        if (m.has(x) && m.get(x) !== target && bwdOwner(x) === f) return "SECRET_TARGET_MISMATCH";
-                    }
-                    return null;
-                };"#;
+/// In-page secret submission guard, installed on every new document via
+/// `Page.addScriptToEvaluateOnNewDocument` (see [`install_guard_bootstrap`]) so it runs
+/// before any page script, and lazily by the fill / click / submit JS as a fallback.
+/// Idempotent. It defines a frozen API as a non-enumerable, non-writable,
+/// non-configurable `window[Symbol.for("browserd.guard")]`, and keeps its state in a
+/// closure. It captures the DOM natives it uses at install time, so later page
+/// overrides don't affect it.
+///
+/// - `record(el, origin, value)`: called by a guarded fill before the value is set.
+/// - A capturing `submit` listener on `window` (the first listener on the path, and
+///   never removable, since page JS has no reference to it) plus every shadow root,
+///   and a locked-down `HTMLFormElement.prototype.submit`. So every submission, not
+///   just those browserd starts, is checked: Enter-key implicit submission,
+///   `requestSubmit(btn)` / `btn.click()` from page JS, and auto-submit on the fill's
+///   own input events. A blocked submission is cancelled (`preventDefault` +
+///   `stopImmediatePropagation`, so page submit handlers don't see it either) and its
+///   target origin queued for [`GUARD_VIOLATION_JS`].
+/// - `check(form, submitter)`: the target origin a submission is refused for, or
+///   `null`. The target is the submitter's `formaction` if it has the attribute, else
+///   the form's `action`; an empty value means the document URL, and otherwise it's
+///   resolved against `document.baseURI`. Refused when, among the fields the form
+///   submits (including hidden ones and ones joined via `form="id"`):
+///   1. a field browserd filled is approved for a different origin; or (page-level
+///      fallback for fields re-rendered as new nodes or copied elsewhere)
+///   2. a field holds a value browserd filled (or contains it, for values of 8+
+///      characters) approved for a different origin; or
+///   3. a field is a password input and the target isn't an approved origin of any
+///      secret filled in this document.
+///
+///   If the engine doesn't expose `event.submitter`, every `formaction` owned by the
+///   form is checked too. Errors fail closed.
+///
+/// Filled values are kept only in this closure, which lives as long as the document
+/// (the same scope as the field holding them). Page JS on an approved origin is trusted
+/// (it can read the field anyway); this guards against markup the page renders after the
+/// fill, not against hostile script.
+pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
+    const K = Symbol.for("browserd.guard");
+    if (Object.prototype.hasOwnProperty.call(window, K)) return;
+    const apply = Reflect.apply;
+    const E = Element.prototype;
+    const getAttr = E.getAttribute, hasAttr = E.hasAttribute, closest = E.closest;
+    const qsa = Document.prototype.querySelectorAll, byId = Document.prototype.getElementById;
+    const prevent = Event.prototype.preventDefault, stopNow = Event.prototype.stopImmediatePropagation;
+    const FP = window.HTMLFormElement && HTMLFormElement.prototype;
+    const elsDesc = FP && Object.getOwnPropertyDescriptor(FP, "elements");
+    const nativeSubmit = FP && FP.submit;
+    const OURL = URL, wm = new WeakMap(), wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set;
+    const recs = [], blocked = [];
+    const attr = (x, n) => apply(getAttr, x, [n]);
+    const owner = (x) => x.form || (attr(x, "form") ? apply(byId, document, [attr(x, "form")]) : null) || apply(closest, x, ["form"]);
+    const target = (f, s) => {
+        let raw = null;
+        if (s && apply(hasAttr, s, ["formaction"])) raw = attr(s, "formaction");
+        else if (f && apply(hasAttr, f, ["action"])) raw = attr(f, "action");
+        raw = raw === null ? "" : String(raw).trim();
+        try { return new OURL(raw === "" ? location.href : raw, document.baseURI || location.href).origin; } catch (e) { return "null"; }
+    };
+    const fields = (f) => {
+        const out = [];
+        const own = elsDesc && elsDesc.get ? apply(elsDesc.get, f, []) : null;
+        if (own) for (let i = 0; i < own.length; i++) out.push(own[i]);
+        const xs = apply(qsa, document, ["input, textarea"]);
+        for (let i = 0; i < xs.length; i++) if (owner(xs[i]) === f) out.push(xs[i]);
+        return out;
+    };
+    const refused = (xs, to) => {
+        let approved = false;
+        for (let j = 0; j < recs.length; j++) if (recs[j].o === to) approved = true;
+        for (let i = 0; i < xs.length; i++) {
+            const x = xs[i];
+            const o = apply(wmGet, wm, [x]);
+            if (o !== undefined && o !== to) return true;
+            const tag = String(x.tagName || "").toUpperCase();
+            if (tag !== "INPUT" && tag !== "TEXTAREA") continue;
+            if (tag === "INPUT" && String(attr(x, "type") || "").trim().toLowerCase() === "password" && !approved) return true;
+            const v = x.value;
+            if (typeof v !== "string" || v === "") continue;
+            for (let j = 0; j < recs.length; j++) {
+                const r = recs[j];
+                if (r.o !== to && (v === r.v || (r.v.length >= 8 && v.indexOf(r.v) !== -1))) return true;
+            }
+        }
+        return false;
+    };
+    const check = (f, s, anySubmitter) => {
+        if (!f || recs.length === 0) return null;
+        const xs = fields(f);
+        const tos = [target(f, s)];
+        if (anySubmitter) {
+            const fa = apply(qsa, document, ["[formaction]"]);
+            for (let i = 0; i < fa.length; i++) if (owner(fa[i]) === f) tos.push(target(f, fa[i]));
+        }
+        for (let i = 0; i < tos.length; i++) if (refused(xs, tos[i])) return tos[i];
+        return null;
+    };
+    const isForm = (x) => !FP || apply(Object.prototype.isPrototypeOf, FP, [x]);
+    const onSubmit = (e) => {
+        let to;
+        try {
+            if (!isForm(e.target)) return;
+            const hasSubmitter = "submitter" in e;
+            to = check(e.target, hasSubmitter ? e.submitter : null, !hasSubmitter);
+        } catch (err) { to = recs.length ? "unknown" : null; }
+        if (to !== null) { apply(prevent, e, []); apply(stopNow, e, []); blocked.push(to); }
+    };
+    window.addEventListener("submit", onSubmit, true);
+    const lock = (obj, name, value) => { try { Object.defineProperty(obj, name, { value: value, writable: false, configurable: false, enumerable: true }); } catch (e) {} };
+    if (nativeSubmit) lock(FP, "submit", function submit() {
+        let to;
+        try { to = check(this, null, false); } catch (err) { to = recs.length ? "unknown" : null; }
+        if (to !== null) { blocked.push(to); return; }
+        return apply(nativeSubmit, this, arguments);
+    });
+    const attachShadow = E.attachShadow;
+    if (attachShadow) lock(E, "attachShadow", function attachShadow() {
+        const root = apply(attachShadow, this, arguments);
+        root.addEventListener("submit", onSubmit, true);
+        return root;
+    });
+    Object.defineProperty(window, K, { enumerable: false, writable: false, configurable: false, value: Object.freeze({
+        owner: owner,
+        target: target,
+        record: (el, o, v) => { apply(wmSet, wm, [el, o]); recs.push({ o: String(o), v: String(v) }); },
+        check: (f, s) => check(f, s, false),
+        take: () => { const r = blocked.join(" "); blocked.length = 0; return r; },
+    }) });
+})();"#;
+
+/// Statements run at the start of every guarded fill / click / submit evaluation:
+/// install the guard if the init script didn't (engine without
+/// `addScriptToEvaluateOnNewDocument`, or a document that predates it) and bind it to `G`.
+fn guard_prelude() -> String {
+    format!(
+        "\n                {GUARD_BOOTSTRAP_JS}\n                const G = window[Symbol.for(\"browserd.guard\")];"
+    )
+}
+
+/// Register [`GUARD_BOOTSTRAP_JS`] to run first in every new document of the page.
+/// Best-effort: engines lacking the method still get the guard lazily at fill time.
+pub async fn install_guard_bootstrap(client: &CdpClient, session_id: Option<&str>) {
+    if let Err(e) = client
+        .call_with_session(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": GUARD_BOOTSTRAP_JS }),
+            session_id,
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "guard bootstrap not registered; installing lazily at fill time");
+    }
+}
 
 /// JS that sets element `idx`'s value in a single `Runtime.evaluate`. With a `guard`
 /// (secret fills), the live document's origin, the element's type and its form's action
 /// origin are re-verified in that same evaluation, so a redirect or re-render after the
 /// snapshot cannot steer the secret elsewhere. That includes the `formaction` of every
 /// element owned by the form (also ones outside it joined via `form="id"`). The filled
-/// element is then recorded with its approved target origin for [`click_js`] /
-/// [`submit_js`]. Interpret the result with [`check_inject_result`].
+/// element, its value and approved target origin are then recorded with the in-page
+/// submission guard ([`GUARD_BOOTSTRAP_JS`]) before the value is set. Interpret the
+/// result with [`check_inject_result`].
 pub fn inject_value_js(idx: usize, value: &str, guard: Option<&SecretFillGuard>) -> Result<String> {
     let val_json = serde_json::to_string(value)
         .map_err(|e| BrowserError::Internal(format!("serialize value failed: {e}")))?;
@@ -165,9 +295,10 @@ pub fn inject_value_js(idx: usize, value: &str, guard: Option<&SecretFillGuard>)
         r#"(function() {{
                 const els = document.querySelectorAll({selector:?});
                 const el = els[{idx}];
-                if (!el) return "NOT_FOUND";{helpers}
+                if (!el) return "NOT_FOUND";
                 const g = {guard_json};
-                if (g) {{
+                if (g) {{{prelude}
+                    if (!G) return "GUARD_UNAVAILABLE";
                     if (location.origin !== g.page) return "ORIGIN_MISMATCH";
                     const tag = (el.tagName || "").toUpperCase();
                     const t = tag === "INPUT"
@@ -176,18 +307,16 @@ pub fn inject_value_js(idx: usize, value: &str, guard: Option<&SecretFillGuard>)
                     if (t !== g.type) return "TYPE_MISMATCH";
                     if (tag !== "INPUT" && tag !== "TEXTAREA") return "NOT_FILLABLE";
                     if (tag === "INPUT" && {non_text:?}.includes(t)) return "NOT_FILLABLE";
-                    const f = bwdOwner(el);
+                    const f = G.owner(el);
                     if (f) {{
-                        if (bwdTarget(f, null) !== g.form) return "ORIGIN_MISMATCH";
+                        if (G.target(f, null) !== g.form) return "ORIGIN_MISMATCH";
                         const fa = document.querySelectorAll("[formaction]");
                         for (let i = 0; i < fa.length; i++) {{
-                            if (bwdOwner(fa[i]) === f && bwdTarget(f, fa[i]) !== g.form) return "FORMACTION_MISMATCH";
+                            if (G.owner(fa[i]) === f && G.target(f, fa[i]) !== g.form) return "FORMACTION_MISMATCH";
                         }}
                     }}
                     // Record the approved target before the value is set (fails closed).
-                    const k = Symbol.for("browserd.secretFills");
-                    window[k] = window[k] || new WeakMap();
-                    window[k].set(el, g.form);
+                    G.record(el, g.form, {val_json});
                 }}
                 const proto = el.tagName === "TEXTAREA"
                     ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
@@ -206,63 +335,65 @@ pub fn inject_value_js(idx: usize, value: &str, guard: Option<&SecretFillGuard>)
             }})()"#,
         selector = INTERACTIVE_SELECTOR,
         non_text = NON_TEXT_INPUT_TYPES,
-        helpers = GUARD_HELPERS_JS,
+        prelude = guard_prelude(),
     ))
 }
 
 /// JS that clicks element `idx`. Clicking a submitter (submit button / `input`
-/// `submit`|`image`) is refused if its form holds a secret approved for a different
-/// target origin than this submission would go to. Interpret with [`check_action_result`].
+/// `submit`|`image`) is refused up front if the guard would block its submission; a
+/// submission the click still triggers (e.g. via page handlers) and the guard blocks is
+/// reported as `SUBMIT_BLOCKED`. Interpret with [`check_action_result`].
 pub fn click_js(idx: usize) -> String {
     format!(
         r#"(function() {{
                 const els = document.querySelectorAll({selector:?});
                 const el = els[{idx}];
-                if (!el) return "NOT_FOUND";{helpers}
+                if (!el) return "NOT_FOUND";{prelude}
+                if (!G) return "GUARD_UNAVAILABLE";
                 const tag = (el.tagName || "").toUpperCase();
                 const t = (el.getAttribute("type") || "").trim().toLowerCase();
                 if ((tag === "BUTTON" && t !== "button" && t !== "reset")
                     || (tag === "INPUT" && (t === "submit" || t === "image"))) {{
-                    const r = bwdSubmitGuard(bwdOwner(el), el);
-                    if (r) return r;
+                    if (G.check(G.owner(el), el) !== null) return "SECRET_TARGET_MISMATCH";
                 }}
                 el.click();
-                return "OK";
+                return G.take() ? "SUBMIT_BLOCKED" : "OK";
             }})()"#,
         selector = INTERACTIVE_SELECTOR,
-        helpers = GUARD_HELPERS_JS,
+        prelude = guard_prelude(),
     )
 }
 
 /// JS that submits the form owning element `idx` (or the first form), with the same
-/// secret target check as [`click_js`]. Interpret with [`check_action_result`].
+/// guard as [`click_js`]. Interpret with [`check_action_result`].
 pub fn submit_js(idx: Option<usize>) -> String {
     let find_form = match idx {
         Some(idx) => format!(
             r#"const els = document.querySelectorAll({INTERACTIVE_SELECTOR:?});
                 const el = els[{idx}];
                 if (!el) return "NOT_FOUND";
-                const form = bwdOwner(el);"#
+                const form = G.owner(el);"#
         ),
         None => "const form = document.forms[0];".to_string(),
     };
     format!(
-        r#"(function() {{{helpers}
+        r#"(function() {{{prelude}
+                if (!G) return "GUARD_UNAVAILABLE";
                 {find_form}
                 if (!form) return "NO_FORM";
-                const r = bwdSubmitGuard(form, null);
-                if (r) return r;
+                if (G.check(form, null) !== null) return "SECRET_TARGET_MISMATCH";
                 if (form.requestSubmit) form.requestSubmit(); else form.submit();
-                return "OK";
+                return G.take() ? "SUBMIT_BLOCKED" : "OK";
             }})()"#,
-        helpers = GUARD_HELPERS_JS,
+        prelude = guard_prelude(),
     )
 }
 
-/// Map the [`click_js`] / [`submit_js`] result to an error.
+/// Map the [`click_js`] / [`submit_js`] result to an error. Only `"OK"` is success.
 pub fn check_action_result(ref_id: Option<&str>, res: &str) -> Result<()> {
     let ref_id = ref_id.unwrap_or("<none>").to_string();
     match res {
+        "OK" => Ok(()),
         "NOT_FOUND" => Err(BrowserError::ElementNotFound(ref_id)),
         "NO_FORM" => Err(BrowserError::InvalidAction {
             ref_id,
@@ -271,7 +402,37 @@ pub fn check_action_result(ref_id: Option<&str>, res: &str) -> Result<()> {
         "SECRET_TARGET_MISMATCH" => Err(BrowserError::SecurityViolation(format!(
             "{ref_id} would submit a filled secret to an origin it was not approved for; not submitted"
         ))),
-        _ => Ok(()),
+        "SUBMIT_BLOCKED" => Err(BrowserError::SecurityViolation(format!(
+            "acting on {ref_id} triggered a submission of a filled secret to an origin it was not approved for; the submission was blocked"
+        ))),
+        "GUARD_UNAVAILABLE" => Err(BrowserError::SecurityViolation(
+            "the in-page secret submission guard could not be installed; action refused"
+                .to_string(),
+        )),
+        _ => Err(BrowserError::Internal(format!(
+            "unexpected result acting on {ref_id}; page state unknown"
+        ))),
+    }
+}
+
+/// JS returning the submissions the in-page guard blocked since the last call (and
+/// clearing them): `"NONE"`, or `"BLOCKED:"` followed by the refused target origins.
+pub const GUARD_VIOLATION_JS: &str = r#"(function() {
+    const G = window[Symbol.for("browserd.guard")];
+    const r = G ? G.take() : "";
+    return r ? "BLOCKED:" + r : "NONE";
+})()"#;
+
+/// Map the [`GUARD_VIOLATION_JS`] result to an error: a blocked submission is reported
+/// as a 403 on the action after it happened (it was already cancelled in the page).
+/// Only a `BLOCKED:` result is a violation; anything else (e.g. `NONE`) is not.
+pub fn check_guard_violation(res: &str) -> Result<()> {
+    match res.strip_prefix("BLOCKED:") {
+        Some(origins) => Err(BrowserError::SecurityViolation(format!(
+            "the page tried to submit a form holding a filled secret to an origin it was not approved for ({}); the submission was blocked",
+            origins.trim()
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -291,6 +452,9 @@ pub fn check_inject_result(ref_id: &str, res: &str) -> Result<()> {
         ))),
         "NOT_FILLABLE" => Err(BrowserError::SecurityViolation(format!(
             "live element {ref_id} cannot receive a secret; secret not filled"
+        ))),
+        "GUARD_UNAVAILABLE" => Err(BrowserError::SecurityViolation(format!(
+            "the in-page secret submission guard could not be installed; {ref_id} not filled"
         ))),
         "OK" => Ok(()),
         _ => Err(BrowserError::Internal(format!(
@@ -586,8 +750,54 @@ mod tests {
             check_action_result(Some("@9"), "NOT_FOUND"),
             Err(BrowserError::ElementNotFound(_))
         ));
+        assert!(matches!(
+            check_action_result(Some("@4"), "SUBMIT_BLOCKED"),
+            Err(BrowserError::SecurityViolation(_))
+        ));
+        assert!(matches!(
+            check_action_result(Some("@4"), "GUARD_UNAVAILABLE"),
+            Err(BrowserError::SecurityViolation(_))
+        ));
         assert!(check_action_result(Some("@4"), "OK").is_ok());
+        // Only the known results: anything else is not a success.
+        for unknown in ["", "ok", "undefined", "SECRET_TARGET"] {
+            assert!(matches!(
+                check_action_result(Some("@4"), unknown),
+                Err(BrowserError::Internal(_))
+            ));
+        }
         assert!(click_js(3).contains("const el = els[3];"));
         assert!(submit_js(None).contains("document.forms[0]"));
+    }
+
+    #[test]
+    fn guard_is_installed_by_every_guarded_action() {
+        let url = Url::parse("https://site.test/login").unwrap();
+        let snap = snapshot(&url, r#"<form><input type="password"></form>"#);
+        let g = SecretFillGuard::from_snapshot(&url, &snap, "@1").unwrap();
+        let fill = inject_value_js(0, "pw", Some(&g)).unwrap();
+        for js in [
+            fill.as_str(),
+            &click_js(0),
+            &submit_js(Some(0)),
+            &submit_js(None),
+        ] {
+            assert!(js.contains(GUARD_BOOTSTRAP_JS));
+        }
+        assert!(fill.contains(r#"G.record(el, g.form, "pw");"#));
+        // An unguarded fill neither installs nor records.
+        assert!(!inject_value_js(0, "v", None).unwrap().contains("G.record"));
+    }
+
+    #[test]
+    fn blocked_submissions_are_reported_as_403() {
+        assert!(check_guard_violation("NONE").is_ok());
+        // Only an explicit BLOCKED: result is a violation.
+        assert!(check_guard_violation("").is_ok());
+        assert!(check_guard_violation("OK").is_ok());
+        match check_guard_violation("BLOCKED:http://evil.test") {
+            Err(BrowserError::SecurityViolation(m)) => assert!(m.contains("http://evil.test")),
+            other => panic!("expected a security violation, got {other:?}"),
+        }
     }
 }

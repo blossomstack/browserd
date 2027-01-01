@@ -1,4 +1,4 @@
-"""Fixture web server for tests/e2e/chromium_guards.sh.
+"""Fixture web server for tests/e2e/secret_guards.sh.
 
 Serves pages/ plus:
   GET  /redirect?to=URL  -> 302 to URL
