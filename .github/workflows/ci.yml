@@ -58,14 +58,21 @@ jobs:
           retention-days: 1
 
   chromium-sidecar-image:
-    name: Chromium launcher image build + /health
-    runs-on: ubuntu-latest
+    # amd64 + arm64 (the homelab host is arm64); the amd64 image feeds the e2e jobs.
+    name: Chromium launcher image build + /health (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v5
       - name: Seccomp profile matches its generator
         run: deploy/seccomp-chromium.sh | diff -u deploy/seccomp-chromium.json -
-      - name: Host user-namespace settings (same Ubuntu 24.04 defaults as the homelab host)
-        run: sysctl kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces || true
+      - name: Host user-namespace settings (runner OS is in "Set up job"; the Ubuntu 23.10+ AppArmor userns restriction is on here)
+        run: |
+          uname -srm
+          sysctl kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces || true
       - run: docker build -f deploy/Dockerfile.chromium -t browserd-chromium:ci .
       - name: Refuses to start unauthenticated on a non-loopback bind
         run: |
@@ -105,6 +112,19 @@ jobs:
             curl -sf http://localhost:9223/health | jq -e '.sandbox == true' && exit 0; sleep 1
           done
           docker logs bwd-chromium; exit 1
+      - name: Seccomp profile allows only user + PID + net namespaces
+        run: |
+          # Run inside the sidecar (same profile, no caps, non-root). util-linux unshare
+          # issues one unshare(2) with all requested flags.
+          docker exec bwd-chromium sh -ec '
+            unshare -Urpn --fork chroot / true
+            echo "allowed: user+pid+net namespaces + chroot inside them"
+            for f in T m u i C; do
+              if unshare -Ur$f true 2>/dev/null; then echo "namespace flag -$f NOT blocked"; exit 1; fi
+              echo "blocked: unshare -Ur$f"
+            done
+            if chroot / true 2>/dev/null; then echo "chroot outside the userns NOT blocked"; exit 1; fi
+          '
       - name: Spawns sandboxed headed Chromium + Xvfb on demand and tears it down
         run: |
           set -euo pipefail
@@ -115,7 +135,9 @@ jobs:
           docker exec bwd-chromium pgrep -x Xvfb
           docker exec bwd-chromium pgrep -x chromium
           # Every renderer must be sandboxed: in its own user + PID namespaces (a nested
-          # NSpid and a uid_map other than the container's) and under seccomp-bpf.
+          # NSpid and a uid_map other than the container's) and under Chromium's own
+          # seccomp-bpf filter (more filters than the container's; "Seccomp: 2" alone
+          # holds for every process in the container).
           docker exec bwd-chromium sh -ec '
             test "$(id -u)" != 0
             for _ in $(seq 1 50); do
@@ -125,8 +147,9 @@ jobs:
             test -n "$pids" || { echo "no renderer process"; exit 1; }
             for p in $pids; do
               s=/proc/$p/status
-              grep -E "^(Uid|NSpid|Seccomp|NoNewPrivs):" $s | sed "s/^/renderer $p: /"
-              grep -q "^Seccomp:[[:space:]]*2$" $s || { echo "renderer $p: no seccomp-bpf"; exit 1; }
+              grep -E "^(Uid|NSpid|Seccomp|Seccomp_filters|NoNewPrivs):" $s | sed "s/^/renderer $p: /"
+              filters() { awk "/^Seccomp_filters:/ {print \$2}" "$1"; }
+              test "$(filters $s)" -gt "$(filters /proc/self/status)" || { echo "renderer $p: no Chromium seccomp-bpf filter"; exit 1; }
               test "$(awk "/^NSpid:/ {print NF}" $s)" -ge 3 || { echo "renderer $p: not in a PID namespace"; exit 1; }
               test "$(cat /proc/$p/uid_map)" != "$(cat /proc/self/uid_map)" || { echo "renderer $p: not in a user namespace"; exit 1; }
             done
@@ -141,10 +164,12 @@ jobs:
           curl -sf http://localhost:9223/health | jq -e '.active_sessions == 0'
           test -z "$(docker exec bwd-chromium ls /tmp/chromium)" || { echo "user-data-dir left behind"; exit 1; }
       - name: Save image for the e2e jobs
+        if: matrix.runner == 'ubuntu-latest'
         run: |
           docker rm -f bwd-chromium
           docker save browserd-chromium:ci | gzip -1 > browserd-chromium-image.tar.gz
       - uses: actions/upload-artifact@v4
+        if: matrix.runner == 'ubuntu-latest'
         with:
           name: browserd-chromium-image
           path: browserd-chromium-image.tar.gz
