@@ -1,0 +1,7 @@
+<!doctype html>
+<html><head><title>Redirect later</title></head><body>
+<form action="/login" method="POST"><input type="password" name="pw"></form>
+<script>
+  setTimeout(() => { location.href = "http://fixture2:8000/login.html"; }, 2000);
+</script>
+</body></html>

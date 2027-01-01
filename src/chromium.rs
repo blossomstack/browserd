@@ -9,15 +9,16 @@ use url::Url;
 
 use crate::backend::{BrowserBackend, CookieInfo};
 use crate::cdp::CdpClient;
+use crate::cdp_page::{
+    check_action_result, check_inject_result, click_js, default_extra_headers_params,
+    inject_value_js, parse_ref_index, resource_types_to_blocked_patterns,
+    start_domain_header_interceptor, submit_js, SecretFillGuard, INTERACTIVE_SELECTOR,
+};
 use crate::config::{ChromiumConfig, Config, EffectiveDomainProfile};
 use crate::distiller::{distill_html, DomSnapshot};
 use crate::error::{BrowserError, Result};
 use crate::secrets::{canonical_origin, SecretBroker};
 use crate::session_jar::{normalize_same_site, SessionJar, StoredCookie};
-
-/// Selector matching interactive elements in the exact document order assigned by `distiller.rs`.
-const INTERACTIVE_SELECTOR: &str =
-    r#"a[href], input:not([type="hidden"]), textarea, select, button"#;
 
 #[derive(Debug, Clone)]
 pub struct LauncherSession {
@@ -472,19 +473,17 @@ impl ChromiumBackend {
 
         // Global default headers go everywhere; per-domain headers are added only to
         // matching requests by the Fetch interceptor.
-        let mut defaults: Vec<(&String, &String)> = self.config.defaults.headers.iter().collect();
-        defaults.sort();
-        let hdr_map: serde_json::Map<String, Value> = defaults
-            .into_iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-            .collect();
         let _ = self
             .cdp_call(
                 "Network.setExtraHTTPHeaders",
-                json!({ "headers": Value::Object(hdr_map) }),
+                default_extra_headers_params(&self.config),
             )
             .await;
-        self.start_domain_header_interceptor().await;
+        if let Some(client) = self.client.clone() {
+            self.header_task =
+                start_domain_header_interceptor(&client, self.cdp_session_id.clone(), &self.config)
+                    .await;
+        }
 
         // Carry over existing cookies from SessionJar (e.g. encrypted profile or 1-click extension handoff)
         let cookies = self.session_jar.export_cookies();
@@ -507,46 +506,6 @@ impl ChromiumBackend {
             }
         }
         Ok(false)
-    }
-
-    /// Per-domain `headers` (beyond `[defaults]`) must only reach matching hosts, never
-    /// third-party subresources: intercept requests with the Fetch domain and add them
-    /// per request URL. Interception is scoped to the hosts that define headers, events
-    /// arrive on a lossless dedicated stream, and every paused request is always
-    /// continued (concurrently), so a slow or failing path can't stall a page load.
-    async fn start_domain_header_interceptor(&mut self) {
-        let patterns = fetch_patterns_for_header_domains(&self.config);
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        if patterns.is_empty() {
-            return;
-        }
-        let mut paused = client.subscribe_fetch_paused();
-        if self
-            .cdp_call("Fetch.enable", json!({ "patterns": patterns }))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let config = Arc::clone(&self.config);
-        let sid = self.cdp_session_id.clone();
-        self.header_task = Some(tokio::spawn(async move {
-            while let Some(ev) = paused.recv().await {
-                let Some(request_id) = ev.params.get("requestId").cloned() else {
-                    continue;
-                };
-                let params = continue_params(&config, request_id, &ev.params);
-                let client = Arc::clone(&client);
-                let sid = sid.clone();
-                tokio::spawn(async move {
-                    let _ = client
-                        .call_with_session("Fetch.continueRequest", params, sid.as_deref())
-                        .await;
-                });
-            }
-        }));
     }
 
     async fn push_cookies_to_cdp(&self, cookies: &[StoredCookie]) {
@@ -853,152 +812,17 @@ impl ChromiumBackend {
         self.refresh_live_snapshot().await
     }
 
-    /// Set an element's value in a single `Runtime.evaluate`. When `guard` is given
-    /// (secret fills), the live document's origin, the element kind, and its form's
-    /// action origin are re-verified in that same evaluation, so a redirect or
-    /// re-render after the snapshot cannot steer the secret elsewhere.
+    /// Set an element's value; with `guard`, re-verified against the live page (see
+    /// [`inject_value_js`]).
     async fn inject_value_via_cdp(
         &self,
         ref_id: &str,
         value: &str,
-        guard: Option<SecretFillGuard<'_>>,
+        guard: Option<&SecretFillGuard>,
     ) -> Result<()> {
-        let idx = parse_ref_index(ref_id)?;
-        let val_json = serde_json::to_string(value)
-            .map_err(|e| BrowserError::Internal(format!("serialize value failed: {e}")))?;
-        let guard_json = match guard {
-            Some(g) => json!({ "page": g.page_origin, "form": g.form_origin }).to_string(),
-            None => "null".to_string(),
-        };
-
-        let js = format!(
-            r#"(function() {{
-                const els = document.querySelectorAll({selector:?});
-                const el = els[{idx}];
-                if (!el) return "NOT_FOUND";
-                const g = {guard_json};
-                if (g) {{
-                    if (location.origin !== g.page) return "ORIGIN_MISMATCH";
-                    const t = (el.type || "").toLowerCase();
-                    if (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA") return "NOT_FILLABLE";
-                    if (el.tagName === "INPUT" && ["hidden","submit","button","image","reset","checkbox","radio","file"].includes(t)) return "NOT_FILLABLE";
-                    if (el.form) {{
-                        let a;
-                        try {{ a = new URL(el.form.getAttribute("action") || location.href, location.href).origin; }}
-                        catch (e) {{ return "ORIGIN_MISMATCH"; }}
-                        if (a !== g.form) return "ORIGIN_MISMATCH";
-                    }}
-                }}
-                const proto = el.tagName === "TEXTAREA"
-                    ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
-                    : el.tagName === "SELECT"
-                    ? window.HTMLSelectElement && window.HTMLSelectElement.prototype
-                    : window.HTMLInputElement && window.HTMLInputElement.prototype;
-                const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
-                if (desc && desc.set) {{
-                    desc.set.call(el, {val_json});
-                }} else {{
-                    el.value = {val_json};
-                }}
-                el.dispatchEvent(new Event("input", {{ bubbles: true }}));
-                el.dispatchEvent(new Event("change", {{ bubbles: true }}));
-                return "OK";
-            }})()"#,
-            selector = INTERACTIVE_SELECTOR,
-        );
-
-        match self.eval_string(&js).await?.as_str() {
-            "NOT_FOUND" => Err(BrowserError::ElementNotFound(ref_id.to_string())),
-            "ORIGIN_MISMATCH" => Err(BrowserError::SecurityViolation(format!(
-                "live page or form origin for {ref_id} no longer matches the snapshot; secret not filled"
-            ))),
-            "NOT_FILLABLE" => Err(BrowserError::InvalidAction {
-                ref_id: ref_id.to_string(),
-                reason: "live element cannot receive a secret".to_string(),
-            }),
-            _ => Ok(()),
-        }
+        let js = inject_value_js(parse_ref_index(ref_id)?, value, guard)?;
+        check_inject_result(ref_id, &self.eval_string(&js).await?)
     }
-}
-
-struct SecretFillGuard<'a> {
-    page_origin: &'a str,
-    form_origin: &'a str,
-}
-
-/// `Fetch.enable` patterns covering every host whose domain profile defines headers
-/// (exact host, or `*.suffix` / `.suffix` including the apex), with or without a port.
-/// Patterns are only a filter; header selection re-parses the real request host.
-fn fetch_patterns_for_header_domains(config: &Config) -> Vec<Value> {
-    let mut hosts: Vec<String> = Vec::new();
-    for (key, profile) in &config.domains {
-        if profile.headers.is_empty() {
-            continue;
-        }
-        let key = key.to_ascii_lowercase();
-        match key.strip_prefix("*.").or_else(|| key.strip_prefix('.')) {
-            Some(suffix) => {
-                hosts.push(suffix.to_string());
-                hosts.push(format!("*.{suffix}"));
-            }
-            None => hosts.push(key),
-        }
-    }
-    hosts.sort();
-    hosts.dedup();
-    hosts
-        .iter()
-        .flat_map(|h| [format!("*://{h}/*"), format!("*://{h}:*/*")])
-        .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
-        .collect()
-}
-
-/// `Fetch.continueRequest` params: always resumes the request, adding the matched
-/// domain's headers when the request URL's host has any.
-fn continue_params(config: &Config, request_id: Value, paused: &Value) -> Value {
-    let mut params = json!({ "requestId": request_id });
-    let extra = paused
-        .pointer("/request/url")
-        .and_then(|v| v.as_str())
-        .and_then(|u| Url::parse(u).ok())
-        .map(|u| domain_only_headers(config, u.host_str().unwrap_or("")))
-        .unwrap_or_default();
-    if extra.is_empty() {
-        return params;
-    }
-    let mut merged: Vec<(String, String)> = paused
-        .pointer("/request/headers")
-        .and_then(|h| h.as_object())
-        .map(|h| {
-            h.iter()
-                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
-    for (k, v) in extra {
-        merged.retain(|(mk, _)| !mk.eq_ignore_ascii_case(&k));
-        merged.push((k, v));
-    }
-    params["headers"] = Value::Array(
-        merged
-            .into_iter()
-            .map(|(name, value)| json!({ "name": name, "value": value }))
-            .collect(),
-    );
-    params
-}
-
-/// Headers a matched `[domains."..."]` profile adds on top of `[defaults]`.
-fn domain_only_headers(config: &Config, host: &str) -> Vec<(String, String)> {
-    if host.is_empty() {
-        return Vec::new();
-    }
-    config
-        .resolve_domain(host)
-        .headers
-        .into_iter()
-        .filter(|(k, v)| config.defaults.headers.get(k) != Some(v))
-        .collect()
 }
 
 /// `Network.setUserAgentOverride` params with `platform` + client-hint metadata derived
@@ -1075,34 +899,6 @@ impl Drop for ChromiumBackend {
     }
 }
 
-fn parse_ref_index(ref_id: &str) -> Result<usize> {
-    let num_str = ref_id
-        .strip_prefix('@')
-        .ok_or_else(|| BrowserError::ElementNotFound(ref_id.to_string()))?;
-    let one_based: usize = num_str
-        .parse()
-        .map_err(|_| BrowserError::ElementNotFound(ref_id.to_string()))?;
-    one_based
-        .checked_sub(1)
-        .ok_or_else(|| BrowserError::ElementNotFound(ref_id.to_string()))
-}
-
-fn resource_types_to_blocked_patterns(types: &[String]) -> Vec<String> {
-    let mut patterns = Vec::new();
-    for rt in types {
-        match rt.to_ascii_lowercase().as_str() {
-            "image" | "images" => patterns.extend([
-                "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.ico", "*.avif",
-            ]),
-            "font" | "fonts" => patterns.extend(["*.woff", "*.woff2", "*.ttf", "*.otf", "*.eot"]),
-            "media" => patterns.extend(["*.mp4", "*.webm", "*.mp3", "*.wav", "*.ogg", "*.m3u8"]),
-            "stylesheet" | "css" => patterns.extend(["*.css"]),
-            _ => {}
-        }
-    }
-    patterns.into_iter().map(str::to_string).collect()
-}
-
 #[async_trait]
 impl BrowserBackend for ChromiumBackend {
     async fn navigate(&mut self, url: &str) -> Result<DomSnapshot> {
@@ -1148,21 +944,8 @@ impl BrowserBackend for ChromiumBackend {
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
-        let js = format!(
-            r#"(function() {{
-                const els = document.querySelectorAll({selector:?});
-                const el = els[{idx}];
-                if (!el) return "NOT_FOUND";
-                el.click();
-                return "OK";
-            }})()"#,
-            selector = INTERACTIVE_SELECTOR,
-            idx = idx
-        );
-        let res = self.eval_string(&js).await?;
-        if res == "NOT_FOUND" {
-            return Err(BrowserError::ElementNotFound(ref_id.to_string()));
-        }
+        let res = self.eval_string(&click_js(idx)).await?;
+        check_action_result(Some(ref_id), &res)?;
 
         Self::wait_for_load_event(&mut events, 2_000).await;
         self.sync_cookies_from_cdp().await;
@@ -1225,52 +1008,13 @@ impl BrowserBackend for ChromiumBackend {
             .current_snapshot
             .as_ref()
             .ok_or(BrowserError::NoActivePage)?;
-
-        let el = snap
-            .elements
-            .iter()
-            .find(|e| e.ref_id == ref_id)
-            .ok_or_else(|| BrowserError::ElementNotFound(ref_id.to_string()))?;
-        if !el.is_fillable() {
-            return Err(BrowserError::InvalidAction {
-                ref_id: ref_id.to_string(),
-                reason: format!("element kind {:?} cannot receive a secret", el.kind),
-            });
-        }
-
-        // Enforce the exact same 3-guard origin + <form action> check before sending over CDP
-        let current_page_origin = canonical_origin(&current_url)?;
-        let form_action_origin = if let Some(form_idx) = el.form_index {
-            let form = snap.forms.get(form_idx);
-            let action_url = match form.and_then(|f| f.action.as_deref()) {
-                Some(action) if !action.trim().is_empty() => {
-                    current_url.join(action.trim()).map_err(|e| {
-                        BrowserError::SecurityViolation(format!(
-                            "cannot resolve form action '{action}': {e}"
-                        ))
-                    })?
-                }
-                _ => current_url.clone(),
-            };
-            Some(canonical_origin(&action_url)?)
-        } else {
-            None
-        };
-
+        let guard = SecretFillGuard::from_snapshot(&current_url, snap, ref_id)?;
         let secret = broker.resolve_for_fill(
             secret_handle,
-            &current_page_origin,
-            form_action_origin.as_deref(),
+            &guard.page_origin,
+            guard.form_origin.as_deref(),
         )?;
-
-        // ...and re-verify the same origins against the *live* document atomically.
-        let guard = SecretFillGuard {
-            page_origin: &current_page_origin,
-            form_origin: form_action_origin
-                .as_deref()
-                .unwrap_or(&current_page_origin),
-        };
-        self.inject_value_via_cdp(ref_id, secret.expose(), Some(guard))
+        self.inject_value_via_cdp(ref_id, secret.expose(), Some(&guard))
             .await?;
         self.filled_values.remove(ref_id);
         self.secret_filled_refs.insert(ref_id.to_string());
@@ -1283,47 +1027,9 @@ impl BrowserBackend for ChromiumBackend {
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
-        let js = match ref_id {
-            Some(r) => {
-                let idx = parse_ref_index(r)?;
-                format!(
-                    r#"(function() {{
-                        const els = document.querySelectorAll({selector:?});
-                        const el = els[{idx}];
-                        if (!el) return "NOT_FOUND";
-                        const form = el.form || el.closest("form");
-                        if (!form) return "NO_FORM";
-                        if (form.requestSubmit) form.requestSubmit(); else form.submit();
-                        return "OK";
-                    }})()"#,
-                    selector = INTERACTIVE_SELECTOR,
-                    idx = idx
-                )
-            }
-            None => r#"(function() {
-                const form = document.forms[0];
-                if (!form) return "NO_FORM";
-                if (form.requestSubmit) form.requestSubmit(); else form.submit();
-                return "OK";
-            })()"#
-                .to_string(),
-        };
-
-        let res = self.eval_string(&js).await?;
-        match res.as_str() {
-            "NOT_FOUND" => {
-                return Err(BrowserError::ElementNotFound(
-                    ref_id.unwrap_or("<none>").to_string(),
-                ))
-            }
-            "NO_FORM" => {
-                return Err(BrowserError::InvalidAction {
-                    ref_id: ref_id.unwrap_or("<none>").to_string(),
-                    reason: "no form found to submit".to_string(),
-                })
-            }
-            _ => {}
-        }
+        let idx = ref_id.map(parse_ref_index).transpose()?;
+        let res = self.eval_string(&submit_js(idx)).await?;
+        check_action_result(ref_id, &res)?;
 
         Self::wait_for_load_event(&mut events, 3_000).await;
         self.sync_cookies_from_cdp().await;
