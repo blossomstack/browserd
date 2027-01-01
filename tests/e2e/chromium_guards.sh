@@ -54,7 +54,7 @@ fill() { expect "$1" POST "/sessions/$sid/fill_secret" "{\"ref\":\"$2\",\"secret
 
 expect 200 POST /admin/secrets \
   "{\"action\":\"put\",\"handle\":\"e2e_pass\",\"kind\":\"password\",\"value\":\"E2e-Pass-Not-Real-1\",\"allowed_origins\":[\"$A\"],\"ephemeral\":true}"
-expect 200 POST /sessions '{"engine":"chromium"}'
+expect 201 POST /sessions '{"engine":"chromium"}'
 sid=$(jq -r .session_id "$body")
 
 echo "== formaction on a button outside the form (form=\"id\") -> 403"
