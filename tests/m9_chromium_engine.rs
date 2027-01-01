@@ -57,6 +57,19 @@ struct MockLauncherState {
     navigations: Vec<String>,
     // Per-session kill switches simulating the sidecar's idle reaper / a Chromium crash
     kill: HashMap<String, Arc<Notify>>,
+    /// Ordered screenshot / click_at steps: "metrics", "mask", "capture", "unmask",
+    /// "click_at_check", "mouse".
+    shot_log: Vec<&'static str>,
+    mask_exprs: Vec<String>,
+    /// Overrides the mask JS result (`None`: "MASKED:1"); `Some("THROW")` raises.
+    mask_result: Option<String>,
+    /// Overrides the click_at check JS result (`None`: "OK").
+    click_at_check_result: Option<String>,
+    capture_calls: Vec<Value>,
+    capture_fails: bool,
+    /// Decoded size of the mock screenshot (default 1000 bytes of zeros).
+    capture_bytes: Option<usize>,
+    mouse_events: Vec<Value>,
 }
 
 async fn spawn_mock_launcher(
@@ -244,6 +257,67 @@ async fn handle_mock_cdp_socket(
         let mut pending_events: Vec<Value> = Vec::new();
         let result: Value = {
             let mut st = state.lock().await;
+            if method == "Page.captureScreenshot" {
+                st.shot_log.push("capture");
+                st.capture_calls.push(params.clone());
+                let resp = if st.capture_fails {
+                    json!({ "id": id, "error": { "code": -32000, "message": "Unable to capture screenshot" } })
+                } else {
+                    let bytes = vec![0u8; st.capture_bytes.unwrap_or(1000)];
+                    json!({ "id": id, "result": { "data": B64_STD.encode(bytes) } })
+                };
+                drop(st);
+                let _ = sender.send(Message::Text(resp.to_string().into())).await;
+                continue;
+            }
+            if method == "Runtime.evaluate" {
+                let expr = params["expression"].as_str().unwrap_or("").to_string();
+                let shot = if expr.contains("UNMASKED:") {
+                    st.shot_log.push("unmask");
+                    Some(json!("UNMASKED:1"))
+                } else if expr.contains("__browserdMask") {
+                    st.shot_log.push("mask");
+                    st.mask_exprs.push(expr.clone());
+                    match st.mask_result.as_deref() {
+                        Some("THROW") => {
+                            let resp = json!({ "id": id, "result": {
+                                "result": { "type": "object" },
+                                "exceptionDetails": { "text": "Uncaught" }
+                            }});
+                            drop(st);
+                            let _ = sender.send(Message::Text(resp.to_string().into())).await;
+                            continue;
+                        }
+                        Some(r) => Some(json!(r)),
+                        None => Some(json!("MASKED:1")),
+                    }
+                } else if expr.contains("devicePixelRatio") {
+                    st.shot_log.push("metrics");
+                    Some(json!(json!({
+                        "w": 1280, "h": 720, "dpr": 1, "sx": 0, "sy": 40,
+                        "dw": 1280, "dh": 3000, "href": st.current_url,
+                    })
+                    .to_string()))
+                } else if expr.contains("elementFromPoint") {
+                    st.shot_log.push("click_at_check");
+                    Some(json!(st
+                        .click_at_check_result
+                        .clone()
+                        .unwrap_or_else(|| "OK".into())))
+                } else {
+                    None
+                };
+                if let Some(v) = shot {
+                    let resp = json!({ "id": id, "result": { "result": { "type": "string", "value": v } } });
+                    drop(st);
+                    let _ = sender.send(Message::Text(resp.to_string().into())).await;
+                    continue;
+                }
+            }
+            if method == "Input.dispatchMouseEvent" {
+                st.shot_log.push("mouse");
+                st.mouse_events.push(params.clone());
+            }
             match method {
                 "Target.createTarget" => json!({ "targetId": "page-1" }),
                 "Target.attachToTarget" => json!({ "sessionId": "cdp-sess-1" }),
@@ -1722,4 +1796,339 @@ async fn click_refused_when_submitter_targets_other_origin_than_filled_secret() 
         StatusCode::FORBIDDEN
     );
     assert_eq!(st.lock().await.current_url, "https://glama.test/login");
+}
+
+// ---------------------------------------------------------------------------
+// screenshot / click_at (#Random/68)
+// ---------------------------------------------------------------------------
+
+async fn post_json(client: &reqwest::Client, url: String, body: Value) -> (StatusCode, Value) {
+    let resp = client.post(url).json(&body).send().await.unwrap();
+    let status = resp.status();
+    (status, resp.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn screenshot_returns_jpeg_by_default_png_on_request_and_viewport() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    let url = format!("{base}/sessions/{sid}/screenshot");
+
+    let (status, body) = post_json(&client, url.clone(), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mime_type"], "image/jpeg");
+    assert_eq!(body["byte_len"], 1000);
+    let decoded = B64_STD
+        .decode(body["data_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded.len(), 1000);
+    assert_eq!(body["url"], "https://glama.test/login");
+    assert_eq!(body["viewport"]["width"], 1280.0);
+    assert_eq!(body["viewport"]["height"], 720.0);
+    assert_eq!(body["full_page"], false);
+
+    // PNG ignores quality; JPEG quality is clamped to 1..=100; full_page clips to the page.
+    let (status, body) = post_json(
+        &client,
+        url.clone(),
+        json!({ "format": "png", "quality": 500 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["mime_type"], "image/png");
+    let (status, _) = post_json(&client, url.clone(), json!({ "quality": 0 })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = post_json(&client, url.clone(), json!({ "full_page": true })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["viewport"]["scroll_y"], 40.0);
+
+    let s = st.lock().await;
+    let calls = &s.capture_calls;
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0]["format"], "jpeg");
+    assert_eq!(calls[0]["quality"], 80);
+    assert!(calls[0].get("captureBeyondViewport").is_none());
+    assert_eq!(calls[1]["format"], "png");
+    assert!(calls[1].get("quality").is_none());
+    assert_eq!(calls[2]["quality"], 1);
+    assert_eq!(calls[3]["captureBeyondViewport"], true);
+    assert_eq!(calls[3]["clip"]["height"], 3000.0);
+}
+
+#[tokio::test]
+async fn screenshot_masks_secret_fields_before_capture_and_unmasks_after() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    assert_eq!(
+        post_status(
+            &client,
+            format!("{base}/sessions/{sid}/fill_secret"),
+            json!({ "ref": "@2", "secret_handle": "glama_pass" })
+        )
+        .await,
+        StatusCode::OK
+    );
+    let (status, body) = post_json(
+        &client,
+        format!("{base}/sessions/{sid}/screenshot"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["masked_fields"], 1);
+    let s = st.lock().await;
+    assert_eq!(s.shot_log, ["metrics", "mask", "capture", "unmask"]);
+    // The mask covers the ref browserd tracks as secret-filled (@2 → index 1), password
+    // inputs and everything the in-page guard recorded.
+    let mask = &s.mask_exprs[0];
+    assert!(mask.contains("const idxs = [1];"));
+    assert!(mask.contains("G.filled()") && mask.contains("holdsSecret"));
+    assert!(mask.contains("password"));
+    assert!(
+        !mask.contains(CHROME_PASS),
+        "the secret is never sent to the page again"
+    );
+}
+
+#[tokio::test]
+async fn screenshot_unmasks_even_when_capture_fails() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    st.lock().await.capture_fails = true;
+    let status = post_status(
+        &client,
+        format!("{base}/sessions/{sid}/screenshot"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        st.lock().await.shot_log,
+        ["metrics", "mask", "capture", "unmask"]
+    );
+}
+
+#[tokio::test]
+async fn screenshot_fails_closed_when_masking_fails() {
+    for failure in ["MASK_FAILED", "GUARD_UNAVAILABLE", "THROW", ""] {
+        let (client, base, sid, st) = chromium_at("/login").await;
+        st.lock().await.mask_result = Some(failure.to_string());
+        let (status, body) = post_json(
+            &client,
+            format!("{base}/sessions/{sid}/screenshot"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{failure}: {body}");
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("screenshot refused"));
+        let s = st.lock().await;
+        assert!(
+            s.capture_calls.is_empty(),
+            "{failure}: captured despite failed mask"
+        );
+        assert_eq!(s.shot_log, ["metrics", "mask", "unmask"], "{failure}");
+    }
+}
+
+#[tokio::test]
+async fn screenshot_over_2_mib_is_rejected() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    st.lock().await.capture_bytes = Some(2 * 1024 * 1024 + 1);
+    let (status, body) = post_json(
+        &client,
+        format!("{base}/sessions/{sid}/screenshot"),
+        json!({ "format": "png" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let err = body["error"].as_str().unwrap();
+    assert!(err.contains("limit") && err.contains("jpeg"), "{err}");
+    assert!(body.get("data_base64").is_none());
+    // Exactly 2 MiB is allowed.
+    st.lock().await.capture_bytes = Some(2 * 1024 * 1024);
+    let (status, body) = post_json(
+        &client,
+        format!("{base}/sessions/{sid}/screenshot"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["byte_len"], 2 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn screenshot_image_data_is_not_scrubbed_but_metadata_is() {
+    let (launcher_url, launcher_state) = spawn_mock_launcher(2, None).await;
+    let cfg = Config {
+        chromium: ChromiumConfig {
+            launcher_url: Some(launcher_url),
+            ..ChromiumConfig::default()
+        },
+        ..Config::default()
+    };
+    // A secret that occurs in the base64 of the (all-zero) image and in the page URL.
+    let broker = secret_broker_with_glama_pass();
+    broker
+        .put_secret(
+            "zeros".to_string(),
+            SecretKind::Password,
+            "AAAAAAAAAAAA".to_string(),
+            vec!["https://glama.test".to_string()],
+            None,
+            true,
+        )
+        .unwrap();
+    let (base, state) = spawn_browserd(cfg, broker, None).await;
+    let client = reqwest::Client::new();
+    let sid = chromium_session(&client, &base).await;
+    post_status(
+        &client,
+        format!("{base}/sessions/{sid}/navigate"),
+        json!({ "url": "https://glama.test/p?t=AAAAAAAAAAAA" }),
+    )
+    .await;
+
+    let (status, body) = post_json(
+        &client,
+        format!("{base}/sessions/{sid}/screenshot"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data_base64"].as_str().unwrap(),
+        B64_STD.encode([0u8; 1000])
+    );
+    assert!(!body["url"].as_str().unwrap().contains("AAAAAAAAAAAA"));
+
+    // MCP: an image content block with the intact data plus a text metadata block.
+    let req: browserd::server::JsonRpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": { "name": "screenshot", "arguments": { "session_id": sid, "format": "png" } }
+    }))
+    .unwrap();
+    let resp = browserd::server::handle_mcp_request(&state, req)
+        .await
+        .unwrap();
+    let res = serde_json::to_value(&resp).unwrap()["result"].clone();
+    assert_eq!(res["isError"], false, "{res}");
+    let content = res["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["mimeType"], "image/png");
+    assert_eq!(
+        content[0]["data"].as_str().unwrap(),
+        B64_STD.encode([0u8; 1000])
+    );
+    assert_eq!(content[1]["type"], "text");
+    let text = content[1]["text"].as_str().unwrap();
+    assert!(text.contains("\"byte_len\": 1000") && text.contains("viewport"));
+    assert!(!text.contains("data_base64") && !text.contains("AAAAAAAAAAAA"));
+    assert!(res["structuredContent"].get("data_base64").is_none());
+    drop(launcher_state);
+}
+
+#[tokio::test]
+async fn click_at_dispatches_move_press_release_after_guard_check() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    let (status, body) = post_json(
+        &client,
+        format!("{base}/sessions/{sid}/click_at"),
+        json!({ "x": 120.5, "y": 300 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({ "ok": true, "url": "https://glama.test/login", "x": 120.5, "y": 300.0 })
+    );
+    let s = st.lock().await;
+    assert_eq!(s.shot_log, ["click_at_check", "mouse", "mouse", "mouse"]);
+    let kinds: Vec<&str> = s
+        .mouse_events
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["mouseMoved", "mousePressed", "mouseReleased"]);
+    for e in &s.mouse_events {
+        assert_eq!(
+            (e["x"].as_f64(), e["y"].as_f64()),
+            (Some(120.5), Some(300.0))
+        );
+    }
+    for e in &s.mouse_events[1..] {
+        assert_eq!(e["button"], "left");
+        assert_eq!(e["clickCount"], 1);
+    }
+}
+
+#[tokio::test]
+async fn click_at_rejects_bad_coordinates_and_guarded_submitters() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    let url = format!("{base}/sessions/{sid}/click_at");
+    for (x, y) in [(-1.0, 5.0), (5.0, -0.5), (16384.5, 1.0), (1.0, 1e9)] {
+        assert_eq!(
+            post_status(&client, url.clone(), json!({ "x": x, "y": y })).await,
+            StatusCode::BAD_REQUEST,
+            "({x}, {y})"
+        );
+    }
+    // The element under the point would submit a filled secret to another origin.
+    st.lock().await.click_at_check_result = Some("SECRET_TARGET_MISMATCH".to_string());
+    assert_eq!(
+        post_status(&client, url.clone(), json!({ "x": 10, "y": 10 })).await,
+        StatusCode::FORBIDDEN
+    );
+    st.lock().await.click_at_check_result = Some("GUARD_UNAVAILABLE".to_string());
+    assert_eq!(
+        post_status(&client, url, json!({ "x": 10, "y": 10 })).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(st.lock().await.mouse_events.is_empty());
+}
+
+#[tokio::test]
+async fn screenshot_and_click_at_are_unsupported_on_http_engine() {
+    let (base, state) =
+        spawn_browserd(Config::default(), SecretBroker::new_in_memory(), None).await;
+    let client = reqwest::Client::new();
+    let v: Value = client
+        .post(format!("{base}/sessions"))
+        .json(&json!({ "engine": "http" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = v["session_id"].as_str().unwrap().to_string();
+    for (path, body) in [
+        ("screenshot", json!({})),
+        ("click_at", json!({ "x": 1, "y": 1 })),
+    ] {
+        let (status, resp) =
+            post_json(&client, format!("{base}/sessions/{sid}/{path}"), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("only supported on the chromium engine"),
+            "{resp}"
+        );
+    }
+    let req: browserd::server::JsonRpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "click_at", "arguments": { "session_id": sid, "x": 1, "y": 2 } }
+    }))
+    .unwrap();
+    let resp = browserd::server::handle_mcp_request(&state, req)
+        .await
+        .unwrap();
+    let res = serde_json::to_value(&resp).unwrap()["result"].clone();
+    assert_eq!(res["isError"], true);
+    assert!(res["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("chromium engine"));
 }

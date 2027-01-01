@@ -17,7 +17,9 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::auth::{constant_time_eq, McpAuthorizer, McpClientIdentity};
-use crate::backend::{BrowserBackend, HybridBackend, SessionEnginePolicy};
+use crate::backend::{
+    BrowserBackend, HybridBackend, ScreenshotOptions, ScreenshotResult, SessionEnginePolicy,
+};
 use crate::cdp::LightpandaProcessManager;
 use crate::chromium::ChromiumLauncherManager;
 use crate::config::{Config, EngineMode, McpAuthMode, SecretBrokerMode};
@@ -643,6 +645,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/fill", post(fill_handler))
         .route("/sessions/{id}/fill_secret", post(fill_secret_handler))
         .route("/sessions/{id}/submit", post(submit_handler))
+        .route("/sessions/{id}/screenshot", post(screenshot_handler))
+        .route("/sessions/{id}/click_at", post(click_at_handler))
         .route("/sessions/{id}/cookies", get(cookies_handler))
         .route("/secrets", get(list_secrets_handler))
         .route("/admin/secrets", post(admin_secrets_handler))
@@ -1000,6 +1004,103 @@ async fn submit_handler(
     match guard.submit(ref_id.as_deref()).await {
         Ok(snap) => scrubbed_json(&state, StatusCode::OK, &snap),
         Err(e) => scrubbed_error(&state, e),
+    }
+}
+
+async fn screenshot_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<String>,
+    req: Option<Json<ScreenshotOptions>>,
+) -> Response {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let sess = match state.get_session_for_client(&id, &client).await {
+        Ok(s) => s,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let opts = req.map(|Json(o)| o).unwrap_or_default();
+    let mut guard = sess.lock().await;
+    match guard.screenshot(opts).await {
+        Ok(shot) => {
+            let mut val = screenshot_json(&shot);
+            scrub_preserving_images(&state, &mut val);
+            (StatusCode::OK, Json(val)).into_response()
+        }
+        Err(e) => scrubbed_error(&state, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClickAtReq {
+    x: f64,
+    y: f64,
+}
+
+async fn click_at_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(id): Path<String>,
+    Json(req): Json<ClickAtReq>,
+) -> Response {
+    let client = match rest_client(&state, &headers, peer) {
+        Ok(c) => c,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let sess = match state.get_session_for_client(&id, &client).await {
+        Ok(s) => s,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    let mut guard = sess.lock().await;
+    match guard.click_at(req.x, req.y).await {
+        Ok(res) => scrubbed_json(&state, StatusCode::OK, &res),
+        Err(e) => scrubbed_error(&state, e),
+    }
+}
+
+/// JSON for a screenshot: metadata plus `data_base64`.
+fn screenshot_json(shot: &ScreenshotResult) -> Value {
+    serde_json::to_value(shot).unwrap_or_else(|_| json!({ "error": "serialization error" }))
+}
+
+/// Image fields that [`scrub_preserving_images`] leaves alone.
+const IMAGE_DATA_KEYS: [&str; 2] = ["data_base64", "data"];
+
+/// Scrub secrets from an outbound value, except base64 image data: a top-level
+/// `data_base64` and the `data` of MCP `image` content blocks. Those are pixels, not
+/// text; a screenshot's secret-safety comes from masking secret fields before capture,
+/// and scrubbing base64 would corrupt the image (a short secret such as a TOTP code
+/// occurs in it by chance).
+fn scrub_preserving_images(state: &AppState, val: &mut Value) {
+    let mut top = None;
+    if let Some(obj) = val.as_object_mut() {
+        top = obj.remove(IMAGE_DATA_KEYS[0]);
+    }
+    let mut images = Vec::new();
+    if let Some(items) = val.get_mut("content").and_then(Value::as_array_mut) {
+        for (i, item) in items.iter_mut().enumerate() {
+            if item.get("type").and_then(Value::as_str) == Some("image") {
+                if let Some(data) = item
+                    .as_object_mut()
+                    .and_then(|o| o.remove(IMAGE_DATA_KEYS[1]))
+                {
+                    images.push((i, data));
+                }
+            }
+        }
+    }
+    state.secrets.scrub_json(val);
+    if let Some(items) = val.get_mut("content").and_then(Value::as_array_mut) {
+        for (i, data) in images {
+            items[i][IMAGE_DATA_KEYS[1]] = data;
+        }
+    }
+    if let (Some(data), Some(obj)) = (top, val.as_object_mut()) {
+        obj.insert(IMAGE_DATA_KEYS[0].to_string(), data);
     }
 }
 
@@ -1669,7 +1770,7 @@ pub async fn handle_mcp_request_for_client(
 
     match outcome {
         Ok(mut val) => {
-            state.secrets.scrub_json(&mut val);
+            scrub_preserving_images(state, &mut val);
             Some(JsonRpcResponse {
                 jsonrpc: "2.0",
                 id,
@@ -1716,6 +1817,8 @@ async fn handle_mcp_tool_call(
             | "fill"
             | "fill_secret"
             | "submit"
+            | "screenshot"
+            | "click_at"
             | "secret_list"
             | "request_cookie_handoff"
             | "handoff_status"
@@ -1728,10 +1831,25 @@ async fn handle_mcp_tool_call(
 
     match dispatch_mcp_tool(state, client, name, &args).await {
         Ok(mut val) => {
+            // A screenshot goes out as an MCP image block; the text / structured part
+            // carries only its metadata.
+            let image = match val.as_object_mut() {
+                Some(o) if name == "screenshot" => o.remove("data_base64"),
+                _ => None,
+            };
             state.secrets.scrub_json(&mut val);
             let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+            let mut content = Vec::new();
+            if let Some(data) = image {
+                content.push(json!({
+                    "type": "image",
+                    "data": data,
+                    "mimeType": val.get("mime_type").cloned().unwrap_or(Value::Null),
+                }));
+            }
+            content.push(json!({ "type": "text", "text": text }));
             Ok(json!({
-                "content": [{ "type": "text", "text": text }],
+                "content": content,
                 "structuredContent": val,
                 "isError": false
             }))
@@ -1869,6 +1987,37 @@ async fn dispatch_mcp_tool(
             let mut guard = sess.lock().await;
             let snap = guard.submit(ref_id).await?;
             Ok(serde_json::to_value(snap).unwrap())
+        }
+        "screenshot" => {
+            let sid = req_str(args, "session_id")?;
+            let mut opts_args = args.clone();
+            if let Some(o) = opts_args.as_object_mut() {
+                o.remove("session_id");
+            }
+            let opts: ScreenshotOptions = serde_json::from_value(opts_args).map_err(|_| {
+                BrowserError::InvalidArgument(
+                    "screenshot options: format must be \"jpeg\" or \"png\", quality an integer, full_page a boolean".to_string(),
+                )
+            })?;
+            let sess = state.get_session_for_client(sid, client).await?;
+            let mut guard = sess.lock().await;
+            let shot = guard.screenshot(opts).await?;
+            Ok(screenshot_json(&shot))
+        }
+        "click_at" => {
+            let sid = req_str(args, "session_id")?;
+            let coord = |key: &str| {
+                args.get(key).and_then(Value::as_f64).ok_or_else(|| {
+                    BrowserError::InvalidArgument(format!(
+                        "missing required number argument '{key}'"
+                    ))
+                })
+            };
+            let (x, y) = (coord("x")?, coord("y")?);
+            let sess = state.get_session_for_client(sid, client).await?;
+            let mut guard = sess.lock().await;
+            let res = guard.click_at(x, y).await?;
+            Ok(serde_json::to_value(res).unwrap())
         }
         "secret_list" => {
             let list = visible_secrets(state, client);
@@ -2067,6 +2216,33 @@ fn mcp_tool_definitions() -> Value {
                     "ref": { "type": "string" }
                 },
                 "required": ["session_id"]
+            }
+        },
+        {
+            "name": "screenshot",
+            "description": "Chromium engine only. Capture the page (e.g. a CAPTCHA to show the user) as an image. Password fields and every fill_secret field are masked out before capture (the screenshot is refused if masking fails). Returns the image plus mime_type, byte_len, url and the viewport (CSS pixels) that click_at coordinates refer to. Max 2 MiB: use jpeg with a lower quality if a capture is too large.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "format": { "type": "string", "enum": ["jpeg", "png"], "description": "Default jpeg" },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality (default 80)" },
+                    "full_page": { "type": "boolean", "description": "Capture the whole scrollable page instead of the viewport (default false)" }
+                },
+                "required": ["session_id"]
+            }
+        },
+        {
+            "name": "click_at",
+            "description": "Chromium engine only. Left-click at viewport CSS pixel coordinates (x, y) from the latest screenshot, e.g. a CAPTCHA image tile or checkbox widget. Clicks that would submit a filled secret to an unapproved origin are refused.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "x": { "type": "number", "minimum": 0, "maximum": 16384 },
+                    "y": { "type": "number", "minimum": 0, "maximum": 16384 }
+                },
+                "required": ["session_id", "x", "y"]
             }
         },
         {

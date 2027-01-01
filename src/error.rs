@@ -53,6 +53,12 @@ pub enum BrowserError {
     #[error("too many requests: {0}")]
     TooManyRequests(String),
 
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -60,9 +66,11 @@ pub enum BrowserError {
 impl BrowserError {
     pub fn status_code(&self) -> StatusCode {
         match self {
-            Self::InvalidUrl(_) | Self::NoActivePage | Self::InvalidAction { .. } => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::InvalidUrl(_)
+            | Self::NoActivePage
+            | Self::InvalidAction { .. }
+            | Self::InvalidArgument(_)
+            | Self::Unsupported(_) => StatusCode::BAD_REQUEST,
             Self::ElementNotFound(_) | Self::SessionNotFound(_) | Self::SecretNotFound(_) => {
                 StatusCode::NOT_FOUND
             }

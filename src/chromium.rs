@@ -7,13 +7,17 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::backend::{BrowserBackend, CookieInfo};
+use crate::backend::{
+    validate_click_coords, BrowserBackend, ClickAtResult, CookieInfo, ScreenshotFormat,
+    ScreenshotOptions, ScreenshotResult, Viewport, MAX_SCREENSHOT_BYTES,
+};
 use crate::cdp::CdpClient;
 use crate::cdp_page::{
-    check_action_result, check_guard_violation, check_inject_result, click_js,
-    default_extra_headers_params, inject_value_js, install_guard_bootstrap, parse_ref_index,
-    resource_types_to_blocked_patterns, start_domain_header_interceptor, submit_js,
-    SecretFillGuard, GUARD_VIOLATION_JS, INTERACTIVE_SELECTOR,
+    check_action_result, check_guard_violation, check_inject_result, check_mask_result,
+    click_at_check_js, click_js, default_extra_headers_params, inject_value_js,
+    install_guard_bootstrap, parse_ref_index, resource_types_to_blocked_patterns,
+    screenshot_mask_js, start_domain_header_interceptor, submit_js, SecretFillGuard,
+    GUARD_VIOLATION_JS, INTERACTIVE_SELECTOR, PAGE_METRICS_JS, SCREENSHOT_UNMASK_JS,
 };
 use crate::config::{ChromiumConfig, Config, EffectiveDomainProfile};
 use crate::distiller::{distill_html, DomSnapshot};
@@ -829,6 +833,67 @@ impl ChromiumBackend {
         check_inject_result(ref_id, &self.eval_string(&js).await?)
     }
 
+    /// Wait after a coordinate click: briefly (most clicks, e.g. CAPTCHA tiles, don't
+    /// navigate), longer if a frame started loading, until the load event.
+    async fn wait_for_click_settle(
+        rx: &mut tokio::sync::broadcast::Receiver<crate::cdp::CdpEvent>,
+    ) {
+        let start = tokio::time::Instant::now();
+        let mut deadline = start + Duration::from_millis(400);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ev)) if ev.method == "Page.loadEventFired" => break,
+                Ok(Ok(ev))
+                    if matches!(
+                        ev.method.as_str(),
+                        "Page.frameStartedLoading"
+                            | "Page.frameRequestedNavigation"
+                            | "Page.frameScheduledNavigation"
+                    ) =>
+                {
+                    deadline = start + Duration::from_millis(3_000);
+                }
+                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                _ => break,
+            }
+        }
+    }
+
+    async fn page_metrics(&self) -> Result<PageMetrics> {
+        let raw = self.eval_string(PAGE_METRICS_JS).await?;
+        serde_json::from_str(&raw)
+            .map_err(|_| BrowserError::Internal("could not read page metrics".to_string()))
+    }
+
+    /// Mask secret fields, capture, and always unmask. Fails closed: no capture unless
+    /// masking verifiably succeeded.
+    async fn masked_capture(&self, params: Value) -> Result<(Value, u64)> {
+        let secret_idxs: Vec<usize> = self
+            .secret_filled_refs
+            .iter()
+            .filter_map(|r| parse_ref_index(r).ok())
+            .collect();
+        let masked = match self.eval_string(&screenshot_mask_js(&secret_idxs)).await {
+            Ok(res) => check_mask_result(&res),
+            Err(_) => check_mask_result(""),
+        };
+        let capture = match masked {
+            Ok(_) => Some(self.cdp_call("Page.captureScreenshot", params).await),
+            Err(_) => None,
+        };
+        // Always restore, even if masking or the capture failed.
+        if self.eval_string(SCREENSHOT_UNMASK_JS).await.is_err() {
+            tracing::warn!("screenshot: restoring masked field styles failed");
+        }
+        let masked = masked?;
+        let capture = capture.expect("captured when masking succeeded")?;
+        Ok((capture, masked))
+    }
+
     /// Report (as a 403) any submission the in-page guard blocked since the last check;
     /// it was already cancelled in the page. Evaluation errors are ignored (nothing to
     /// report from a page that can't be reached).
@@ -838,6 +903,51 @@ impl ChromiumBackend {
             Err(_) => Ok(()),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct PageMetrics {
+    w: f64,
+    h: f64,
+    dpr: f64,
+    sx: f64,
+    sy: f64,
+    dw: f64,
+    dh: f64,
+    href: String,
+}
+
+/// Largest capture edge in CSS pixels for `full_page` (Chromium's max texture size).
+const MAX_CAPTURE_EDGE: f64 = 16_384.0;
+
+/// `Page.captureScreenshot` params for `opts`.
+fn capture_params(opts: &ScreenshotOptions, metrics: &PageMetrics) -> Value {
+    let mut params = json!({ "format": opts.format.cdp_name(), "fromSurface": true });
+    if opts.format == ScreenshotFormat::Jpeg {
+        params["quality"] = json!(opts.effective_quality());
+    }
+    if opts.full_page {
+        params["captureBeyondViewport"] = json!(true);
+        params["clip"] = json!({
+            "x": 0,
+            "y": 0,
+            "width": metrics.dw.clamp(1.0, MAX_CAPTURE_EDGE),
+            "height": metrics.dh.clamp(1.0, MAX_CAPTURE_EDGE),
+            "scale": 1,
+        });
+    }
+    params
+}
+
+/// Decoded size of standard (padded) base64 data, without decoding it.
+fn base64_decoded_len(data: &str) -> usize {
+    let pad = data
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'=')
+        .take(2)
+        .count();
+    (data.len() / 4 * 3).saturating_sub(pad)
 }
 
 /// `Network.setUserAgentOverride` params with `platform` + client-hint metadata derived
@@ -1109,11 +1219,158 @@ impl BrowserBackend for ChromiumBackend {
             .as_ref()
             .and_then(|u| canonical_origin(u).ok())
     }
+
+    async fn screenshot(&mut self, opts: ScreenshotOptions) -> Result<ScreenshotResult> {
+        if self.current_url.is_none() {
+            return Err(BrowserError::NoActivePage);
+        }
+        self.ensure_live_page().await?;
+        self.report_guard_violation().await?;
+        let metrics = self.page_metrics().await?;
+        let (mut capture, masked_fields) =
+            self.masked_capture(capture_params(&opts, &metrics)).await?;
+        let data_base64 = match capture.get_mut("data").map(Value::take) {
+            Some(Value::String(d)) if !d.is_empty() => d,
+            _ => {
+                return Err(BrowserError::Internal(
+                    "Page.captureScreenshot returned no image data".to_string(),
+                ))
+            }
+        };
+        let byte_len = base64_decoded_len(&data_base64);
+        if byte_len > MAX_SCREENSHOT_BYTES {
+            return Err(BrowserError::InvalidArgument(format!(
+                "screenshot is {byte_len} bytes, over the {MAX_SCREENSHOT_BYTES}-byte limit; \
+                 use format \"jpeg\" with a lower quality, or full_page: false"
+            )));
+        }
+        Ok(ScreenshotResult {
+            mime_type: opts.format.mime_type().to_string(),
+            data_base64,
+            byte_len,
+            url: metrics.href,
+            viewport: Viewport {
+                width: metrics.w,
+                height: metrics.h,
+                device_pixel_ratio: metrics.dpr,
+                scroll_x: metrics.sx,
+                scroll_y: metrics.sy,
+            },
+            full_page: opts.full_page,
+            masked_fields,
+        })
+    }
+
+    async fn click_at(&mut self, x: f64, y: f64) -> Result<ClickAtResult> {
+        validate_click_coords(x, y)?;
+        if self.current_url.is_none() {
+            return Err(BrowserError::NoActivePage);
+        }
+        if self.ensure_live_page().await? {
+            // Coordinates came from a screenshot of the page before the respawn.
+            return Err(BrowserError::InvalidArgument(
+                "chromium session was respawned and the page reloaded; take a new screenshot before click_at".to_string(),
+            ));
+        }
+        self.report_guard_violation().await?;
+        let label = format!("({x}, {y})");
+        let res = self.eval_string(&click_at_check_js(x, y)).await?;
+        check_action_result(Some(&label), &res)?;
+
+        let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
+        let mut events = client.subscribe();
+        for (kind, button, buttons) in [
+            ("mouseMoved", "none", 0),
+            ("mousePressed", "left", 1),
+            ("mouseReleased", "left", 0),
+        ] {
+            let mut params = json!({
+                "type": kind, "x": x, "y": y, "button": button, "buttons": buttons,
+            });
+            if kind != "mouseMoved" {
+                params["clickCount"] = json!(1);
+            }
+            self.cdp_call("Input.dispatchMouseEvent", params).await?;
+        }
+
+        Self::wait_for_click_settle(&mut events).await;
+        self.sync_cookies_from_cdp().await;
+        let _ = self.refresh_live_snapshot().await;
+        self.reapply_hooks_if_host_changed().await;
+        // A submission the click triggered and the in-page guard blocked.
+        self.report_guard_violation().await?;
+        Ok(ClickAtResult {
+            ok: true,
+            url: self
+                .current_url
+                .as_ref()
+                .map(Url::to_string)
+                .unwrap_or_default(),
+            x,
+            y,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn metrics() -> PageMetrics {
+        PageMetrics {
+            w: 800.0,
+            h: 600.0,
+            dpr: 1.0,
+            sx: 0.0,
+            sy: 0.0,
+            dw: 800.0,
+            dh: 99_999.0,
+            href: String::new(),
+        }
+    }
+
+    #[test]
+    fn capture_params_per_format_and_full_page() {
+        let p = capture_params(&ScreenshotOptions::default(), &metrics());
+        assert_eq!(
+            p,
+            json!({ "format": "jpeg", "quality": 80, "fromSurface": true })
+        );
+        let p = capture_params(
+            &ScreenshotOptions {
+                format: ScreenshotFormat::Png,
+                quality: Some(5),
+                full_page: true,
+            },
+            &metrics(),
+        );
+        assert_eq!(p["format"], "png");
+        assert!(p.get("quality").is_none());
+        assert_eq!(p["captureBeyondViewport"], true);
+        assert_eq!(p["clip"]["width"], 800.0);
+        assert_eq!(p["clip"]["height"], MAX_CAPTURE_EDGE);
+        for (q, want) in [
+            (Some(-3), 1),
+            (Some(0), 1),
+            (Some(55), 55),
+            (Some(101), 100),
+        ] {
+            let o = ScreenshotOptions {
+                quality: q,
+                ..ScreenshotOptions::default()
+            };
+            assert_eq!(capture_params(&o, &metrics())["quality"], want);
+        }
+    }
+
+    #[test]
+    fn base64_decoded_len_matches_decoding() {
+        use base64::Engine;
+        for n in [0usize, 1, 2, 3, 4, 5, 1000, 2 * 1024 * 1024 + 1] {
+            let enc = base64::engine::general_purpose::STANDARD.encode(vec![7u8; n]);
+            assert_eq!(base64_decoded_len(&enc), n, "{n}");
+        }
+    }
 
     #[test]
     fn debug_impl_redacts_launcher_token() {

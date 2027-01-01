@@ -201,7 +201,7 @@ async fn end_to_end_challenge_handoff_cookie_import_and_profile_ua_persistence()
 
     let client = reqwest::Client::new();
 
-    // 1. Verify /mcp tools/list exposes all 11 tools including request_cookie_handoff & handoff_status
+    // 1. Verify /mcp tools/list exposes all 13 tools including request_cookie_handoff & handoff_status
     let tools_resp: Value = client
         .post(format!("{daemon}/mcp"))
         .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
@@ -217,7 +217,7 @@ async fn end_to_end_challenge_handoff_cookie_import_and_profile_ua_persistence()
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 11);
+    assert_eq!(names.len(), 13);
     assert!(names.contains(&"request_cookie_handoff"));
     assert!(names.contains(&"handoff_status"));
 
