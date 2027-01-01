@@ -1218,8 +1218,9 @@ mod tests {
             .summary()
             .contains("see the README section \"Chromium sandbox\""));
         tail.push(&"x".repeat(10_000));
-        let last = tail.summary().rsplit(" | ").next().unwrap().to_string();
-        assert_eq!(last.len(), StderrTail::MAX_LINE_CHARS);
+        let lines = tail.0.lock().unwrap();
+        assert_eq!(lines.len(), StderrTail::MAX_LINES);
+        assert_eq!(lines.back().unwrap().len(), StderrTail::MAX_LINE_CHARS);
     }
 
     #[cfg(unix)]
