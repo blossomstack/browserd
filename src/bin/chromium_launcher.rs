@@ -158,6 +158,8 @@ fn resolve_sandbox(probe: Result<(), String>, allow_no_sandbox: bool) -> Result<
 /// start: clone into new user/PID/network namespaces, then chroot inside them. Fails if
 /// seccomp blocks the clone (Docker's default profile), user namespaces are disabled, or
 /// the new namespace gets no capabilities (Ubuntu's AppArmor userns restriction).
+/// It does not write `uid_map`/`setgroups` as Chromium also does; if only that fails,
+/// Chromium aborts with "No usable sandbox!", which the stderr tail reports per session.
 #[cfg(target_os = "linux")]
 fn probe_userns_sandbox() -> Result<(), String> {
     let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET | libc::SIGCHLD;
