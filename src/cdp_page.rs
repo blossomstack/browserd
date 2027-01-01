@@ -139,8 +139,9 @@ pub const GUARD_KEY: &str = "__browserdGuard";
 /// - A capturing `submit` listener on `window` (the first listener on the path, and not
 ///   removable, since page JS has no reference to it) plus every shadow root created
 ///   with `attachShadow` (open or closed), and a wrapped `HTMLFormElement.prototype.
-///   submit`. In every realm the wrapper asks the guard of the form's own document, so
-///   calling another frame's `submit` on the form is checked too. So submissions
+///   submit`. In every frame of the page the wrapper asks the guard of the form's own
+///   document, so calling another frame's `submit` on the form is checked too (popups
+///   aren't; see below). So submissions
 ///   browserd doesn't start are checked as well: Enter-key implicit submission,
 ///   `requestSubmit(btn)` / `btn.click()` / `form.submit()` from page JS, and
 ///   auto-submit on the fill's own input events. A blocked submission is cancelled
@@ -171,6 +172,12 @@ pub const GUARD_KEY: &str = "__browserdGuard";
 /// `setHTMLUnsafe`), which never call `attachShadow`. The wrapped `submit` /
 /// `attachShadow` keep the native property attributes, but their source is visible
 /// via `Function.prototype.toString`, so a site can tell browserd's guard is present.
+///
+/// Known script-driven gaps (follow-up `#Random/57`, with running the guard in an
+/// isolated world): a same-origin popup from `window.open("")` is a new CDP target that
+/// never gets the guard, so its native `submit` called on the form is unchecked; and a
+/// filled field moved into a form inside a same-origin iframe is unchecked when that
+/// form is submitted (the iframe's guard has no record of the fill; seen on Chromium).
 ///
 /// Blocked submissions are counted per document: one followed by a navigation is not
 /// reported, and the count is read by whichever action comes next.
