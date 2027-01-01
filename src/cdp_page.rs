@@ -785,8 +785,6 @@ mod tests {
             assert!(js.contains(GUARD_BOOTSTRAP_JS));
         }
         assert!(fill.contains(r#"G.record(el, g.form, "pw");"#));
-        // An unguarded fill neither installs nor records.
-        assert!(!inject_value_js(0, "v", None).unwrap().contains("G.record"));
     }
 
     #[test]

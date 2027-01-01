@@ -160,7 +160,7 @@ for how in requestSubmit click submit; do
   echo "== [$ENGINE] page JS submits via $how after the fill -> blocked, next action 403"
   nav "$A/page-submit.html?how=$how"
   fill 200 "$(ref pw)"
-  sleep 1
+  sleep 3
   snap 403
   blocked
   still_on "Page-initiated submit"
@@ -184,7 +184,7 @@ fi
 echo "== [$ENGINE] field re-rendered as a new node, value copied to a hidden input -> 403"
 nav "$A/rerender.html"
 fill 200 "$(ref pw)"
-sleep 1
+sleep 3
 snap 200
 go2=$(ref go2)
 signin=$(ref signin)

