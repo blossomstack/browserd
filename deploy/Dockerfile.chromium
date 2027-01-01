@@ -26,6 +26,9 @@ RUN apt-get update \
 
 COPY --from=builder /src/target/release/browserd-chromium-launcher /usr/local/bin/browserd-chromium-launcher
 
+# Chromium runs non-root with its user-namespace renderer sandbox; the launcher refuses
+# to start as root or without the sandbox. Run with deploy/seccomp-chromium.json
+# (README "Chromium sandbox").
 USER browserd
 WORKDIR /home/browserd
 EXPOSE 9223
@@ -33,7 +36,6 @@ EXPOSE 9223
 ENV LAUNCHER_BIND=0.0.0.0:9223
 ENV LAUNCHER_MAX_SESSIONS=2
 ENV LAUNCHER_IDLE_TIMEOUT_SECS=300
-ENV LAUNCHER_NO_SANDBOX=true
 ENV LAUNCHER_TEMP_DIR=/tmp/chromium
 ENV CHROMIUM_BIN=/usr/bin/chromium
 ENV XVFB_BIN=/usr/bin/Xvfb

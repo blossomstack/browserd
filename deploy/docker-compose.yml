@@ -33,6 +33,16 @@ services:
     # so nothing survives a crash/restart on disk. Counts toward mem_limit.
     tmpfs:
       - /tmp:mode=1777,size=256m
+    # Chromium's renderer sandbox needs unprivileged user namespaces, which Docker's
+    # default seccomp profile blocks. seccomp-chromium.json is that default profile plus
+    # clone/unshare of user+PID+net namespaces (and chroot) only: no SYS_ADMIN, no
+    # privileged mode, no capabilities at all. Without it the launcher refuses to start.
+    # The path is relative to this file (use an absolute path with old Compose versions).
+    security_opt:
+      - seccomp=./seccomp-chromium.json
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     # Strictly internal to the Docker bridge network — NEVER exposed to LAN
     expose:
       - "9223"
