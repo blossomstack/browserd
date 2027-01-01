@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,9 +78,11 @@ struct Cli {
     #[arg(long, env = "LAUNCHER_TOKEN")]
     token: Option<String>,
 
-    /// Pass --no-sandbox to Chromium (required in unprivileged Docker containers without SYS_ADMIN)
-    #[arg(long, env = "LAUNCHER_NO_SANDBOX", default_value_t = true, action = clap::ArgAction::Set)]
-    no_sandbox: bool,
+    /// If Chromium's renderer sandbox is unavailable (startup probe fails), run Chromium with
+    /// --no-sandbox instead of refusing to start (NOT recommended: a renderer exploit then
+    /// owns the whole sidecar, including other sessions' cookies)
+    #[arg(long, env = "LAUNCHER_ALLOW_NO_SANDBOX", default_value_t = false, action = clap::ArgAction::Set)]
+    allow_no_sandbox: bool,
 
     /// Startup wait timeout in milliseconds for Chromium CDP readiness
     #[arg(long, env = "LAUNCHER_STARTUP_TIMEOUT_MS", default_value_t = 15000)]
@@ -113,6 +115,115 @@ fn check_bind_auth(bind: &str, has_token: bool, allow_unauthenticated: bool) -> 
              (set LAUNCHER_TOKEN, or LAUNCHER_ALLOW_UNAUTHENTICATED=true to override)"
         ))
     }
+}
+
+/// How to run the sidecar so Chromium's sandbox works; appended to probe failures.
+const SANDBOX_HINT: &str = "Run the sidecar as a non-root user with \
+    `--security-opt seccomp=deploy/seccomp-chromium.json` (Docker's default profile blocks \
+    user namespaces); see the README section \"Chromium sandbox\". To run Chromium with \
+    --no-sandbox instead (NOT recommended), set LAUNCHER_ALLOW_NO_SANDBOX=true";
+
+/// Chromium must never run as root: as root it refuses to start sandboxed, and a
+/// compromised renderer would be root in the container.
+fn check_not_root(euid: u32) -> Result<(), String> {
+    if euid == 0 {
+        Err(
+            "refusing to run Chromium as root; run the sidecar as a non-root user \
+             (the image's default USER browserd)"
+                .to_string(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// Decide whether Chromium runs sandboxed from the startup probe result: sandboxed if it
+/// works, fail closed if not, unless running without it was explicitly allowed.
+fn resolve_sandbox(probe: Result<(), String>, allow_no_sandbox: bool) -> Result<bool, String> {
+    match probe {
+        Ok(()) => Ok(true),
+        Err(e) if allow_no_sandbox => {
+            tracing::warn!(
+                "Chromium sandbox unavailable ({e}); LAUNCHER_ALLOW_NO_SANDBOX=true, so \
+                 Chromium runs with --no-sandbox: a renderer exploit would control the \
+                 whole sidecar"
+            );
+            Ok(false)
+        }
+        Err(e) => Err(format!("Chromium sandbox unavailable: {e}. {SANDBOX_HINT}")),
+    }
+}
+
+/// Check that this process can do what Chromium's namespace sandbox does at zygote
+/// start: clone into new user/PID/network namespaces, then chroot inside them. Fails if
+/// seccomp blocks the clone (Docker's default profile), user namespaces are disabled, or
+/// the new namespace gets no capabilities (Ubuntu's AppArmor userns restriction).
+#[cfg(target_os = "linux")]
+fn probe_userns_sandbox() -> Result<(), String> {
+    let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET | libc::SIGCHLD;
+    // SAFETY: a fork-like raw clone (no CLONE_VM, NULL stack: the child runs on a
+    // copy-on-write copy of this stack). The child only calls the async-signal-safe
+    // chroot(2) and _exit(2), never returns, allocates or touches locks.
+    let pid = unsafe {
+        // s390 swaps clone's first two arguments.
+        #[cfg(target_arch = "s390x")]
+        {
+            libc::syscall(libc::SYS_clone, 0, flags as libc::c_ulong, 0, 0, 0)
+        }
+        #[cfg(not(target_arch = "s390x"))]
+        {
+            libc::syscall(libc::SYS_clone, flags as libc::c_ulong, 0, 0, 0, 0)
+        }
+    };
+    if pid < 0 {
+        return Err(format!(
+            "cannot create a user namespace: clone(CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET) \
+             failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if pid == 0 {
+        // Child, inside the new namespaces.
+        unsafe {
+            let code = if libc::chroot(c"/".as_ptr()) == 0 {
+                0
+            } else {
+                std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(255)
+                    .clamp(1, 255)
+            };
+            libc::_exit(code);
+        }
+    }
+    let mut status = 0;
+    // SAFETY: waiting for the child cloned above.
+    let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::__WALL) };
+    if waited < 0 {
+        return Err(format!(
+            "sandbox probe: waitpid failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        return Ok(());
+    }
+    let cause = if libc::WIFEXITED(status) {
+        std::io::Error::from_raw_os_error(libc::WEXITSTATUS(status)).to_string()
+    } else {
+        format!("probe terminated, wait status {status}")
+    };
+    Err(format!(
+        "a user namespace was created but has no privileges inside it (chroot failed: \
+         {cause}); on Ubuntu 23.10+ this is kernel.apparmor_restrict_unprivileged_userns=1 \
+         confining an unconfined process"
+    ))
+}
+
+/// Chromium on other platforms uses its own, OS-provided sandbox.
+#[cfg(not(target_os = "linux"))]
+fn probe_userns_sandbox() -> Result<(), String> {
+    Ok(())
 }
 
 /// Owns a child spawned as its own process-group leader. Dropping it SIGKILLs the
@@ -225,6 +336,54 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Last lines Chromium wrote to stderr, kept (in memory only) to explain an early exit
+/// such as "No usable sandbox!". The pipe is drained for the whole session so Chromium
+/// never blocks on a full pipe.
+#[derive(Clone, Default)]
+struct StderrTail(Arc<std::sync::Mutex<VecDeque<String>>>);
+
+impl StderrTail {
+    const MAX_LINES: usize = 10;
+    const MAX_LINE_CHARS: usize = 400;
+
+    fn push(&self, line: &str) {
+        let line: String = line.chars().take(Self::MAX_LINE_CHARS).collect();
+        let mut lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if lines.len() == Self::MAX_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+    }
+
+    fn drain(&self, stderr: tokio::process::ChildStderr) -> tokio::task::JoinHandle<()> {
+        let tail = self.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tail.push(&line);
+            }
+        })
+    }
+
+    fn summary(&self) -> String {
+        let lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if lines.is_empty() {
+            return "no output on stderr".to_string();
+        }
+        let joined = lines
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if joined.contains("No usable sandbox") {
+            format!("{joined} (the Chromium sandbox could not start; see the README section \"Chromium sandbox\")")
+        } else {
+            joined
+        }
+    }
+}
+
 struct ManagedChromiumSession {
     id: String,
     display: u32,
@@ -272,7 +431,9 @@ struct LauncherState {
     default_viewport_height: u32,
     default_user_agent: Option<String>,
     token: Option<String>,
-    no_sandbox: bool,
+    /// Chromium runs with its renderer sandbox (false only after a failed startup probe
+    /// with LAUNCHER_ALLOW_NO_SANDBOX=true).
+    sandbox: bool,
     startup_timeout_ms: u64,
     temp_dir: PathBuf,
     /// Root holding X11 lock files and the `.X11-unix` socket dir (always `/tmp` for Xvfb;
@@ -310,7 +471,7 @@ impl LauncherState {
             default_viewport_height: cli.viewport_height,
             default_user_agent,
             token,
-            no_sandbox: cli.no_sandbox,
+            sandbox: true,
             startup_timeout_ms: cli.startup_timeout_ms,
             temp_dir,
             x_tmp_dir: PathBuf::from("/tmp"),
@@ -427,6 +588,7 @@ async fn health_handler(State(state): State<LauncherState>) -> Response {
             "service": "browserd-chromium-launcher",
             "active_sessions": active,
             "max_sessions": state.max_sessions,
+            "sandbox": state.sandbox,
         })),
     )
         .into_response()
@@ -813,7 +975,7 @@ async fn spawn_xvfb_and_chromium(
             user_data_dir.path().display()
         ));
 
-    if state.no_sandbox {
+    if !state.sandbox {
         chrome_cmd.arg("--no-sandbox");
     }
     if let Some(ref ua) = p.user_agent {
@@ -823,22 +985,27 @@ async fn spawn_xvfb_and_chromium(
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     chrome_cmd.process_group(0);
 
-    let mut chromium = ProcessGroupGuard::new(
-        chrome_cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn Chromium ('{}'): {e}", state.chromium_bin))?,
-    );
+    let mut child = chrome_cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn Chromium ('{}'): {e}", state.chromium_bin))?;
+    let stderr_tail = StderrTail::default();
+    let mut stderr_reader = child.stderr.take().map(|e| stderr_tail.drain(e));
+    let mut chromium = ProcessGroupGuard::new(child);
 
     // Poll DevToolsActivePort until the CDP server is listening. On any early return
     // the guards SIGKILL both process groups and remove the user-data-dir.
     let deadline = Instant::now() + Duration::from_millis(state.startup_timeout_ms);
     let upstream_ws_url = loop {
         if chromium.has_exited() {
-            return Err("Chromium exited early".to_string());
+            // Let the reader catch the last lines (e.g. "No usable sandbox!").
+            if let Some(reader) = stderr_reader.as_mut() {
+                let _ = tokio::time::timeout(Duration::from_millis(500), reader).await;
+            }
+            return Err(format!("Chromium exited early: {}", stderr_tail.summary()));
         }
         if let Some(ws) = read_devtools_active_port(user_data_dir.path()) {
             break ws;
@@ -890,8 +1057,18 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let state = LauncherState::from_cli(&cli);
+    let mut state = LauncherState::from_cli(&cli);
     check_bind_auth(&cli.bind, state.token.is_some(), cli.allow_unauthenticated)
+        .map_err(anyhow::Error::msg)?;
+    #[cfg(unix)]
+    check_not_root(unsafe { libc::geteuid() }).map_err(anyhow::Error::msg)?;
+    if std::env::var_os("LAUNCHER_NO_SANDBOX").is_some() {
+        tracing::warn!(
+            "LAUNCHER_NO_SANDBOX is no longer supported and is ignored: the sandbox is always \
+             on; see LAUNCHER_ALLOW_NO_SANDBOX"
+        );
+    }
+    state.sandbox = resolve_sandbox(probe_userns_sandbox(), cli.allow_no_sandbox)
         .map_err(anyhow::Error::msg)?;
     if state.token.is_none() {
         tracing::warn!("LAUNCHER_TOKEN is unset: /sessions and /cdp/* are unauthenticated");
@@ -923,6 +1100,7 @@ async fn main() -> anyhow::Result<()> {
         max_sessions = cli.max_sessions,
         idle_timeout_secs = cli.idle_timeout_secs,
         auth_enabled = state.token.is_some(),
+        sandbox = state.sandbox,
         "browserd-chromium-launcher listening (0 Chromium/Xvfb running at idle)"
     );
 
@@ -978,7 +1156,7 @@ mod tests {
             viewport_height: 900,
             user_agent: None,
             token: token.map(str::to_string),
-            no_sandbox: true,
+            allow_no_sandbox: false,
             startup_timeout_ms: 1000,
             temp_dir: None,
             allow_unauthenticated: false,
@@ -1006,6 +1184,76 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert_eq!(body["active_sessions"], 0);
         assert_eq!(body["max_sessions"], 2);
+        assert_eq!(body["sandbox"], true);
+    }
+
+    #[test]
+    fn sandbox_fails_closed_unless_explicitly_allowed() {
+        assert_eq!(resolve_sandbox(Ok(()), false), Ok(true));
+        assert_eq!(resolve_sandbox(Ok(()), true), Ok(true));
+        let err = resolve_sandbox(Err("clone failed: EPERM".into()), false).unwrap_err();
+        assert!(err.contains("Chromium sandbox unavailable: clone failed: EPERM"));
+        assert!(err.contains("seccomp-chromium.json"));
+        assert!(err.contains("LAUNCHER_ALLOW_NO_SANDBOX=true"));
+        assert_eq!(resolve_sandbox(Err("x".into()), true), Ok(false));
+    }
+
+    #[test]
+    fn refuses_to_run_chromium_as_root() {
+        assert!(check_not_root(0).is_err());
+        assert!(check_not_root(10001).is_ok());
+    }
+
+    #[test]
+    fn stderr_tail_keeps_last_lines_and_flags_sandbox_failures() {
+        let tail = StderrTail::default();
+        assert_eq!(tail.summary(), "no output on stderr");
+        for i in 0..15 {
+            tail.push(&format!("line {i}"));
+        }
+        let s = tail.summary();
+        assert!(s.starts_with("line 5 | ") && s.ends_with("line 14"), "{s}");
+        tail.push("ERROR:zygote_host_impl_linux.cc(130)] No usable sandbox! ...");
+        assert!(tail
+            .summary()
+            .contains("see the README section \"Chromium sandbox\""));
+        tail.push(&"x".repeat(10_000));
+        let last = tail.summary().rsplit(" | ").next().unwrap().to_string();
+        assert_eq!(last.len(), StderrTail::MAX_LINE_CHARS);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chromium_sandbox_failure_is_reported_to_the_client() {
+        let f = fake_browser(false, 5000);
+        std::fs::write(
+            &f.state.chromium_bin,
+            "#!/bin/sh
+echo 'ERROR:zygote_host_impl_linux.cc] No usable sandbox!' >&2
+exit 1
+",
+        )
+        .unwrap();
+        let app = build_router(f.state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let err = body["error"].as_str().unwrap();
+        assert!(err.starts_with("Chromium exited early: "), "{err}");
+        assert!(err.contains("No usable sandbox!"), "{err}");
+        assert!(err.contains("Chromium sandbox"), "{err}");
     }
 
     #[tokio::test]

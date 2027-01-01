@@ -62,21 +62,50 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Seccomp profile matches its generator
+        run: deploy/seccomp-chromium.sh | diff -u deploy/seccomp-chromium.json -
+      - name: Host user-namespace settings (same Ubuntu 24.04 defaults as the homelab host)
+        run: sysctl kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces || true
       - run: docker build -f deploy/Dockerfile.chromium -t browserd-chromium:ci .
       - name: Refuses to start unauthenticated on a non-loopback bind
         run: |
           if docker run --rm browserd-chromium:ci; then
             echo "launcher started without LAUNCHER_TOKEN"; exit 1
           fi
-      - name: Starts idle and answers /health
+      - name: Fails closed without the sandbox profile, unless explicitly allowed
         run: |
-          # Same tmpfs /tmp as deploy/docker-compose.yml
+          set -euo pipefail
+          # Docker's default seccomp profile blocks user namespaces -> no sandbox -> refuse.
+          if docker run --rm -e LAUNCHER_TOKEN=ci browserd-chromium:ci > out.log 2>&1; then
+            cat out.log; echo "launcher started without a usable sandbox"; exit 1
+          fi
+          cat out.log
+          grep -q "Chromium sandbox unavailable" out.log
+          # Chromium must never run as root.
+          if docker run --rm -u 0 -e LAUNCHER_TOKEN=ci browserd-chromium:ci > out.log 2>&1; then
+            cat out.log; echo "launcher started as root"; exit 1
+          fi
+          grep -q "refusing to run Chromium as root" out.log
+          # Explicit opt-out: starts, warns, and reports it.
+          docker run -d --name bwd-nosandbox -p 9224:9223 \
+            -e LAUNCHER_TOKEN=ci -e LAUNCHER_ALLOW_NO_SANDBOX=true browserd-chromium:ci
+          for _ in $(seq 1 30); do curl -sf http://localhost:9224/health >/dev/null && break; sleep 1; done
+          curl -sf http://localhost:9224/health | jq -e '.sandbox == false'
+          docker logs bwd-nosandbox 2>&1 | grep -q "runs with --no-sandbox"
+          docker rm -f bwd-nosandbox
+      - name: Starts idle with the sandbox and answers /health
+        run: |
+          # Same tmpfs /tmp and sandbox settings as deploy/docker-compose.yml
           docker run -d --name bwd-chromium --init --shm-size=1g -p 9223:9223 \
             --tmpfs /tmp:mode=1777,size=256m \
+            --security-opt seccomp=deploy/seccomp-chromium.json \
+            --security-opt no-new-privileges --cap-drop ALL \
             -e LAUNCHER_TOKEN=ci browserd-chromium:ci
-          for _ in $(seq 1 30); do curl -sf http://localhost:9223/health && exit 0; sleep 1; done
+          for _ in $(seq 1 30); do
+            curl -sf http://localhost:9223/health | jq -e '.sandbox == true' && exit 0; sleep 1
+          done
           docker logs bwd-chromium; exit 1
-      - name: Spawns headed Chromium + Xvfb on demand and tears it down
+      - name: Spawns sandboxed headed Chromium + Xvfb on demand and tears it down
         run: |
           set -euo pipefail
           auth=(-H "Authorization: Bearer ci")
@@ -85,6 +114,24 @@ jobs:
             -X POST http://localhost:9223/sessions | jq -r .id) || { docker logs bwd-chromium; exit 1; }
           docker exec bwd-chromium pgrep -x Xvfb
           docker exec bwd-chromium pgrep -x chromium
+          # Every renderer must be sandboxed: in its own user + PID namespaces (a nested
+          # NSpid and a uid_map other than the container's) and under seccomp-bpf.
+          docker exec bwd-chromium sh -ec '
+            test "$(id -u)" != 0
+            for _ in $(seq 1 50); do
+              pids=$(pgrep -f "^[^ ]*chromium .*--type=renderer" || true)
+              [ -n "$pids" ] && break; sleep 0.2
+            done
+            test -n "$pids" || { echo "no renderer process"; exit 1; }
+            for p in $pids; do
+              s=/proc/$p/status
+              grep -E "^(Uid|NSpid|Seccomp|NoNewPrivs):" $s | sed "s/^/renderer $p: /"
+              grep -q "^Seccomp:[[:space:]]*2$" $s || { echo "renderer $p: no seccomp-bpf"; exit 1; }
+              test "$(awk "/^NSpid:/ {print NF}" $s)" -ge 3 || { echo "renderer $p: not in a PID namespace"; exit 1; }
+              test "$(cat /proc/$p/uid_map)" != "$(cat /proc/self/uid_map)" || { echo "renderer $p: not in a user namespace"; exit 1; }
+            done
+            if pgrep -f "^[^ ]*chromium .*--no-sandbox"; then echo "chromium ran with --no-sandbox"; exit 1; fi
+          '
           curl -sf "${auth[@]}" http://localhost:9223/sessions | jq -e --arg id "$id" '.ids == [$id]'
           curl -sf "${auth[@]}" -X DELETE "http://localhost:9223/sessions/$id"
           sleep 1

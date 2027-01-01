@@ -55,8 +55,11 @@ headers = { "X-E2E-Domain" = "$HDR_VALUE" }
 TOML
 engine_env=()
 if [ "$ENGINE" = chromium ]; then
+  # Same sandbox settings as deploy/docker-compose.yml
   docker run -d --name bwd-chromium --network "$NET" --init --shm-size=1g \
-    --tmpfs /tmp:mode=1777,size=256m -e LAUNCHER_TOKEN=e2e browserd-chromium:ci >/dev/null
+    --tmpfs /tmp:mode=1777,size=256m -e LAUNCHER_TOKEN=e2e \
+    --security-opt "seccomp=$here/../../deploy/seccomp-chromium.json" \
+    --security-opt no-new-privileges --cap-drop ALL browserd-chromium:ci >/dev/null
   engine_env=(-e BROWSERD_CHROMIUM_URL=http://bwd-chromium:9223 -e BROWSERD_CHROMIUM_TOKEN=e2e)
 else
   docker run -d --name lightpanda --network "$NET" "$LIGHTPANDA_IMAGE" \
@@ -66,6 +69,10 @@ docker run -d --name bwd --network "$NET" -p 8420:8420 \
   -e BROWSERD_ADMIN_TOKEN=e2e -e BROWSERD_VAULT_PASSPHRASE=e2e "${engine_env[@]}" \
   -v "$cfg:/etc/browserd/config.toml:ro" browserd:ci >/dev/null
 for _ in $(seq 1 30); do curl -sf http://localhost:8420/health >/dev/null && break; sleep 1; done
+if [ "$ENGINE" = chromium ]; then
+  docker exec bwd-chromium curl -sf http://127.0.0.1:9223/health | jq -e '.sandbox == true' >/dev/null ||
+    { echo "FAIL: Chromium sidecar is not running with the sandbox"; exit 1; }
+fi
 
 # req METHOD PATH [JSON] -> prints HTTP status, body in $body
 req() {
