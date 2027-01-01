@@ -47,6 +47,9 @@ struct MockCdpState {
     /// Target origin of a submission the in-page guard blocked (page-initiated), returned
     /// once by the next `GUARD_VIOLATION_JS` poll.
     blocked_submission: Option<String>,
+    /// Emulates an auto-submit on the fill's input events that the guard blocks: the
+    /// next fill moves this into `blocked_submission`.
+    block_on_fill: Option<String>,
     cdp_eval_calls_with_secret: usize,
 }
 
@@ -227,6 +230,9 @@ async fn handle_cdp_socket(socket: WebSocket, state: Arc<Mutex<MockCdpState>>) {
                         // Extract index `els[N]` and value from `desc.set.call(el, "<val>")`
                         if let Some((idx, val)) = parse_injected_fill(expr) {
                             st.filled.insert(idx, val);
+                        }
+                        if let Some(o) = st.block_on_fill.take() {
+                            st.blocked_submission = Some(o);
                         }
                         json!({ "result": { "type": "string", "value": "OK" } })
                     } else if expr.contains("el.click()") || expr.contains("requestSubmit") {
@@ -1218,7 +1224,7 @@ async fn lightpanda_guard_installed_first_and_page_initiated_blocks_reported() {
     );
 
     // The fill's own input events auto-submit to another origin; the page blocked it.
-    cdp_state.lock().await.blocked_submission = Some("https://evil.attacker.test".into());
+    cdp_state.lock().await.block_on_fill = Some("https://evil.attacker.test".into());
     let resp = client
         .post(format!("{daemon}/sessions/{sid}/fill_secret"))
         .json(&json!({ "ref": "@2", "secret_handle": "spa_pass" }))
