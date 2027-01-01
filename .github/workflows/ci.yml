@@ -86,3 +86,21 @@ jobs:
           curl -sf http://localhost:9223/health | jq -e '.active_sessions == 0'
           test -z "$(docker exec bwd-chromium ls /tmp/chromium)" || { echo "user-data-dir left behind"; exit 1; }
 
+
+  chromium-e2e:
+    # Runs the real in-page guard JS (cdp_page.rs) against headed Chromium; the cargo
+    # tests only exercise an emulation of it in the CDP mocks.
+    name: Secret guards + header scoping vs real Chromium
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build browserd + launcher images
+        run: |
+          docker build -q -f deploy/Dockerfile -t browserd:ci . &
+          docker build -q -f deploy/Dockerfile.chromium -t browserd-chromium:ci . &
+          wait -n && wait -n
+      - run: tests/e2e/chromium_guards.sh
+      - name: Container logs
+        if: failure()
+        run: |
+          for c in bwd bwd-chromium fixture; do echo "--- $c"; docker logs "$c" 2>&1 | tail -100; done

@@ -1,0 +1,7 @@
+<!doctype html>
+<html><head><title>Type swap</title></head><body>
+<form action="/login" method="POST"><input type="password" name="pw"></form>
+<script>
+  setTimeout(() => { document.querySelector("[name=pw]").type = "text"; }, 2000);
+</script>
+</body></html>

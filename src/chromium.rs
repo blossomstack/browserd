@@ -10,9 +10,9 @@ use url::Url;
 use crate::backend::{BrowserBackend, CookieInfo};
 use crate::cdp::CdpClient;
 use crate::cdp_page::{
-    check_inject_result, default_extra_headers_params, inject_value_js, parse_ref_index,
-    resource_types_to_blocked_patterns, start_domain_header_interceptor, SecretFillGuard,
-    INTERACTIVE_SELECTOR,
+    check_action_result, check_inject_result, click_js, default_extra_headers_params,
+    inject_value_js, parse_ref_index, resource_types_to_blocked_patterns,
+    start_domain_header_interceptor, submit_js, SecretFillGuard, INTERACTIVE_SELECTOR,
 };
 use crate::config::{ChromiumConfig, Config, EffectiveDomainProfile};
 use crate::distiller::{distill_html, DomSnapshot};
@@ -944,21 +944,8 @@ impl BrowserBackend for ChromiumBackend {
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
-        let js = format!(
-            r#"(function() {{
-                const els = document.querySelectorAll({selector:?});
-                const el = els[{idx}];
-                if (!el) return "NOT_FOUND";
-                el.click();
-                return "OK";
-            }})()"#,
-            selector = INTERACTIVE_SELECTOR,
-            idx = idx
-        );
-        let res = self.eval_string(&js).await?;
-        if res == "NOT_FOUND" {
-            return Err(BrowserError::ElementNotFound(ref_id.to_string()));
-        }
+        let res = self.eval_string(&click_js(idx)).await?;
+        check_action_result(Some(ref_id), &res)?;
 
         Self::wait_for_load_event(&mut events, 2_000).await;
         self.sync_cookies_from_cdp().await;
@@ -1040,47 +1027,9 @@ impl BrowserBackend for ChromiumBackend {
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
-        let js = match ref_id {
-            Some(r) => {
-                let idx = parse_ref_index(r)?;
-                format!(
-                    r#"(function() {{
-                        const els = document.querySelectorAll({selector:?});
-                        const el = els[{idx}];
-                        if (!el) return "NOT_FOUND";
-                        const form = el.form || el.closest("form");
-                        if (!form) return "NO_FORM";
-                        if (form.requestSubmit) form.requestSubmit(); else form.submit();
-                        return "OK";
-                    }})()"#,
-                    selector = INTERACTIVE_SELECTOR,
-                    idx = idx
-                )
-            }
-            None => r#"(function() {
-                const form = document.forms[0];
-                if (!form) return "NO_FORM";
-                if (form.requestSubmit) form.requestSubmit(); else form.submit();
-                return "OK";
-            })()"#
-                .to_string(),
-        };
-
-        let res = self.eval_string(&js).await?;
-        match res.as_str() {
-            "NOT_FOUND" => {
-                return Err(BrowserError::ElementNotFound(
-                    ref_id.unwrap_or("<none>").to_string(),
-                ))
-            }
-            "NO_FORM" => {
-                return Err(BrowserError::InvalidAction {
-                    ref_id: ref_id.unwrap_or("<none>").to_string(),
-                    reason: "no form found to submit".to_string(),
-                })
-            }
-            _ => {}
-        }
+        let idx = ref_id.map(parse_ref_index).transpose()?;
+        let res = self.eval_string(&submit_js(idx)).await?;
+        check_action_result(ref_id, &res)?;
 
         Self::wait_for_load_event(&mut events, 3_000).await;
         self.sync_cookies_from_cdp().await;

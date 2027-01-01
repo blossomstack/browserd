@@ -79,6 +79,13 @@ block_resource_types = ["image", "font", "media"]
 [defaults.extra_headers]
 Accept-Language = "en-US,en;q=0.9"
 
+# Per-domain `headers` (or `extra_headers`) are added only to requests whose host
+# matches the domain key, never to other hosts or third-party subresources. They are
+# host-scoped, not page-scoped: a cross-site request *to* that host made by another
+# page also carries them, so treat them like an ambient credential (cookie-equivalent).
+# [domains."api.example.com"]
+# headers = { "X-Api-Key" = "..." }
+
 [domains."github.com"]
 engine = "http"
 timeout_ms = 20000
