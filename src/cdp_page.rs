@@ -44,6 +44,11 @@ pub fn resource_types_to_blocked_patterns(types: &[String]) -> Vec<String> {
     patterns.into_iter().map(str::to_string).collect()
 }
 
+/// `<input type>`s that never take typed text, so never a secret.
+const NON_TEXT_INPUT_TYPES: [&str; 8] = [
+    "hidden", "submit", "button", "image", "reset", "checkbox", "radio", "file",
+];
+
 /// What a secret fill was authorised against, taken from the agent's snapshot. The same
 /// values are re-verified against the live document when the value is set.
 pub struct SecretFillGuard {
@@ -71,13 +76,14 @@ impl SecretFillGuard {
                 .unwrap_or("text")
                 .to_ascii_lowercase(),
             ElementKind::Textarea => "textarea".to_string(),
-            kind => {
-                return Err(BrowserError::InvalidAction {
-                    ref_id: ref_id.to_string(),
-                    reason: format!("element kind {kind:?} cannot receive a secret"),
-                })
-            }
+            _ => String::new(),
         };
+        if element_type.is_empty() || NON_TEXT_INPUT_TYPES.contains(&element_type.as_str()) {
+            return Err(BrowserError::InvalidAction {
+                ref_id: ref_id.to_string(),
+                reason: format!("element kind {:?} cannot receive a secret", el.kind),
+            });
+        }
 
         let page_origin = canonical_origin(current_url)?;
         let form_origin = match el.form_index {
@@ -137,7 +143,7 @@ pub fn inject_value_js(idx: usize, value: &str, guard: Option<&SecretFillGuard>)
                         : tag.toLowerCase();
                     if (t !== g.type) return "TYPE_MISMATCH";
                     if (tag !== "INPUT" && tag !== "TEXTAREA") return "NOT_FILLABLE";
-                    if (tag === "INPUT" && ["hidden","submit","button","image","reset","checkbox","radio","file"].includes(t)) return "NOT_FILLABLE";
+                    if (tag === "INPUT" && {non_text:?}.includes(t)) return "NOT_FILLABLE";
                     const f = el.form || el.closest("form");
                     if (f) {{
                         let a;
@@ -162,6 +168,7 @@ pub fn inject_value_js(idx: usize, value: &str, guard: Option<&SecretFillGuard>)
                 return "OK";
             }})()"#,
         selector = INTERACTIVE_SELECTOR,
+        non_text = NON_TEXT_INPUT_TYPES,
     ))
 }
 
@@ -334,7 +341,7 @@ mod tests {
         let snap = snapshot(
             &url,
             r#"<form action="https://auth.site.test/do"><input type="PASSWORD"><input></form>
-               <textarea></textarea><select><option>a</option></select>"#,
+               <textarea></textarea><select><option>a</option></select><input type="checkbox">"#,
         );
         let g = SecretFillGuard::from_snapshot(&url, &snap, "@1").unwrap();
         assert_eq!(g.page_origin, "https://site.test");
@@ -346,6 +353,10 @@ mod tests {
         assert_eq!((g.form_origin, g.element_type.as_str()), (None, "textarea"));
         assert!(matches!(
             SecretFillGuard::from_snapshot(&url, &snap, "@4"),
+            Err(BrowserError::InvalidAction { .. })
+        ));
+        assert!(matches!(
+            SecretFillGuard::from_snapshot(&url, &snap, "@5"),
             Err(BrowserError::InvalidAction { .. })
         ));
         assert!(matches!(
@@ -363,6 +374,7 @@ mod tests {
         assert!(js.contains(
             r#"const g = {"form":"https://site.test","page":"https://site.test","type":"password"};"#
         ));
+        assert!(js.contains(r#"["hidden", "submit", "button", "image", "reset", "checkbox", "radio", "file"].includes(t)"#));
         assert!(inject_value_js(0, "v", None)
             .unwrap()
             .contains("const g = null;"));
