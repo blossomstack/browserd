@@ -136,9 +136,14 @@ pub const GUARD_KEY: &str = "__browserdGuard";
 /// prototype, so patching those prototypes later doesn't switch it off.
 ///
 /// - `record(el, origin, value)`: called by a guarded fill before the value is set.
-/// - `filled()` / `holdsSecret(el)`: the elements filled with a secret, and whether an
-///   element was filled with one or holds a filled value (e.g. a re-rendered copy); used
-///   to mask them out of screenshots ([`screenshot_mask_js`]).
+/// - `filled()` / `holdsSecret(el)` / `textHoldsSecret(text)` / `roots()`: the elements
+///   filled with a secret; whether an element was filled with one or holds a filled
+///   value (e.g. a re-rendered copy); whether text equals a filled value (or contains one
+///   of 8+ characters); and every shadow root (open or closed) created in the document.
+///   Used to mask secrets out of screenshots ([`screenshot_mask_js`]); `stash` /
+///   `stashed` keep the active mask between the mask, verify and unmask evaluations.
+///   Page script can call these too (including reaching closed shadow roots), which is
+///   within the trust model: script on an approved origin is trusted.
 /// - A capturing `submit` listener on `window` (the first listener on the path, and not
 ///   removable, since page JS has no reference to it) plus every shadow root created
 ///   with `attachShadow` (open or closed), and a wrapped `HTMLFormElement.prototype.
@@ -217,8 +222,8 @@ pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
         if (g) add(formGets, { __proto__: null, p: proto(formOwners[i]), g: g });
     }
     const wm = new WeakMap(), wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set;
-    const recs = list(), filledEls = list();
-    let blocked = 0;
+    const recs = list(), filledEls = list(), shadowRoots = list();
+    let blocked = 0, stashed = null;
     const attr = (x, n) => apply(getAttr, x, [n]);
     const lower = (s) => apply(strLower, apply(strTrim, Str(s), []), []);
     const tagOf = (x) => { try { return apply(strUpper, Str(apply(tagGet, x, [])), []); } catch (e) { return ""; } };
@@ -312,6 +317,7 @@ pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
         attachShadow() {
             const root = apply(nativeAttachShadow, this, arguments);
             apply(addEL, root, ["submit", onSubmit, true]);
+            add(shadowRoots, root);
             return root;
         },
     };
@@ -341,6 +347,18 @@ pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
         fillCheck: fillCheck,
         record: (el, o, v) => { apply(wmSet, wm, [el, o]); add(filledEls, el); add(recs, { __proto__: null, o: Str(o), v: Str(v) }); },
         filled: () => { const out = list(); for (let i = 0; i < filledEls.length; i++) add(out, filledEls[i]); return out; },
+        roots: () => { const out = list(); for (let i = 0; i < shadowRoots.length; i++) add(out, shadowRoots[i]); return out; },
+        textHoldsSecret: (t) => {
+            if (typeof t !== "string" || t === "") return false;
+            const v = apply(strTrim, t, []);
+            for (let j = 0; j < recs.length; j++) {
+                const r = recs[j];
+                if (v === r.v || (r.v.length >= 8 && apply(strIndexOf, t, [r.v]) !== -1)) return true;
+            }
+            return false;
+        },
+        stash: (v) => { stashed = v; },
+        stashed: () => stashed,
         holdsSecret: (x) => {
             if (apply(wmGet, wm, [x]) !== undefined) return true;
             const v = valueOf(x);
@@ -490,118 +508,252 @@ pub fn submit_js(idx: Option<usize>) -> String {
     )
 }
 
-/// `window` property holding the inline styles [`screenshot_mask_js`] replaced, so
-/// [`SCREENSHOT_UNMASK_JS`] can restore them.
+/// Marker of the mask JS (kept for tooling that recognises it, e.g. the CDP mocks).
 pub const MASK_KEY: &str = "__browserdMask";
 
-/// JS that hides every secret-bearing field before `Page.captureScreenshot`: every
-/// password input (by attribute or live `type`), every element the in-page guard saw a
-/// `fill_secret` go into (even if page JS has since turned it into `type="text"`),
-/// every input / textarea holding a filled secret value (re-rendered copies), and the
-/// fields at `secret_idxs` (the refs browserd tracks as secret-filled). Covers the main
-/// document, open shadow roots and same-origin frames. Cross-origin frames are not
-/// reachable (browserd never fills secrets into them).
+/// Largest number of device pixels a screenshot may cover. `full_page` captures of
+/// bigger pages are scaled down to fit (see `image_scale`), so a reply stays well below
+/// the CDP message limit (`cdp::CDP_MAX_MESSAGE_BYTES`).
+pub const MAX_CAPTURE_PIXELS: f64 = 8_000_000.0;
+
+/// Body of [`screenshot_mask_js`] (after the guard prelude). Placeholders: `__IDXS__`,
+/// `__SELECTOR__`, `__GUARD_KEY__`.
+const MASK_BODY_JS: &str = r###"
+    if (!G) return "GUARD_UNAVAILABLE";
+    const prev = G.stashed();
+    if (prev) { G.stash(null); try { prev.restore(); } catch (e) {} }
+    const IDXS = __IDXS__, SELECTOR = __SELECTOR__, GK = __GUARD_KEY__, ATTR = "data-browserd-mask";
+    const SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, TITLE: 1 };
+    const STYLE = [
+        ["color", "transparent"], ["-webkit-text-fill-color", "transparent"],
+        ["-webkit-text-security", "disc"], ["text-shadow", "none"],
+        ["caret-color", "transparent"], ["background-color", "#555"],
+        ["background-image", "none"], ["transition", "none"], ["animation", "none"],
+    ];
+    // Selected text is painted with ::selection styles, which inline styles don't reach.
+    // :is() takes its most specific argument's specificity (4 ids), so page rules lose.
+    const SEL_CSS = ":is([" + ATTR + "], #__bm#__bm#__bm#__bm)::selection { color: transparent !important; -webkit-text-fill-color: transparent !important; background: transparent !important; text-shadow: none !important; }";
+    const viewOf = (el) => (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
+    const isPassword = (x) => x.tagName === "INPUT" && (
+        String(x.getAttribute("type") || "").trim().toLowerCase() === "password"
+        || String(x.type || "").toLowerCase() === "password");
+    const invisible = (el) => {
+        const cs = viewOf(el).getComputedStyle(el);
+        return area(el) < 4 || cs.opacity === "0" || cs.visibility !== "visible" || cs.display === "none";
+    };
+    // Split-box code widgets: 3+ sibling inputs of maxlength 1-2.
+    const otpGroup = (el) => {
+        const p = el.parentElement;
+        if (!p) return null;
+        let n = 0;
+        for (let i = 0; i < p.children.length; i++) {
+            const c = p.children[i];
+            if (c.tagName === "INPUT" && c.maxLength >= 1 && c.maxLength <= 2) n++;
+        }
+        return n >= 3 ? p : null;
+    };
+    // The visible widget drawing a filled field's value elsewhere: the split-box group, or
+    // the nearest rendered ancestor (up to 4 levels, never form/body) of a field that
+    // isn't itself visible (e.g. a hidden input behind per-digit boxes).
+    const widgetOf = (el) => {
+        if (!el.isConnected) return null;
+        const g = otpGroup(el);
+        if (g) return g;
+        if (!invisible(el)) return null;
+        let p = el.parentElement;
+        for (let i = 0; p && i < 4; i++, p = p.parentElement) {
+            const t = p.tagName;
+            if (t === "BODY" || t === "HTML" || t === "FORM") return null;
+            if (area(p) >= 4) return p;
+        }
+        return null;
+    };
+    // Every element to mask, and every root (document, shadow root, frame document) to watch.
+    const collect = () => {
+        const els = [], roots = [], seen = new Set();
+        const add = (el) => { if (el && el.nodeType === 1 && !seen.has(el)) { seen.add(el); els.push(el); } };
+        const addTree = (el) => { add(el); const d = el.querySelectorAll("*"); for (let i = 0; i < d.length; i++) add(d[i]); };
+        const filledIn = (g) => {
+            const fs = g.filled();
+            for (let i = 0; i < fs.length; i++) { add(fs[i]); const w = widgetOf(fs[i]); if (w) addTree(w); }
+        };
+        const scanned = new Set();
+        const scan = (root, g, depth) => {
+            if (scanned.has(root)) return;
+            scanned.add(root);
+            roots.push(root);
+            const xs = root.querySelectorAll("input, textarea");
+            for (let i = 0; i < xs.length; i++) if (isPassword(xs[i]) || (g && g.holdsSecret(xs[i]))) add(xs[i]);
+            if (g) {
+                const ce = root.querySelectorAll("[contenteditable]");
+                for (let i = 0; i < ce.length; i++) if (g.textHoldsSecret(ce[i].textContent || "")) add(ce[i]);
+                const w = (root.ownerDocument || root).createTreeWalker(root, 4);
+                for (let n = w.nextNode(); n; n = w.nextNode()) {
+                    const p = n.parentElement || (n.parentNode && n.parentNode.host) || null;
+                    if (!p || SKIP[p.tagName]) continue;
+                    if (g.textHoldsSecret(n.data)) add(p);
+                }
+            }
+            if (depth >= 8) return;
+            const all = root.querySelectorAll("*");
+            for (let i = 0; i < all.length; i++) {
+                const el = all[i];
+                if (el.shadowRoot) scan(el.shadowRoot, g, depth + 1);
+                if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+                    let d = null, fg = null;
+                    try { d = el.contentDocument; fg = d && el.contentWindow[GK]; } catch (e) { d = null; }
+                    if (d) {
+                        if (fg) { filledIn(fg); const rs = fg.roots(); for (let j = 0; j < rs.length; j++) scan(rs[j], fg, depth + 1); }
+                        scan(d, fg || null, depth + 1);
+                    }
+                }
+            }
+        };
+        filledIn(G);
+        const refs = document.querySelectorAll(SELECTOR);
+        for (let i = 0; i < IDXS.length; i++) add(refs[IDXS[i]]);
+        scan(document, G, 0);
+        // Closed shadow roots are only reachable through the guard.
+        const rs = G.roots();
+        for (let i = 0; i < rs.length; i++) scan(rs[i], G, 1);
+        return { els: els, roots: roots };
+    };
+    const saved = [], masked = new Set(), sheets = [];
+    let obs = null, tampered = false;
+    const isMasked = (el) => {
+        if (!el.isConnected) return true;
+        if (el.getAttribute(ATTR) === null) return false;
+        const f = viewOf(el).getComputedStyle(el).getPropertyValue("-webkit-text-fill-color");
+        return f === "rgba(0, 0, 0, 0)" || f === "transparent";
+    };
+    const maskEl = (el) => {
+        if (masked.has(el)) return;
+        masked.add(el);
+        saved.push([el, el.getAttribute("style")]);
+        el.setAttribute(ATTR, "");
+        for (let i = 0; i < STYLE.length; i++) el.style.setProperty(STYLE[i][0], STYLE[i][1], "important");
+    };
+    const restore = () => {
+        if (obs) { obs.disconnect(); obs = null; }
+        for (let i = saved.length - 1; i >= 0; i--) {
+            const el = saved[i][0], st = saved[i][1];
+            try {
+                // Setting the attribute first flushes Chromium's pending inline-style sync,
+                // which would otherwise leave `style=""` behind after the removal.
+                el.setAttribute("style", st === null ? "" : st);
+                if (st === null) el.removeAttribute("style");
+                el.removeAttribute(ATTR);
+            } catch (e) {}
+        }
+        for (let i = 0; i < sheets.length; i++) { try { sheets[i].remove(); } catch (e) {} }
+        const n = saved.length;
+        saved.length = 0;
+        sheets.length = 0;
+        masked.clear();
+        return n;
+    };
+    // Still safe to show: every masked element still masked, and nothing new to mask.
+    const clean = () => {
+        const c = collect();
+        for (let i = 0; i < c.els.length; i++) if (!masked.has(c.els[i]) || !isMasked(c.els[i])) return false;
+        for (let i = 0; i < saved.length; i++) if (!isMasked(saved[i][0])) return false;
+        return true;
+    };
+    const check = () => { try { if (!clean()) tampered = true; } catch (e) { tampered = true; } };
+    try {
+        const c = collect();
+        for (let i = 0; i < c.els.length; i++) maskEl(c.els[i]);
+        const sheetRoots = new Set();
+        for (let i = 0; i < saved.length; i++) sheetRoots.add(saved[i][0].getRootNode());
+        sheetRoots.forEach((r) => {
+            const doc = r.ownerDocument || r;
+            const st = doc.createElement("style");
+            st.textContent = SEL_CSS;
+            const parent = r.nodeType === 9 ? (r.head || r.documentElement) : r;
+            if (parent) { parent.appendChild(st); sheets.push(st); }
+        });
+        for (let i = 0; i < saved.length; i++) if (!isMasked(saved[i][0])) throw new Error("mask not applied");
+        // Mutation records are delivered at the microtask checkpoint that ends every
+        // task, i.e. before the page can render again: any DOM change that unmasks a
+        // field or adds secret content during the capture is seen, even if undone later.
+        obs = new MutationObserver(check);
+        for (let i = 0; i < c.roots.length; i++) {
+            obs.observe(c.roots[i], { subtree: true, childList: true, characterData: true, attributes: true });
+        }
+        G.stash(Object.freeze({
+            verify: () => { if (obs && obs.takeRecords().length) check(); check(); return tampered ? "TAMPERED" : "VERIFIED"; },
+            restore: restore,
+        }));
+        return "MASKED:" + saved.length;
+    } catch (e) {
+        restore();
+        return "MASK_FAILED";
+    }
+"###;
+
+/// JS that hides every secret before `Page.captureScreenshot`:
+/// - every password input (by attribute or live `type`);
+/// - every element the in-page guard saw a `fill_secret` go into (even if page JS has
+///   since turned it into `type="text"`), and the fields at `secret_idxs` (the refs
+///   browserd tracks as secret-filled);
+/// - every input / textarea holding a filled value (re-rendered copies), every
+///   `contenteditable` whose text holds one, and the parent of every text node that
+///   equals a filled value or contains one of 8+ characters (e.g. a "show password"
+///   mirror or a confirmation page echoing it);
+/// - the widget drawing a filled field elsewhere: a split-box code group (3+ sibling
+///   inputs of `maxlength` 1-2), or the nearest rendered ancestor of a filled field that
+///   isn't visible itself (a hidden input behind per-digit boxes).
 ///
-/// Each field gets inline `!important` styles that make its text, caret and dots
-/// transparent over an opaque grey box; the original `style` attributes are kept in
-/// `window[MASK_KEY]` for [`SCREENSHOT_UNMASK_JS`]. The effect is verified with
-/// `getComputedStyle`. Returns `MASKED:<n>`; anything else (including an exception)
-/// means masking failed and the screenshot must not be taken (see
-/// [`check_mask_result`]). On failure it restores whatever it had already masked.
+/// Covers the main document, open and closed shadow roots (via the guard's `roots()`)
+/// and same-origin frames. Cross-origin frames are not reachable (browserd never fills
+/// secrets into them).
+///
+/// Each element gets inline `!important` styles that make its text, caret and dots
+/// transparent over an opaque grey box (plus a `::selection` override), verified with
+/// `getComputedStyle`. A `MutationObserver` then watches every scanned root until
+/// [`SCREENSHOT_VERIFY_JS`] runs after the capture. Returns `MASKED:<n>`; anything else
+/// (including an exception) means masking failed and the screenshot must not be taken
+/// (see [`check_mask_result`]). On failure it restores whatever it had already masked.
+///
+/// Not covered: secrets drawn into a canvas or image, a value copied into an unmasked
+/// field only by setting its `.value` property and removed again before the verify
+/// step (no DOM mutation), and a code split across per-digit boxes that no filled
+/// field sits next to.
 pub fn screenshot_mask_js(secret_idxs: &[usize]) -> String {
     let idxs = serde_json::to_string(secret_idxs).unwrap_or_else(|_| "[]".to_string());
+    let body = MASK_BODY_JS
+        .replace("__IDXS__", &idxs)
+        .replace("__SELECTOR__", &format!("{INTERACTIVE_SELECTOR:?}"))
+        .replace("__GUARD_KEY__", &format!("{GUARD_KEY:?}"));
     format!(
-        r##"(function() {{{prelude}
-                if (!G) return "GUARD_UNAVAILABLE";
-                const K = {MASK_KEY:?};
-                const restore = (saved) => {{
-                    for (let i = saved.length - 1; i >= 0; i--) {{
-                        const el = saved[i][0], st = saved[i][1];
-                        try {{ if (st === null) el.removeAttribute("style"); else el.setAttribute("style", st); }} catch (e) {{}}
-                    }}
-                }};
-                if (window[K]) {{ restore(window[K]); window[K] = null; }}
-                const STYLE = [
-                    ["color", "transparent"], ["-webkit-text-fill-color", "transparent"],
-                    ["-webkit-text-security", "disc"], ["text-shadow", "none"],
-                    ["caret-color", "transparent"], ["background-color", "#555"],
-                    ["background-image", "none"], ["transition", "none"], ["animation", "none"],
-                ];
-                const saved = [], seen = new Set();
-                const mask = (el) => {{
-                    if (!el || seen.has(el)) return;
-                    seen.add(el);
-                    saved.push([el, el.getAttribute("style")]);
-                    for (let i = 0; i < STYLE.length; i++) el.style.setProperty(STYLE[i][0], STYLE[i][1], "important");
-                }};
-                const isPassword = (x) => x.tagName === "INPUT" && (
-                    String(x.getAttribute("type") || "").trim().toLowerCase() === "password"
-                    || String(x.type || "").toLowerCase() === "password");
-                const scan = (root, g, depth) => {{
-                    const xs = root.querySelectorAll("input, textarea");
-                    for (let i = 0; i < xs.length; i++) {{
-                        const x = xs[i];
-                        if (isPassword(x) || (g && g.holdsSecret(x))) mask(x);
-                    }}
-                    if (depth >= 8) return;
-                    const all = root.querySelectorAll("*");
-                    for (let i = 0; i < all.length; i++) {{
-                        const el = all[i];
-                        if (el.shadowRoot) scan(el.shadowRoot, g, depth + 1);
-                        const tag = el.tagName;
-                        if (tag === "IFRAME" || tag === "FRAME") {{
-                            let d = null, fg = null;
-                            try {{ d = el.contentDocument; fg = d && el.contentWindow[{GUARD_KEY:?}]; }} catch (e) {{ d = null; }}
-                            if (d) {{
-                                if (fg) {{ const fs = fg.filled(); for (let j = 0; j < fs.length; j++) mask(fs[j]); }}
-                                scan(d, fg || null, depth + 1);
-                            }}
-                        }}
-                    }}
-                }};
-                try {{
-                    const fs = G.filled();
-                    for (let i = 0; i < fs.length; i++) mask(fs[i]);
-                    const els = document.querySelectorAll({selector:?});
-                    const idxs = {idxs};
-                    for (let i = 0; i < idxs.length; i++) mask(els[idxs[i]]);
-                    scan(document, G, 0);
-                    Object.defineProperty(window, K, {{ value: saved, writable: true, configurable: true, enumerable: false }});
-                    for (let i = 0; i < saved.length; i++) {{
-                        const el = saved[i][0];
-                        if (!el.isConnected) continue;
-                        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-                        const cs = view.getComputedStyle(el);
-                        const fill = cs.getPropertyValue("-webkit-text-fill-color");
-                        if (fill !== "rgba(0, 0, 0, 0)" && fill !== "transparent") throw new Error("mask not applied");
-                    }}
-                    return "MASKED:" + saved.length;
-                }} catch (e) {{
-                    restore(saved);
-                    window[K] = null;
-                    return "MASK_FAILED";
-                }}
-            }})()"##,
-        prelude = guard_prelude(),
-        selector = INTERACTIVE_SELECTOR,
+        "(function() {{ /* {MASK_KEY} */{prelude}{body}}})()",
+        prelude = guard_prelude()
     )
 }
 
-/// JS restoring the inline styles [`screenshot_mask_js`] replaced. Returns
-/// `UNMASKED:<n>`, or `NONE` when nothing was masked.
-pub const SCREENSHOT_UNMASK_JS: &str = r#"(function() {
-    const K = "__browserdMask";
-    const saved = window[K];
-    if (!saved) return "NONE";
-    for (let i = saved.length - 1; i >= 0; i--) {
-        const el = saved[i][0], st = saved[i][1];
-        try { if (st === null) el.removeAttribute("style"); else el.setAttribute("style", st); } catch (e) {}
-    }
-    window[K] = null;
-    return "UNMASKED:" + saved.length;
+/// JS run after `Page.captureScreenshot` and before [`SCREENSHOT_UNMASK_JS`]: `VERIFIED`
+/// only if every masked element stayed masked and nothing new needing a mask appeared
+/// since [`screenshot_mask_js`] (checked now and at every DOM mutation in between).
+/// Interpret with [`check_verify_result`].
+pub const SCREENSHOT_VERIFY_JS: &str = r#"(function() {
+    const G = window["__browserdGuard"];
+    const S = G && G.stashed();
+    if (!S) return "NO_MASK";
+    try { return S.verify(); } catch (e) { return "TAMPERED"; }
 })()"#;
 
-/// Map the [`screenshot_mask_js`] result to the number of masked fields. Anything but
+/// JS restoring everything [`screenshot_mask_js`] changed. Returns `UNMASKED:<n>`, or
+/// `NONE` when nothing was masked.
+pub const SCREENSHOT_UNMASK_JS: &str = r#"(function() {
+    const G = window["__browserdGuard"];
+    const S = G && G.stashed();
+    if (!S) return "NONE";
+    G.stash(null);
+    return "UNMASKED:" + S.restore();
+})()"#;
+
+/// Map the [`screenshot_mask_js`] result to the number of masked elements. Anything but
 /// `MASKED:<n>` fails closed: the screenshot is refused.
 pub fn check_mask_result(res: &str) -> Result<u64> {
     res.strip_prefix("MASKED:")
@@ -612,6 +764,19 @@ pub fn check_mask_result(res: &str) -> Result<u64> {
                     .to_string(),
             )
         })
+}
+
+/// Map the [`SCREENSHOT_VERIFY_JS`] result: anything but `VERIFIED` means the image may
+/// show a secret, so it is discarded.
+pub fn check_verify_result(res: &str) -> Result<()> {
+    if res == "VERIFIED" {
+        Ok(())
+    } else {
+        Err(BrowserError::SecurityViolation(
+            "the page changed masked or secret content while the screenshot was taken; screenshot discarded"
+                .to_string(),
+        ))
+    }
 }
 
 /// JS returning the page's CSS pixel metrics as JSON (`w`, `h`, `dpr`, `sx`, `sy`, the
@@ -628,45 +793,82 @@ pub const PAGE_METRICS_JS: &str = r#"(function() {
     });
 })()"#;
 
+/// Body of [`click_at_check_js`]; placeholders `__X__`, `__Y__`, `__GUARD_KEY__`.
+const CLICK_AT_CHECK_BODY_JS: &str = r#"
+    if (!G) return "GUARD_UNAVAILABLE";
+    if (G.take()) return "BLOCKED_BEFORE";
+    const GK = __GUARD_KEY__;
+    let X = __X__, Y = __Y__, doc = document, g = G, el = null;
+    for (let depth = 0; depth < 8; depth++) {
+        el = doc.elementFromPoint(X, Y);
+        for (let i = 0; el && el.shadowRoot && i < 32; i++) {
+            const inner = el.shadowRoot.elementFromPoint(X, Y);
+            if (!inner || inner === el) break;
+            el = inner;
+        }
+        if (!el || (el.tagName !== "IFRAME" && el.tagName !== "FRAME")) break;
+        // Same-origin frame: continue in its document with frame-relative coordinates
+        // and its own guard. A cross-origin frame (e.g. a CAPTCHA widget) stops here.
+        let d = null, fg = null;
+        try { d = el.contentDocument; fg = d && el.contentWindow[GK]; } catch (e) { d = null; }
+        if (!d) break;
+        const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+        X -= r.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0);
+        Y -= r.top + el.clientTop + (parseFloat(cs.paddingTop) || 0);
+        doc = d;
+        g = fg || null;
+        el = null;
+    }
+    if (!el || !el.closest || !g) return "OK";
+    const isSubmitter = (b) => {
+        if (!b) return false;
+        const tag = (b.tagName || "").toUpperCase();
+        const t = (b.getAttribute("type") || "").trim().toLowerCase();
+        return (tag === "BUTTON" && t !== "button" && t !== "reset")
+            || (tag === "INPUT" && (t === "submit" || t === "image"));
+    };
+    const cands = [el.closest("button, input")];
+    const label = el.closest("label");
+    if (label) cands.push(label.control);
+    for (let i = 0; i < cands.length; i++) {
+        const b = cands[i];
+        if (isSubmitter(b) && g.check(g.owner(b), b) !== null) return "SECRET_TARGET_MISMATCH";
+    }
+    return "OK";
+"#;
+
 /// JS run before `click_at(x, y)` dispatches mouse events: the same guard checks as
 /// [`click_js`] for whatever is at that point. If the element under `(x, y)` is (or is
 /// inside) a submit button, or a `<label>` whose control is one, and the guard would
 /// block that submission, the click is refused (`SECRET_TARGET_MISMATCH`). Open shadow
-/// roots are descended; a cross-origin frame (e.g. a reCAPTCHA widget) is just an
-/// `<iframe>` element here, so clicks inside it are allowed. Interpret with
-/// [`check_action_result`].
+/// roots and same-origin frames are descended (checked with the frame's own guard); a
+/// cross-origin frame (e.g. a reCAPTCHA widget) is just an `<iframe>` element here, so
+/// clicks inside it are allowed. Interpret with [`check_action_result`].
 pub fn click_at_check_js(x: f64, y: f64) -> String {
+    let body = CLICK_AT_CHECK_BODY_JS
+        .replace("__X__", &x.to_string())
+        .replace("__Y__", &y.to_string())
+        .replace("__GUARD_KEY__", &format!("{GUARD_KEY:?}"));
     format!(
-        r#"(function() {{{prelude}
-                if (!G) return "GUARD_UNAVAILABLE";
-                if (G.take()) return "BLOCKED_BEFORE";
-                const X = {x}, Y = {y};
-                let el = document.elementFromPoint(X, Y);
-                for (let i = 0; el && el.shadowRoot && i < 32; i++) {{
-                    const inner = el.shadowRoot.elementFromPoint(X, Y);
-                    if (!inner || inner === el) break;
-                    el = inner;
-                }}
-                if (!el || !el.closest) return "OK";
-                const isSubmitter = (b) => {{
-                    if (!b) return false;
-                    const tag = (b.tagName || "").toUpperCase();
-                    const t = (b.getAttribute("type") || "").trim().toLowerCase();
-                    return (tag === "BUTTON" && t !== "button" && t !== "reset")
-                        || (tag === "INPUT" && (t === "submit" || t === "image"));
-                }};
-                const cands = [el.closest("button, input")];
-                const label = el.closest("label");
-                if (label) cands.push(label.control);
-                for (let i = 0; i < cands.length; i++) {{
-                    const b = cands[i];
-                    if (isSubmitter(b) && G.check(G.owner(b), b) !== null) return "SECRET_TARGET_MISMATCH";
-                }}
-                return "OK";
-            }})()"#,
-        prelude = guard_prelude(),
+        "(function() {{{prelude}{body}}})()",
+        prelude = guard_prelude()
     )
 }
+
+/// Like [`GUARD_VIOLATION_JS`], but also collects submissions blocked by the guards of
+/// same-origin frames (a click can land in one). Interpret with [`check_guard_violation`].
+pub const FRAMES_GUARD_VIOLATION_JS: &str = r#"(function() {
+    let n = 0;
+    const walk = (w, depth) => {
+        try { const g = w["__browserdGuard"]; if (g) n += g.take(); } catch (e) { return; }
+        if (depth >= 8) return;
+        let fs = null;
+        try { fs = w.frames; } catch (e) { return; }
+        for (let i = 0; i < fs.length; i++) walk(fs[i], depth + 1);
+    };
+    walk(window, 0);
+    return n ? "BLOCKED:" + n : "NONE";
+})()"#;
 
 /// 403 message for a submission the page itself made and the guard blocked. It names
 /// no origin: script could have chosen it, e.g. put the secret in a hostname that URL
@@ -1098,21 +1300,52 @@ mod tests {
             "installs the guard if missing"
         );
         assert!(js.contains("if (!G) return \"GUARD_UNAVAILABLE\";"));
-        assert!(js.contains("const idxs = [1,4];"));
+        assert!(js.contains("const IDXS = [1,4], SELECTOR = "));
+        assert!(
+            !js.contains("__IDXS__")
+                && !js.contains("__SELECTOR__")
+                && !js.contains("__GUARD_KEY__")
+        );
         for needle in [
-            "G.filled()",
-            "g.holdsSecret(x)",
+            "filledIn(G)",
+            "g.holdsSecret(xs[i])",
             "\"password\"",
             "shadowRoot",
             "contentDocument",
+            // text copies, contenteditable, closed shadow roots, split-box widgets
+            "createTreeWalker(root, 4)",
+            "g.textHoldsSecret(n.data)",
+            "[contenteditable]",
+            "G.roots()",
+            "otpGroup(el)",
+            "::selection",
+            // watched until the post-capture verify
+            "new MutationObserver(check)",
+            "G.stash(Object.freeze({",
         ] {
             assert!(js.contains(needle), "{needle}");
         }
         // Masking is verified and undone on any failure.
         assert!(js.contains("getComputedStyle") && js.contains("return \"MASK_FAILED\";"));
-        assert!(js.contains(&format!("const K = {MASK_KEY:?};")));
-        assert!(SCREENSHOT_UNMASK_JS.contains(&format!("const K = {MASK_KEY:?};")));
-        assert!(screenshot_mask_js(&[]).contains("const idxs = [];"));
+        assert!(js.contains(MASK_KEY));
+        assert!(
+            SCREENSHOT_UNMASK_JS.contains("G.stash(null)")
+                && SCREENSHOT_UNMASK_JS.contains("S.restore()")
+        );
+        assert!(SCREENSHOT_VERIFY_JS.contains("S.verify()"));
+        assert!(!js.contains("S.verify()") && !js.contains("UNMASKED:"));
+        assert!(screenshot_mask_js(&[]).contains("const IDXS = [],"));
+
+        assert!(check_verify_result("VERIFIED").is_ok());
+        for bad in ["TAMPERED", "NO_MASK", "", "verified"] {
+            assert!(
+                matches!(
+                    check_verify_result(bad),
+                    Err(BrowserError::SecurityViolation(_))
+                ),
+                "{bad}"
+            );
+        }
 
         assert_eq!(check_mask_result("MASKED:0").unwrap(), 0);
         assert_eq!(check_mask_result("MASKED:3").unwrap(), 3);
@@ -1135,14 +1368,22 @@ mod tests {
         // The guard exposes what was filled, for masking.
         assert!(GUARD_BOOTSTRAP_JS.contains("add(filledEls, el)"));
         assert!(GUARD_BOOTSTRAP_JS.contains("holdsSecret: (x) =>"));
+        assert!(GUARD_BOOTSTRAP_JS.contains("textHoldsSecret: (t) =>"));
+        assert!(GUARD_BOOTSTRAP_JS.contains("add(shadowRoots, root);"));
     }
 
     #[test]
     fn click_at_check_js_guards_submitters_under_the_point() {
         let js = click_at_check_js(12.5, 300.0);
         assert!(js.contains(GUARD_BOOTSTRAP_JS));
-        assert!(js.contains("const X = 12.5, Y = 300;"));
-        assert!(js.contains("document.elementFromPoint(X, Y)"));
+        assert!(js.contains("let X = 12.5, Y = 300, doc = document, g = G"));
+        assert!(js.contains("doc.elementFromPoint(X, Y)"));
+        // Same-origin frames are descended and checked with their own guard.
+        assert!(js.contains("el.contentDocument") && js.contains("g.check(g.owner(b), b)"));
+        assert!(
+            FRAMES_GUARD_VIOLATION_JS.contains("w.frames")
+                && FRAMES_GUARD_VIOLATION_JS.contains("g.take()")
+        );
         assert!(js.contains("label.control"));
         assert!(js.contains("return \"SECRET_TARGET_MISMATCH\";"));
         assert!(js.contains("if (G.take()) return \"BLOCKED_BEFORE\";"));

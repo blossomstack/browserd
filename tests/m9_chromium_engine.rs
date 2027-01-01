@@ -70,6 +70,12 @@ struct MockLauncherState {
     /// Decoded size of the mock screenshot (default 1000 bytes of zeros).
     capture_bytes: Option<usize>,
     mouse_events: Vec<Value>,
+    /// Overrides the post-capture verify JS result (`None`: "VERIFIED"); "THROW" raises.
+    verify_result: Option<String>,
+    /// Scrollable page height reported by the metrics JS (default 3000).
+    page_height: Option<f64>,
+    /// A same-origin frame's guard blocked a submission (frames violation JS).
+    frame_blocked: bool,
 }
 
 async fn spawn_mock_launcher(
@@ -272,20 +278,43 @@ async fn handle_mock_cdp_socket(
             }
             if method == "Runtime.evaluate" {
                 let expr = params["expression"].as_str().unwrap_or("").to_string();
+                let throw = |id: u64| {
+                    json!({ "id": id, "result": {
+                        "result": { "type": "object" },
+                        "exceptionDetails": { "text": "Uncaught" }
+                    }})
+                };
                 let shot = if expr.contains("UNMASKED:") {
                     st.shot_log.push("unmask");
                     Some(json!("UNMASKED:1"))
+                } else if expr.contains("S.verify()") {
+                    st.shot_log.push("verify");
+                    match st.verify_result.clone().as_deref() {
+                        Some("THROW") => {
+                            drop(st);
+                            let _ = sender
+                                .send(Message::Text(throw(id).to_string().into()))
+                                .await;
+                            continue;
+                        }
+                        Some(r) => Some(json!(r)),
+                        None => Some(json!("VERIFIED")),
+                    }
+                } else if expr.contains("w.frames") {
+                    Some(json!(if st.frame_blocked {
+                        "BLOCKED:1"
+                    } else {
+                        "NONE"
+                    }))
                 } else if expr.contains("__browserdMask") {
                     st.shot_log.push("mask");
                     st.mask_exprs.push(expr.clone());
                     match st.mask_result.as_deref() {
                         Some("THROW") => {
-                            let resp = json!({ "id": id, "result": {
-                                "result": { "type": "object" },
-                                "exceptionDetails": { "text": "Uncaught" }
-                            }});
                             drop(st);
-                            let _ = sender.send(Message::Text(resp.to_string().into())).await;
+                            let _ = sender
+                                .send(Message::Text(throw(id).to_string().into()))
+                                .await;
                             continue;
                         }
                         Some(r) => Some(json!(r)),
@@ -295,7 +324,7 @@ async fn handle_mock_cdp_socket(
                     st.shot_log.push("metrics");
                     Some(json!(json!({
                         "w": 1280, "h": 720, "dpr": 1, "sx": 0, "sy": 40,
-                        "dw": 1280, "dh": 3000, "href": st.current_url,
+                        "dw": 1280, "dh": st.page_height.unwrap_or(3000.0), "href": st.current_url,
                     })
                     .to_string()))
                 } else if expr.contains("elementFromPoint") {
@@ -1875,12 +1904,16 @@ async fn screenshot_masks_secret_fields_before_capture_and_unmasks_after() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["masked_fields"], 1);
     let s = st.lock().await;
-    assert_eq!(s.shot_log, ["metrics", "mask", "capture", "unmask"]);
+    assert_eq!(
+        s.shot_log,
+        ["metrics", "mask", "capture", "verify", "unmask"]
+    );
     // The mask covers the ref browserd tracks as secret-filled (@2 → index 1), password
     // inputs and everything the in-page guard recorded.
     let mask = &s.mask_exprs[0];
-    assert!(mask.contains("const idxs = [1];"));
-    assert!(mask.contains("G.filled()") && mask.contains("holdsSecret"));
+    assert!(mask.contains("const IDXS = [1],"));
+    assert!(mask.contains("filledIn(G)") && mask.contains("holdsSecret"));
+    assert!(mask.contains("textHoldsSecret") && mask.contains("G.roots()"));
     assert!(mask.contains("password"));
     assert!(
         !mask.contains(CHROME_PASS),
@@ -2131,4 +2164,134 @@ async fn screenshot_and_click_at_are_unsupported_on_http_engine() {
         .as_str()
         .unwrap()
         .contains("chromium engine"));
+}
+
+#[tokio::test]
+async fn screenshot_is_discarded_when_page_tampers_during_capture() {
+    for failure in ["TAMPERED", "NO_MASK", "THROW"] {
+        let (client, base, sid, st) = chromium_at("/login").await;
+        st.lock().await.verify_result = Some(failure.to_string());
+        let (status, body) = post_json(
+            &client,
+            format!("{base}/sessions/{sid}/screenshot"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{failure}: {body}");
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("screenshot discarded"));
+        assert!(body.get("data_base64").is_none());
+        // Verified after the capture, before the unmask; unmasked regardless.
+        assert_eq!(
+            st.lock().await.shot_log,
+            ["metrics", "mask", "capture", "verify", "unmask"],
+            "{failure}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_capture_reply_fails_the_call_but_keeps_the_session() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    // ~20 MiB of base64 in one frame: over tungstenite's default 16 MiB frame limit,
+    // which would have closed the CDP connection and forced a respawn + reload.
+    st.lock().await.capture_bytes = Some(15 * 1024 * 1024);
+    let (status, body) = post_json(
+        &client,
+        format!("{base}/sessions/{sid}/screenshot"),
+        json!({ "format": "png", "full_page": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("limit"));
+    st.lock().await.capture_bytes = None;
+    let (status, _) = post_json(
+        &client,
+        format!("{base}/sessions/{sid}/screenshot"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let s = st.lock().await;
+    assert_eq!(
+        s.spawned_ids.len(),
+        1,
+        "the chromium session was not respawned"
+    );
+    assert_eq!(s.navigations.len(), 1, "the page was not reloaded");
+    assert_eq!(
+        s.shot_log.iter().filter(|&&x| x == "unmask").count(),
+        2,
+        "unmasked after the oversized capture too"
+    );
+}
+
+#[tokio::test]
+async fn full_page_capture_of_a_huge_page_is_scaled_down() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    st.lock().await.page_height = Some(200_000.0);
+    let (status, body) = post_json(
+        &client,
+        format!("{base}/sessions/{sid}/screenshot"),
+        json!({ "full_page": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let s = st.lock().await;
+    let clip = &s.capture_calls[0]["clip"];
+    let scale = clip["scale"].as_f64().unwrap();
+    let (w, h) = (
+        clip["width"].as_f64().unwrap(),
+        clip["height"].as_f64().unwrap(),
+    );
+    assert!(scale < 1.0);
+    assert!(w * scale * h * scale <= 8_000_000.0 * 1.0001 && h * scale <= 16_384.0);
+    assert_eq!(body["image_scale"].as_f64(), Some(scale));
+}
+
+#[tokio::test]
+async fn click_at_reports_submission_blocked_in_a_same_origin_frame() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    st.lock().await.frame_blocked = true;
+    let (status, body) = post_json(
+        &client,
+        format!("{base}/sessions/{sid}/click_at"),
+        json!({ "x": 10, "y": 10 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("the page tried to submit a form holding a filled secret"));
+}
+
+#[tokio::test]
+async fn image_data_is_only_exempt_from_scrubbing_for_screenshot() {
+    // A non-screenshot tool result never keeps a top-level `data_base64` or image data
+    // unscrubbed (only `screenshot` produces them).
+    let broker = SecretBroker::new_in_memory();
+    broker
+        .put_secret(
+            "h".to_string(),
+            SecretKind::Password,
+            "ScrubMe-Value-123".to_string(),
+            vec!["https://glama.test".to_string()],
+            None,
+            true,
+        )
+        .unwrap();
+    let (_base, state) = spawn_browserd(Config::default(), broker, None).await;
+    let req: browserd::server::JsonRpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "handoff_status", "arguments": { "handoff_id": "ScrubMe-Value-123" } }
+    }))
+    .unwrap();
+    let resp = browserd::server::handle_mcp_request(&state, req)
+        .await
+        .unwrap();
+    let out = serde_json::to_value(&resp).unwrap().to_string();
+    assert!(!out.contains("ScrubMe-Value-123"), "{out}");
 }

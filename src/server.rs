@@ -1070,7 +1070,7 @@ fn screenshot_json(shot: &ScreenshotResult) -> Value {
 /// Image fields that [`scrub_preserving_images`] leaves alone.
 const IMAGE_DATA_KEYS: [&str; 2] = ["data_base64", "data"];
 
-/// Scrub secrets from an outbound value, except base64 image data: a top-level
+/// Scrub secrets from an outbound `screenshot` result (only), except base64 image data: a top-level
 /// `data_base64` and the `data` of MCP `image` content blocks. Those are pixels, not
 /// text; a screenshot's secret-safety comes from masking secret fields before capture,
 /// and scrubbing base64 would corrupt the image (a short secret such as a TOTP code
@@ -1768,9 +1768,16 @@ pub async fn handle_mcp_request_for_client(
         }),
     };
 
+    // Only a screenshot result may carry image data exempt from scrubbing.
+    let is_screenshot = req.method == "tools/call"
+        && req.params.get("name").and_then(Value::as_str) == Some("screenshot");
     match outcome {
         Ok(mut val) => {
-            scrub_preserving_images(state, &mut val);
+            if is_screenshot {
+                scrub_preserving_images(state, &mut val);
+            } else {
+                state.secrets.scrub_json(&mut val);
+            }
             Some(JsonRpcResponse {
                 jsonrpc: "2.0",
                 id,
@@ -2220,7 +2227,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "screenshot",
-            "description": "Chromium engine only. Capture the page (e.g. a CAPTCHA to show the user) as an image. Password fields and every fill_secret field are masked out before capture (the screenshot is refused if masking fails). Returns the image plus mime_type, byte_len, url and the viewport (CSS pixels) that click_at coordinates refer to. Max 2 MiB: use jpeg with a lower quality if a capture is too large.",
+            "description": "Chromium engine only. Capture the page (e.g. a CAPTCHA to show the user) as an image. Password fields, every fill_secret field and on-page copies of filled secrets are masked out before capture; the screenshot is refused if masking fails or the page changes masked content during the capture. Codes split across per-digit boxes may not be recognised: avoid screenshots right after a TOTP fill into a custom code widget. Returns the image plus mime_type, byte_len, url, image_scale (image px per CSS px) and the viewport (CSS pixels) that click_at coordinates refer to. Max 2 MiB: use jpeg with a lower quality if a capture is too large.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

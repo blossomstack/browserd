@@ -79,9 +79,9 @@ impl ScreenshotOptions {
 }
 
 /// The CSS pixel coordinate space of the page when the screenshot was taken.
-/// `click_at(x, y)` takes viewport CSS pixels: for a viewport screenshot with
-/// `device_pixel_ratio` 1 those are image pixels; for a `full_page` one subtract
-/// `scroll_x` / `scroll_y`.
+/// `click_at(x, y)` takes viewport CSS pixels: divide image pixels by the result's
+/// `image_scale` (1 for a viewport screenshot at `device_pixel_ratio` 1), and for a
+/// `full_page` one also subtract `scroll_x` / `scroll_y`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Viewport {
     pub width: f64,
@@ -100,6 +100,9 @@ pub struct ScreenshotResult {
     pub url: String,
     pub viewport: Viewport,
     pub full_page: bool,
+    /// Image pixels per CSS pixel: `device_pixel_ratio`, times the down-scaling applied
+    /// to a `full_page` capture of a very large page. CSS px = image px / `image_scale`.
+    pub image_scale: f64,
     /// Number of secret / password fields masked out of the image.
     pub masked_fields: u64,
 }
@@ -113,6 +116,7 @@ impl std::fmt::Debug for ScreenshotResult {
             .field("url", &self.url)
             .field("viewport", &self.viewport)
             .field("full_page", &self.full_page)
+            .field("image_scale", &self.image_scale)
             .field("masked_fields", &self.masked_fields)
             .finish_non_exhaustive()
     }
@@ -1189,6 +1193,7 @@ mod tests {
             url: "https://a.test/".into(),
             viewport: Viewport::default(),
             full_page: false,
+            image_scale: 1.0,
             masked_fields: 0,
         };
         assert!(!format!("{shot:?}").contains("SECRETPIXELS"));

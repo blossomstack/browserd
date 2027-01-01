@@ -14,10 +14,11 @@ use crate::backend::{
 use crate::cdp::CdpClient;
 use crate::cdp_page::{
     check_action_result, check_guard_violation, check_inject_result, check_mask_result,
-    click_at_check_js, click_js, default_extra_headers_params, inject_value_js,
-    install_guard_bootstrap, parse_ref_index, resource_types_to_blocked_patterns,
+    check_verify_result, click_at_check_js, click_js, default_extra_headers_params,
+    inject_value_js, install_guard_bootstrap, parse_ref_index, resource_types_to_blocked_patterns,
     screenshot_mask_js, start_domain_header_interceptor, submit_js, SecretFillGuard,
-    GUARD_VIOLATION_JS, INTERACTIVE_SELECTOR, PAGE_METRICS_JS, SCREENSHOT_UNMASK_JS,
+    FRAMES_GUARD_VIOLATION_JS, GUARD_VIOLATION_JS, INTERACTIVE_SELECTOR, MAX_CAPTURE_PIXELS,
+    PAGE_METRICS_JS, SCREENSHOT_UNMASK_JS, SCREENSHOT_VERIFY_JS,
 };
 use crate::config::{ChromiumConfig, Config, EffectiveDomainProfile};
 use crate::distiller::{distill_html, DomSnapshot};
@@ -667,30 +668,8 @@ impl ChromiumBackend {
     }
 
     async fn eval_string(&self, expression: &str) -> Result<String> {
-        let res = self
-            .cdp_call(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true
-                }),
-            )
-            .await?;
-
-        if let Some(exc) = res.get("exceptionDetails") {
-            let text = exc
-                .get("text")
-                .and_then(|t| t.as_str())
-                .unwrap_or("JS evaluation exception");
-            return Err(BrowserError::Internal(format!("CDP Runtime error: {text}")));
-        }
-
-        Ok(res
-            .pointer("/result/value")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string())
+        let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
+        eval_on(client, self.cdp_session_id.as_deref(), expression).await
     }
 
     async fn fetch_html(&self) -> Result<String> {
@@ -869,29 +848,22 @@ impl ChromiumBackend {
             .map_err(|_| BrowserError::Internal("could not read page metrics".to_string()))
     }
 
-    /// Mask secret fields, capture, and always unmask. Fails closed: no capture unless
-    /// masking verifiably succeeded.
-    async fn masked_capture(&self, params: Value) -> Result<(Value, u64)> {
+    /// Mask secrets, capture, verify, and always unmask (see [`masked_capture`]). Runs
+    /// in its own task so the unmask still happens if the caller (e.g. an HTTP request
+    /// whose client disconnected) is dropped mid-capture.
+    async fn spawn_masked_capture(&self, params: Value) -> Result<(Value, u64)> {
+        let client = Arc::clone(self.client.as_ref().ok_or(BrowserError::NoActivePage)?);
+        let sid = self.cdp_session_id.clone();
         let secret_idxs: Vec<usize> = self
             .secret_filled_refs
             .iter()
             .filter_map(|r| parse_ref_index(r).ok())
             .collect();
-        let masked = match self.eval_string(&screenshot_mask_js(&secret_idxs)).await {
-            Ok(res) => check_mask_result(&res),
-            Err(_) => check_mask_result(""),
-        };
-        let capture = match masked {
-            Ok(_) => Some(self.cdp_call("Page.captureScreenshot", params).await),
-            Err(_) => None,
-        };
-        // Always restore, even if masking or the capture failed.
-        if self.eval_string(SCREENSHOT_UNMASK_JS).await.is_err() {
-            tracing::warn!("screenshot: restoring masked field styles failed");
-        }
-        let masked = masked?;
-        let capture = capture.expect("captured when masking succeeded")?;
-        Ok((capture, masked))
+        tokio::spawn(
+            async move { masked_capture(&client, sid.as_deref(), &secret_idxs, params).await },
+        )
+        .await
+        .map_err(|_| BrowserError::Internal("screenshot task failed".to_string()))?
     }
 
     /// Report (as a 403) any submission the in-page guard blocked since the last check;
@@ -903,6 +875,72 @@ impl ChromiumBackend {
             Err(_) => Ok(()),
         }
     }
+}
+
+/// `Runtime.evaluate` of `expression`, returning its string value.
+async fn eval_on(client: &CdpClient, sid: Option<&str>, expression: &str) -> Result<String> {
+    let res = client
+        .call_with_session(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": true
+            }),
+            sid,
+        )
+        .await?;
+
+    if let Some(exc) = res.get("exceptionDetails") {
+        let text = exc
+            .get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("JS evaluation exception");
+        return Err(BrowserError::Internal(format!("CDP Runtime error: {text}")));
+    }
+
+    Ok(res
+        .pointer("/result/value")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string())
+}
+
+/// Mask secrets ([`screenshot_mask_js`]), capture, verify that nothing was unmasked or
+/// added during the capture ([`SCREENSHOT_VERIFY_JS`]), and always unmask. Fails
+/// closed: no capture unless masking verifiably succeeded, and the image is discarded
+/// unless the verify step passes.
+async fn masked_capture(
+    client: &CdpClient,
+    sid: Option<&str>,
+    secret_idxs: &[usize],
+    params: Value,
+) -> Result<(Value, u64)> {
+    let masked = match eval_on(client, sid, &screenshot_mask_js(secret_idxs)).await {
+        Ok(res) => check_mask_result(&res),
+        Err(_) => check_mask_result(""),
+    };
+    let outcome = match masked {
+        Ok(n) => match client
+            .call_with_session("Page.captureScreenshot", params, sid)
+            .await
+        {
+            Ok(capture) => {
+                let verified = match eval_on(client, sid, SCREENSHOT_VERIFY_JS).await {
+                    Ok(res) => check_verify_result(&res),
+                    Err(_) => check_verify_result(""),
+                };
+                verified.map(|()| (capture, n))
+            }
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    // Always restore, even if masking, the capture or the verify step failed.
+    if eval_on(client, sid, SCREENSHOT_UNMASK_JS).await.is_err() {
+        tracing::warn!("screenshot: restoring masked field styles failed");
+    }
+    outcome
 }
 
 #[derive(Deserialize)]
@@ -917,26 +955,37 @@ struct PageMetrics {
     href: String,
 }
 
-/// Largest capture edge in CSS pixels for `full_page` (Chromium's max texture size).
+/// Largest capture edge in device pixels (Chromium's max texture size).
 const MAX_CAPTURE_EDGE: f64 = 16_384.0;
 
-/// `Page.captureScreenshot` params for `opts`.
-fn capture_params(opts: &ScreenshotOptions, metrics: &PageMetrics) -> Value {
+/// `Page.captureScreenshot` params for `opts`, and the resulting image pixels per CSS
+/// pixel. A `full_page` clip is scaled down (never refused) so the image has at most
+/// [`MAX_CAPTURE_PIXELS`] device pixels and no edge over [`MAX_CAPTURE_EDGE`]: the
+/// reply then stays far below the CDP message limit, so an oversized page can't end
+/// the connection (and with it the session's page state).
+fn capture_params(opts: &ScreenshotOptions, metrics: &PageMetrics) -> (Value, f64) {
+    let dpr = if metrics.dpr.is_finite() && metrics.dpr > 0.0 {
+        metrics.dpr.min(8.0)
+    } else {
+        1.0
+    };
     let mut params = json!({ "format": opts.format.cdp_name(), "fromSurface": true });
     if opts.format == ScreenshotFormat::Jpeg {
         params["quality"] = json!(opts.effective_quality());
     }
-    if opts.full_page {
-        params["captureBeyondViewport"] = json!(true);
-        params["clip"] = json!({
-            "x": 0,
-            "y": 0,
-            "width": metrics.dw.clamp(1.0, MAX_CAPTURE_EDGE),
-            "height": metrics.dh.clamp(1.0, MAX_CAPTURE_EDGE),
-            "scale": 1,
-        });
+    if !opts.full_page {
+        return (params, dpr);
     }
-    params
+    // CSS size of the page, bounded first so a bogus metric can't overflow anything.
+    let w = metrics.dw.clamp(1.0, MAX_CAPTURE_EDGE * 4.0);
+    let h = metrics.dh.clamp(1.0, MAX_CAPTURE_EDGE * 4.0);
+    let scale = 1.0_f64
+        .min((MAX_CAPTURE_PIXELS / (w * h * dpr * dpr)).sqrt())
+        .min(MAX_CAPTURE_EDGE / (w * dpr))
+        .min(MAX_CAPTURE_EDGE / (h * dpr));
+    params["captureBeyondViewport"] = json!(true);
+    params["clip"] = json!({ "x": 0, "y": 0, "width": w, "height": h, "scale": scale });
+    (params, scale * dpr)
 }
 
 /// Decoded size of standard (padded) base64 data, without decoding it.
@@ -1227,8 +1276,8 @@ impl BrowserBackend for ChromiumBackend {
         self.ensure_live_page().await?;
         self.report_guard_violation().await?;
         let metrics = self.page_metrics().await?;
-        let (mut capture, masked_fields) =
-            self.masked_capture(capture_params(&opts, &metrics)).await?;
+        let (params, image_scale) = capture_params(&opts, &metrics);
+        let (mut capture, masked_fields) = self.spawn_masked_capture(params).await?;
         let data_base64 = match capture.get_mut("data").map(Value::take) {
             Some(Value::String(d)) if !d.is_empty() => d,
             _ => {
@@ -1257,6 +1306,7 @@ impl BrowserBackend for ChromiumBackend {
                 scroll_y: metrics.sy,
             },
             full_page: opts.full_page,
+            image_scale,
             masked_fields,
         })
     }
@@ -1297,8 +1347,11 @@ impl BrowserBackend for ChromiumBackend {
         self.sync_cookies_from_cdp().await;
         let _ = self.refresh_live_snapshot().await;
         self.reapply_hooks_if_host_changed().await;
-        // A submission the click triggered and the in-page guard blocked.
-        self.report_guard_violation().await?;
+        // A submission the click triggered and the guard of the main document or of a
+        // same-origin frame blocked.
+        if let Ok(res) = self.eval_string(FRAMES_GUARD_VIOLATION_JS).await {
+            check_guard_violation(&res)?;
+        }
         Ok(ClickAtResult {
             ok: true,
             url: self
@@ -1329,26 +1382,33 @@ mod tests {
         }
     }
 
+    fn metrics_sized(dw: f64, dh: f64, dpr: f64) -> PageMetrics {
+        PageMetrics {
+            dw,
+            dh,
+            dpr,
+            ..metrics()
+        }
+    }
+
     #[test]
     fn capture_params_per_format_and_full_page() {
-        let p = capture_params(&ScreenshotOptions::default(), &metrics());
+        let (p, image_scale) = capture_params(&ScreenshotOptions::default(), &metrics());
         assert_eq!(
             p,
             json!({ "format": "jpeg", "quality": 80, "fromSurface": true })
         );
-        let p = capture_params(
-            &ScreenshotOptions {
-                format: ScreenshotFormat::Png,
-                quality: Some(5),
-                full_page: true,
-            },
-            &metrics(),
-        );
+        assert_eq!(image_scale, 1.0);
+        let full_png = ScreenshotOptions {
+            format: ScreenshotFormat::Png,
+            quality: Some(5),
+            full_page: true,
+        };
+        let (p, _) = capture_params(&full_png, &metrics());
         assert_eq!(p["format"], "png");
         assert!(p.get("quality").is_none());
         assert_eq!(p["captureBeyondViewport"], true);
         assert_eq!(p["clip"]["width"], 800.0);
-        assert_eq!(p["clip"]["height"], MAX_CAPTURE_EDGE);
         for (q, want) in [
             (Some(-3), 1),
             (Some(0), 1),
@@ -1359,7 +1419,48 @@ mod tests {
                 quality: q,
                 ..ScreenshotOptions::default()
             };
-            assert_eq!(capture_params(&o, &metrics())["quality"], want);
+            assert_eq!(capture_params(&o, &metrics()).0["quality"], want);
+        }
+    }
+
+    /// Device pixels a `full_page` capture with these params covers.
+    fn device_px(p: &Value, dpr: f64) -> (f64, f64) {
+        let c = &p["clip"];
+        let k = c["scale"].as_f64().unwrap() * dpr;
+        (
+            c["width"].as_f64().unwrap() * k,
+            c["height"].as_f64().unwrap() * k,
+        )
+    }
+
+    #[test]
+    fn full_page_capture_is_scaled_to_the_pixel_budget() {
+        let full = ScreenshotOptions {
+            full_page: true,
+            ..ScreenshotOptions::default()
+        };
+        // A small page is captured 1:1.
+        let (p, k) = capture_params(&full, &metrics_sized(1280.0, 2000.0, 1.0));
+        assert_eq!((p["clip"]["scale"].as_f64(), k), (Some(1.0), 1.0));
+        // Huge, tall, wide and high-DPR pages are scaled down, never refused.
+        for (dw, dh, dpr) in [
+            (1440.0, 60_000.0, 1.0),
+            (16_384.0, 16_384.0, 2.0),
+            (1e12, 1e12, 3.0),
+            (200_000.0, 300.0, 1.0),
+            (1440.0, 900.0, f64::NAN),
+        ] {
+            let m = metrics_sized(dw, dh, dpr);
+            let (p, k) = capture_params(&full, &m);
+            let eff_dpr = if dpr.is_finite() { dpr } else { 1.0 };
+            let (w, h) = device_px(&p, eff_dpr);
+            assert!(
+                w * h <= MAX_CAPTURE_PIXELS * 1.0001,
+                "{dw}x{dh}@{dpr}: {w}x{h}"
+            );
+            assert!(w <= MAX_CAPTURE_EDGE + 0.01 && h <= MAX_CAPTURE_EDGE + 0.01);
+            assert!(k > 0.0 && k.is_finite());
+            assert!((k - p["clip"]["scale"].as_f64().unwrap() * eff_dpr).abs() < 1e-9);
         }
     }
 

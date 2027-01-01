@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><title>Mirror</title></head><body>
+<form action="/login" method="POST"><input type="password" name="pw"></form>
+<p>You typed: <span id="mirror"></span></p>
+<script>
+  // A "show password" mirror: the filled value drawn as plain text.
+  document.querySelector("[name=pw]").addEventListener("input", (e) => {
+    document.getElementById("mirror").textContent = e.target.value;
+  });
+</script>
+</body></html>
