@@ -133,7 +133,9 @@ const GUARD_HELPERS_JS: &str = r#"
                     const m = window[Symbol.for("browserd.secretFills")];
                     if (!f || !m) return null;
                     const target = bwdTarget(f, s);
-                    for (const x of document.querySelectorAll("input, textarea")) {
+                    const xs = document.querySelectorAll("input, textarea");
+                    for (let i = 0; i < xs.length; i++) {
+                        const x = xs[i];
                         if (m.has(x) && m.get(x) !== target && bwdOwner(x) === f) return "SECRET_TARGET_MISMATCH";
                     }
                     return null;
@@ -177,13 +179,14 @@ pub fn inject_value_js(idx: usize, value: &str, guard: Option<&SecretFillGuard>)
                     const f = bwdOwner(el);
                     if (f) {{
                         if (bwdTarget(f, null) !== g.form) return "ORIGIN_MISMATCH";
-                        for (const s of document.querySelectorAll("[formaction]")) {{
-                            if (bwdOwner(s) === f && bwdTarget(f, s) !== g.form) return "FORMACTION_MISMATCH";
+                        const fa = document.querySelectorAll("[formaction]");
+                        for (let i = 0; i < fa.length; i++) {{
+                            if (bwdOwner(fa[i]) === f && bwdTarget(f, fa[i]) !== g.form) return "FORMACTION_MISMATCH";
                         }}
                     }}
                     // Record the approved target before the value is set (fails closed).
                     const k = Symbol.for("browserd.secretFills");
-                    if (!window[k]) Object.defineProperty(window, k, {{ value: new WeakMap() }});
+                    window[k] = window[k] || new WeakMap();
                     window[k].set(el, g.form);
                 }}
                 const proto = el.tagName === "TEXTAREA"

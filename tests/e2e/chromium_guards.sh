@@ -37,20 +37,24 @@ req() {
     -H "Authorization: Bearer e2e" -H 'Content-Type: application/json' ${3:+-d "$3"}
 }
 expect() {
-  local want=$1 got
+  local want=$1 got shown
   shift
   got=$(req "$@")
+  # Never echo request bodies of admin calls (they carry secret values).
+  case "$2" in /admin/*) shown="" ;; *) shown=${3:-} ;; esac
   if [ "$got" != "$want" ]; then
-    echo "FAIL: $1 $2 ${3:-} -> $got (want $want)"
+    echo "FAIL: $1 $2 $shown -> $got (want $want)"
     cat "$body"
     echo
     exit 1
   fi
-  echo "ok: $1 $2 ${3:-} -> $got"
+  echo "ok: $1 $2 $shown -> $got"
 }
 ref() { jq -r --arg n "$1" '[.elements[] | select(.name == $n)][0].ref_id' "$body"; }
 nav() { expect 200 POST "/sessions/$sid/navigate" "{\"url\":\"$1\"}"; }
 fill() { expect "$1" POST "/sessions/$sid/fill_secret" "{\"ref\":\"$2\",\"secret_handle\":\"e2e_pass\"}"; }
+# because TEXT: the 403 must come from the expected guard
+because() { grep -q "$1" "$body" || { echo "FAIL: 403 for another reason:"; cat "$body"; exit 1; }; }
 
 expect 200 POST /admin/secrets \
   "{\"action\":\"put\",\"handle\":\"e2e_pass\",\"kind\":\"password\",\"value\":\"E2e-Pass-Not-Real-1\",\"allowed_origins\":[\"$A\"],\"ephemeral\":true}"
@@ -60,10 +64,12 @@ sid=$(jq -r .session_id "$body")
 echo "== formaction on a button outside the form (form=\"id\") -> 403"
 nav "$A/formaction.html"
 fill 403 "$(ref pw)"
+because "a formaction on the form"
 
 echo "== input outside the form joins an evil-action form via form=\"id\" -> 403"
 nav "$A/form-attr.html"
 fill 403 "$(ref pw)"
+because "live page or form origin"
 
 echo "== password field turned into a text field after the snapshot -> 403"
 nav "$A/typeswap.html"
@@ -71,12 +77,14 @@ jq -e '.elements[] | select(.name == "pw") | .input_type == "password"' "$body" 
 r=$(ref pw)
 sleep 4
 fill 403 "$r"
+because "live element type"
 
 echo "== JS redirect to another origin after the snapshot -> 403"
 nav "$A/redirect-later.html"
 r=$(ref pw)
 sleep 4
 fill 403 "$r"
+because "live page or form origin"
 
 echo "== fill OK; submitter injected afterwards targets another origin -> click 403"
 nav "$A/login.html"
@@ -86,6 +94,7 @@ go=$(ref go)
 signin=$(ref signin)
 test "$go" != null
 expect 403 POST "/sessions/$sid/click" "{\"ref\":\"$go\"}"
+because "would submit a filled secret"
 expect 200 POST "/sessions/$sid/click" "{\"ref\":\"$signin\"}"
 grep -q POSTED "$body"
 
