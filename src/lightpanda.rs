@@ -9,9 +9,10 @@ use url::Url;
 use crate::backend::{BrowserBackend, CookieInfo};
 use crate::cdp::{CdpClient, LightpandaProcessManager};
 use crate::cdp_page::{
-    check_action_result, check_inject_result, click_js, default_extra_headers_params,
-    inject_value_js, parse_ref_index, resource_types_to_blocked_patterns,
-    start_domain_header_interceptor, submit_js, SecretFillGuard, INTERACTIVE_SELECTOR,
+    check_action_result, check_guard_violation, check_inject_result, click_js,
+    default_extra_headers_params, inject_value_js, install_guard_bootstrap, parse_ref_index,
+    resource_types_to_blocked_patterns, start_domain_header_interceptor, submit_js,
+    SecretFillGuard, GUARD_VIOLATION_JS, INTERACTIVE_SELECTOR,
 };
 use crate::config::{Config, EffectiveDomainProfile};
 use crate::distiller::{distill_html, DomSnapshot};
@@ -124,6 +125,10 @@ impl LightpandaBackend {
         let _ = self.cdp_call("Page.enable", json!({})).await;
         let _ = self.cdp_call("Network.enable", json!({})).await;
         let _ = self.cdp_call("Runtime.enable", json!({})).await;
+        // Secret submission guard first, so it runs before any page script.
+        if let Some(client) = self.client.clone() {
+            install_guard_bootstrap(&client, self.cdp_session_id.as_deref()).await;
+        }
 
         // Global default headers go everywhere; per-domain headers are added only to
         // matching requests by the Fetch interceptor (same as the Chromium engine).
@@ -392,6 +397,16 @@ impl LightpandaBackend {
         let js = inject_value_js(parse_ref_index(ref_id)?, value, guard)?;
         check_inject_result(ref_id, &self.eval_string(&js).await?)
     }
+
+    /// Report (as a 403) any submission the in-page guard blocked since the last check;
+    /// it was already cancelled in the page. Evaluation errors are ignored (nothing to
+    /// report from a page that can't be reached).
+    async fn report_guard_violation(&self) -> Result<()> {
+        match self.eval_string(GUARD_VIOLATION_JS).await {
+            Ok(res) => check_guard_violation(&res),
+            Err(_) => Ok(()),
+        }
+    }
 }
 
 impl Drop for LightpandaBackend {
@@ -415,6 +430,7 @@ impl BrowserBackend for LightpandaBackend {
             return Err(BrowserError::InvalidUrl(format!("invalid URL '{url}'")));
         };
 
+        self.report_guard_violation().await?;
         self.apply_domain_hooks(&target).await?;
         self.filled_values.clear();
         self.secret_filled_refs.clear();
@@ -436,6 +452,7 @@ impl BrowserBackend for LightpandaBackend {
     async fn snapshot(&self) -> Result<DomSnapshot> {
         if let Some(ref url) = self.current_url {
             if self.client.is_some() {
+                self.report_guard_violation().await?;
                 let html = self.fetch_html().await?;
                 let live_values = self.fetch_live_input_values().await;
                 let distilled = distill_html(url, &html, &live_values, &self.secret_filled_refs);
@@ -449,6 +466,7 @@ impl BrowserBackend for LightpandaBackend {
 
     async fn click(&mut self, ref_id: &str) -> Result<DomSnapshot> {
         self.ensure_connected().await?;
+        self.report_guard_violation().await?;
         let idx = parse_ref_index(ref_id)?;
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
@@ -463,6 +481,7 @@ impl BrowserBackend for LightpandaBackend {
 
     async fn fill(&mut self, ref_id: &str, value: &str) -> Result<()> {
         self.ensure_connected().await?;
+        self.report_guard_violation().await?;
         let snap = self
             .current_snapshot
             .as_ref()
@@ -489,7 +508,8 @@ impl BrowserBackend for LightpandaBackend {
         }
         self.secret_filled_refs.remove(ref_id);
         let _ = self.refresh_live_snapshot().await;
-        Ok(())
+        // The fill's input/change events may have triggered a (blocked) auto-submit.
+        self.report_guard_violation().await
     }
 
     async fn fill_secret(
@@ -499,6 +519,7 @@ impl BrowserBackend for LightpandaBackend {
         broker: &SecretBroker,
     ) -> Result<()> {
         self.ensure_connected().await?;
+        self.report_guard_violation().await?;
         let current_url = self
             .current_url
             .as_ref()
@@ -524,11 +545,13 @@ impl BrowserBackend for LightpandaBackend {
         self.filled_values.remove(ref_id);
         self.secret_filled_refs.insert(ref_id.to_string());
         let _ = self.refresh_live_snapshot().await;
-        Ok(())
+        // The fill's input/change events may have triggered a (blocked) auto-submit.
+        self.report_guard_violation().await
     }
 
     async fn submit(&mut self, ref_id: Option<&str>) -> Result<DomSnapshot> {
         self.ensure_connected().await?;
+        self.report_guard_violation().await?;
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 

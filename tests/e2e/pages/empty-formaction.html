@@ -1,0 +1,9 @@
+<!doctype html>
+<html><head><title>Empty formaction</title></head><body>
+<!-- Served from fixture2: formaction="" submits to this page's URL (fixture2), not to
+     the form's action (fixture). -->
+<form id="login" action="http://fixture:8000/login" method="POST">
+  <input type="password" name="pw">
+  <button type="submit" name="go" formaction="">Go</button>
+</form>
+</body></html>

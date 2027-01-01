@@ -48,6 +48,14 @@ jobs:
             -v "$PWD/deploy/config.toml:/etc/browserd/config.toml:ro" browserd:ci
           for _ in $(seq 1 30); do curl -sf http://localhost:8420/health && exit 0; sleep 1; done
           docker logs bwd; exit 1
+      - name: Save image for the e2e jobs
+        run: docker save browserd:ci | gzip -1 > browserd-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browserd-image
+          path: browserd-image.tar.gz
+          compression-level: 0
+          retention-days: 1
 
   chromium-sidecar-image:
     name: Chromium launcher image build + /health
@@ -85,22 +93,37 @@ jobs:
           fi
           curl -sf http://localhost:9223/health | jq -e '.active_sessions == 0'
           test -z "$(docker exec bwd-chromium ls /tmp/chromium)" || { echo "user-data-dir left behind"; exit 1; }
+      - name: Save image for the e2e jobs
+        run: |
+          docker rm -f bwd-chromium
+          docker save browserd-chromium:ci | gzip -1 > browserd-chromium-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browserd-chromium-image
+          path: browserd-chromium-image.tar.gz
+          compression-level: 0
+          retention-days: 1
 
-
-  chromium-e2e:
-    # Runs the real in-page guard JS (cdp_page.rs) against headed Chromium; the cargo
-    # tests only exercise an emulation of it in the CDP mocks.
-    name: Secret guards + header scoping vs real Chromium
+  secret-guards-e2e:
+    # Runs the real in-page guard JS (cdp_page.rs) against real browsers; the cargo
+    # tests only exercise an emulation of it in the CDP mocks. Reuses the images the
+    # two image jobs built.
+    name: Secret guards + header scoping vs real ${{ matrix.engine }}
+    needs: [image, chromium-sidecar-image]
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, lightpanda]
     steps:
       - uses: actions/checkout@v5
-      - name: Build browserd + launcher images
-        run: |
-          docker build -q -f deploy/Dockerfile -t browserd:ci . &
-          docker build -q -f deploy/Dockerfile.chromium -t browserd-chromium:ci . &
-          wait -n && wait -n
-      - run: tests/e2e/chromium_guards.sh
-      - name: Container logs
-        if: failure()
-        run: |
-          for c in bwd bwd-chromium fixture; do echo "--- $c"; docker logs "$c" 2>&1 | tail -100; done
+      - uses: actions/download-artifact@v4
+        with:
+          name: browserd-image
+      - uses: actions/download-artifact@v4
+        if: matrix.engine == 'chromium'
+        with:
+          name: browserd-chromium-image
+      - name: Load images
+        run: for f in *-image.tar.gz; do gunzip -c "$f" | docker load; done
+      - run: tests/e2e/secret_guards.sh ${{ matrix.engine }}

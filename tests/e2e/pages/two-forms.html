@@ -1,0 +1,14 @@
+<!doctype html>
+<html><head><title>Two forms</title></head><body>
+<form id="login" action="/login" method="POST">
+  <input type="password" name="pw">
+  <button type="submit" name="signin">Sign In</button>
+</form>
+<!-- Unrelated form to another origin with an *empty* password field: holds no secret,
+     so submitting it must not be refused. -->
+<form id="register" action="http://fixture2:8000/register" method="POST">
+  <input type="text" name="email" value="someone@example.test">
+  <input type="password" name="newpw">
+  <button type="submit" name="register">Register</button>
+</form>
+</body></html>
