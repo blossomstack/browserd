@@ -65,7 +65,12 @@ idle_timeout_secs = 300
 max_sessions = 2
 # Idle timeout in seconds (env: BROWSERD_CHROMIUM_IDLE_TIMEOUT_SECS, default: 300)
 idle_timeout_secs = 300
-# Human takeover VNC idle timeout & hard max TTL in seconds (defaults: 300 / 900)
+# How long an unopened human takeover link stays valid, in seconds
+# (env: BROWSERD_TAKEOVER_TOKEN_TTL_SECS, default: 900). The session idle reaper skips a
+# session while its link is pending or in use, so the session always outlives the link.
+takeover_token_ttl_secs = 900
+# Once opened: takeover idle timeout & hard max duration (counted from opening) in seconds
+# (env: BROWSERD_TAKEOVER_IDLE_TIMEOUT_SECS / BROWSERD_TAKEOVER_MAX_TTL_SECS, defaults: 300 / 900)
 takeover_idle_timeout_secs = 300
 takeover_max_ttl_secs = 900
 viewport_width = 1440

@@ -17,7 +17,7 @@ use browserd::auth::sha256_prefixed_hex;
 use browserd::config::{ChromiumConfig, Config, McpAuthMode, McpClientConfig, McpConfig};
 use browserd::secrets::SecretBroker;
 use browserd::server::{build_router, AppState};
-use browserd::takeover::TAKEOVER_CLAIM_COOKIE;
+use browserd::takeover::{TakeoverEndReason, TakeoverManager, TAKEOVER_CLAIM_COOKIE};
 
 #[derive(Default)]
 struct MockLauncherState {
@@ -454,7 +454,11 @@ async fn takeover_lifecycle_single_use_mobile_ui_and_blocks_agent() {
         .await
         .unwrap();
     assert_eq!(done_ok.status(), StatusCode::OK);
-    assert_eq!(mock.lock().await.vnc_stopped, vec!["launch-test-1"]);
+    // Claim restarted x11vnc once (stop+start); Done stops it again.
+    assert_eq!(
+        mock.lock().await.vnc_stopped,
+        vec!["launch-test-1", "launch-test-1"]
+    );
 
     // Token reuse after /done returns 410 Gone (both without and WITH the claim cookie).
     let reused = app
@@ -498,7 +502,10 @@ async fn downloads_metadata_only_mcp_and_admin_only_fetch_delete() {
         )
         .await
         .unwrap();
-    let _ = state.takeover.cancel_for_session(&sid).await;
+    let _ = state
+        .takeover
+        .cancel_for_session(&sid, TakeoverEndReason::SessionClosed)
+        .await;
 
     let key_bytes = b"-----BEGIN PRIVATE KEY-----\nSECRET_APPLE_P8\n-----END PRIVATE KEY-----\n";
     {
@@ -661,4 +668,339 @@ async fn downloads_metadata_only_mcp_and_admin_only_fetch_delete() {
     )
     .unwrap();
     assert_eq!(del_body["deleted"], true);
+}
+
+const BROWSER_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) \
+                          AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+
+/// Issue a takeover via the admin API; returns the full admin JSON response.
+async fn admin_issue_takeover(app: &Router, sid: &str) -> Value {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/admin/sessions/{sid}/takeover"))
+                .header(header::AUTHORIZATION, "Bearer admin-secret-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 8192).await.unwrap()).unwrap()
+}
+
+async fn get_page(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    ua: &str,
+) -> (StatusCode, Option<String>, String) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::USER_AGENT, ua)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let set_cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .map(|v| v.to_str().unwrap().to_string());
+    let body = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    (status, set_cookie, body)
+}
+
+#[tokio::test]
+async fn head_and_link_preview_bots_do_not_redeem_token() {
+    let (launcher_url, _mock) = spawn_mock_launcher().await;
+    let state = make_app_state(launcher_url);
+    let app = build_router(state.clone());
+    let sid = create_chromium_session(&app).await;
+    let issued = admin_issue_takeover(&app, &sid).await;
+    let rel = issued["relative_url"].as_str().unwrap().to_string();
+    let token = rel
+        .trim_start_matches("/takeover/")
+        .trim_end_matches('/')
+        .to_string();
+
+    // HEAD (from any UA) never redeems.
+    for _ in 0..3 {
+        let (status, cookie, _) = get_page(&app, "HEAD", &rel, BROWSER_UA).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cookie.is_none());
+    }
+
+    // Unfurl bots get a static preview page with no secrets and no claim cookie.
+    for ua in [
+        "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+        "Twitterbot/1.0",
+        "facebookexternalhit/1.1",
+        "TelegramBot (like TwitterBot)",
+        "WhatsApp/2.23.20.0 A",
+        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+        "Mozilla/5.0 (Macintosh) AppleWebKit/601.2.4 facebookexternalhit/1.1 Facebot Twitterbot/1.0",
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    ] {
+        let (status, cookie, body) = get_page(&app, "GET", &rel, ua).await;
+        assert_eq!(status, StatusCode::OK, "{ua}");
+        assert!(cookie.is_none(), "{ua} got a claim cookie");
+        assert!(body.contains("one-time browserd takeover link"), "{ua}");
+        assert!(!body.contains(&token), "{ua}: preview leaked the token");
+        assert!(!body.contains("rfb.js"), "{ua}: preview served the viewer");
+    }
+
+    // The real browser still redeems the (single-use) token afterwards.
+    let (status, cookie, body) = get_page(&app, "GET", &rel, BROWSER_UA).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cookie.unwrap().contains(TAKEOVER_CLAIM_COOKIE));
+    assert!(body.contains("rfb.js"));
+
+    // A spoofed bot UA can never get the viewer or a cookie: it only skips redemption.
+    let (status, cookie, body) = get_page(&app, "GET", &rel, "Slackbot 1.0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cookie.is_none());
+    assert!(!body.contains("rfb.js"));
+
+    // Still single-use for real browsers.
+    let (status, cookie, body) = get_page(&app, "GET", &rel, BROWSER_UA).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(cookie.is_none());
+    assert!(body.contains("data-category=\"already_used\""), "{body}");
+}
+
+#[tokio::test]
+async fn token_ttl_defaults_to_15_minutes_and_is_configurable() {
+    assert_eq!(ChromiumConfig::default().takeover_token_ttl_secs, 900);
+
+    let (launcher_url, _mock) = spawn_mock_launcher().await;
+    let state = make_app_state(launcher_url.clone());
+    assert_eq!(
+        state.takeover.token_ttl(),
+        std::time::Duration::from_secs(900)
+    );
+    let app = build_router(state.clone());
+    let sid = create_chromium_session(&app).await;
+    let issued = admin_issue_takeover(&app, &sid).await;
+    assert_eq!(issued["token_ttl_secs"], 900);
+    assert!(issued["expires_at"].as_str().is_some());
+
+    let mut cfg = (*make_app_state(launcher_url.clone()).config).clone();
+    cfg.chromium.takeover_token_ttl_secs = 1800;
+    let state = AppState::new(
+        Arc::new(cfg),
+        Arc::new(SecretBroker::new_in_memory()),
+        Some("admin-secret-tok".to_string()),
+    );
+    assert_eq!(
+        state.takeover.token_ttl(),
+        std::time::Duration::from_secs(1800)
+    );
+    let app = build_router(state);
+    let sid = create_chromium_session(&app).await;
+    let issued = admin_issue_takeover(&app, &sid).await;
+    assert_eq!(issued["token_ttl_secs"], 1800);
+}
+
+#[tokio::test]
+async fn idle_reaper_exempts_session_while_takeover_pending() {
+    let (launcher_url, mock) = spawn_mock_launcher().await;
+    let mut cfg = (*make_app_state(launcher_url).config).clone();
+    // Every session is "idle" on every tick.
+    cfg.server.idle_timeout_secs = 0;
+    let mut state = AppState::new(
+        Arc::new(cfg),
+        Arc::new(SecretBroker::new_in_memory()),
+        Some("admin-secret-tok".to_string()),
+    );
+    state.takeover = Arc::new(TakeoverManager::new(
+        std::time::Duration::from_millis(300),
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(60),
+    ));
+    let app = build_router(state.clone());
+    let sid = create_chromium_session(&app).await;
+    let issued = admin_issue_takeover(&app, &sid).await;
+    let rel = issued["relative_url"].as_str().unwrap().to_string();
+
+    // Pending takeover: not reaped, and the launcher's x11vnc/Chromium are kept alive.
+    let started_before = mock.lock().await.vnc_started.len();
+    assert_eq!(state.reap_idle().await, 0);
+    assert_eq!(state.session_count().await, 1);
+    assert!(mock.lock().await.vnc_started.len() > started_before);
+
+    // Bounded: once the unopened-token TTL passes, the takeover ends and the session is
+    // reaped normally.
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert_eq!(state.reap_idle().await, 1);
+    assert_eq!(state.session_count().await, 0);
+    let (status, _, body) = get_page(&app, "GET", &rel, BROWSER_UA).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(body.contains("data-reason=\"token_ttl\""), "{body}");
+    assert!(body.contains("Takeover link expired"));
+
+    // Without a takeover the same session is reaped on the first tick.
+    let sid2 = create_chromium_session(&app).await;
+    assert!(!sid2.is_empty());
+    assert_eq!(state.reap_idle().await, 1);
+    assert_eq!(state.session_count().await, 0);
+}
+
+#[tokio::test]
+async fn idle_reaper_exempts_session_while_takeover_active() {
+    let (launcher_url, _mock) = spawn_mock_launcher().await;
+    let mut cfg = (*make_app_state(launcher_url).config).clone();
+    cfg.server.idle_timeout_secs = 0;
+    let state = AppState::new(
+        Arc::new(cfg),
+        Arc::new(SecretBroker::new_in_memory()),
+        Some("admin-secret-tok".to_string()),
+    );
+    let app = build_router(state.clone());
+    let sid = create_chromium_session(&app).await;
+    let issued = admin_issue_takeover(&app, &sid).await;
+    let rel = issued["relative_url"].as_str().unwrap().to_string();
+    let (status, cookie, _) = get_page(&app, "GET", &rel, BROWSER_UA).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cookie.is_some());
+
+    assert_eq!(state.reap_idle().await, 0);
+    assert_eq!(state.session_count().await, 1);
+    assert!(state.takeover.is_active(&sid).await);
+}
+
+#[tokio::test]
+async fn ended_link_page_states_each_reason() {
+    let (launcher_url, _mock) = spawn_mock_launcher().await;
+    let state = make_app_state(launcher_url);
+    let app = build_router(state.clone());
+
+    // Not found.
+    let (status, _, body) = get_page(
+        &app,
+        "GET",
+        &format!("/takeover/{}/", "c".repeat(64)),
+        BROWSER_UA,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("data-category=\"not_found\""), "{body}");
+    assert!(body.contains("Takeover link not found"));
+
+    // Session closed (agent/admin DELETE) while the link is still pending.
+    let sid = create_chromium_session(&app).await;
+    let rel = admin_issue_takeover(&app, &sid).await["relative_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/sessions/{sid}"))
+                .header(header::AUTHORIZATION, "Bearer agent-bearer-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(del.status().is_success(), "{}", del.status());
+    let (status, _, body) = get_page(&app, "GET", &rel, BROWSER_UA).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(body.contains("data-reason=\"session_closed\""), "{body}");
+    assert!(body.contains("Browser session closed"));
+
+    // Session reaped while the link is pending.
+    let sid = create_chromium_session(&app).await;
+    let rel = admin_issue_takeover(&app, &sid).await["relative_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    state
+        .close_session_with_reason(&sid, TakeoverEndReason::SessionReaped)
+        .await
+        .unwrap();
+    let (status, _, body) = get_page(&app, "GET", &rel, BROWSER_UA).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(body.contains("data-reason=\"session_reaped\""), "{body}");
+    assert!(body.contains("data-category=\"session_closed\""));
+
+    // Superseded by a newer link.
+    let sid = create_chromium_session(&app).await;
+    let old_rel = admin_issue_takeover(&app, &sid).await["relative_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new_rel = admin_issue_takeover(&app, &sid).await["relative_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = get_page(&app, "GET", &old_rel, BROWSER_UA).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(body.contains("data-reason=\"superseded\""), "{body}");
+
+    // Already used: claimed elsewhere, then completed via Done.
+    let (status, cookie, _) = get_page(&app, "GET", &new_rel, BROWSER_UA).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie_kv = cookie.unwrap().split(';').next().unwrap().to_string();
+    let (status, _, body) = get_page(&app, "GET", &new_rel, BROWSER_UA).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(body.contains("data-reason=\"claimed_elsewhere\""), "{body}");
+    assert!(body.contains("Takeover link already used"));
+    let done = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{new_rel}done"))
+                .header(header::ORIGIN, "https://browserd.lan.tthh.ca")
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::OK);
+    let (status, _, body) = get_page(&app, "GET", &new_rel, BROWSER_UA).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(body.contains("data-reason=\"done\""), "{body}");
+    assert!(body.contains("data-category=\"already_used\""));
+
+    // JSON endpoints carry the same machine-readable reason.
+    let done_again = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{new_rel}done"))
+                .header(header::ORIGIN, "https://browserd.lan.tthh.ca")
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done_again.status(), StatusCode::GONE);
+    let j: Value = serde_json::from_slice(
+        &axum::body::to_bytes(done_again.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(j["reason"], "done");
+    assert_eq!(j["category"], "already_used");
 }

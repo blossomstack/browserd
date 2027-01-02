@@ -37,7 +37,8 @@ use crate::session_jar::{
     delete_profile, list_profiles, parse_cookies_input, validate_profile_name, SessionJar,
 };
 use crate::takeover::{
-    extract_claim_cookie, takeover_page_html, TakeoverHandle, TakeoverLookupError, TakeoverManager,
+    extract_claim_cookie, is_link_preview_request, takeover_ended_html, takeover_page_html,
+    takeover_preview_html, TakeoverEndReason, TakeoverHandle, TakeoverLookupError, TakeoverManager,
     TAKEOVER_CLAIM_COOKIE,
 };
 use crate::ui;
@@ -115,6 +116,7 @@ impl AppState {
         );
         let grant_validator = Arc::new(GrantValidator::from_config(&config.secret_broker));
         let takeover = Arc::new(TakeoverManager::new(
+            StdDuration::from_secs(config.chromium.takeover_token_ttl_secs.clamp(10, 86_400)),
             StdDuration::from_secs(config.chromium.takeover_idle_timeout_secs.clamp(10, 86_400)),
             StdDuration::from_secs(config.chromium.takeover_max_ttl_secs.clamp(10, 86_400)),
         ));
@@ -498,7 +500,18 @@ impl AppState {
     }
 
     pub async fn close_session(&self, id: &str) -> Result<()> {
-        if let Some(handle) = self.takeover.cancel_for_session(id).await {
+        self.close_session_with_reason(id, TakeoverEndReason::SessionClosed)
+            .await
+    }
+
+    /// Close a session; any pending/active takeover link is tombstoned with `reason` so the
+    /// human sees why it stopped working.
+    pub async fn close_session_with_reason(
+        &self,
+        id: &str,
+        reason: TakeoverEndReason,
+    ) -> Result<()> {
+        if let Some(handle) = self.takeover.cancel_for_session(id, reason).await {
             self.chromium_launcher
                 .stop_vnc(&handle.launcher_session_id)
                 .await;
@@ -531,6 +544,9 @@ impl AppState {
             let guard = b.lock().await;
             guard.sync_cookies_after_takeover().await;
         }
+        // Give the agent a full idle window to resume after the human is done (or the link
+        // expired), instead of reaping the session on the very next tick.
+        self.touch_session(&handle.session_id).await;
         tracing::info!(
             session_id = %handle.session_id,
             "human takeover ended; control returned to agent"
@@ -582,8 +598,10 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(200).collect::<String>());
+        let expires_at = Utc::now() + Duration::seconds(issued.token_ttl_secs as i64);
         tracing::info!(
             session_id = %session_id,
+            token_ttl_secs = issued.token_ttl_secs,
             idle_timeout_secs = issued.idle_timeout_secs,
             max_ttl_secs = issued.max_ttl_secs,
             has_reason = clean_reason.is_some(),
@@ -594,9 +612,16 @@ impl AppState {
             "session_id": session_id,
             "takeover_url": takeover_url,
             "relative_url": relative_url,
+            "token_ttl_secs": issued.token_ttl_secs,
+            "expires_at": expires_at.to_rfc3339(),
             "idle_timeout_secs": issued.idle_timeout_secs,
             "max_ttl_secs": issued.max_ttl_secs,
-            "message": "Open takeover_url in a browser to take manual control. Agent actions on this session are paused until you click 'Done — Resume Agent' or the token expires."
+            "message": format!(
+                "Open takeover_url in a browser within {} minutes to take manual control. \
+                 Agent actions on this session are paused until you click 'Done — Resume Agent' \
+                 or the link expires.",
+                issued.token_ttl_secs.div_ceil(60)
+            )
         });
         if let Some(r) = clean_reason {
             resp["reason"] = json!(r);
@@ -660,12 +685,33 @@ impl AppState {
     /// Reap sessions idle longer than `config.server.idle_timeout_secs`, enforce
     /// grant expiry caps and S14 periodic re-introspection, and reap any idle
     /// spawned Lightpanda process. Returns number of reaped sessions.
+    ///
+    /// A session with a pending or active human takeover is exempt from the idle reaper:
+    /// waiting for the human is not agent inactivity. The exemption is bounded by the
+    /// takeover's own expiry (unopened-token TTL, then idle timeout / max TTL once opened);
+    /// when the takeover ends the session gets a fresh idle window and is reaped normally.
     pub async fn reap_idle(&self) -> usize {
+        // End expired takeovers first so their sessions lose the exemption below.
+        for handle in self.takeover.reap_expired().await {
+            tracing::info!(
+                session_id = %handle.session_id,
+                "human takeover expired"
+            );
+            self.finish_takeover_handle(&handle).await;
+        }
+        let live_takeovers = self.takeover.live_takeovers().await;
+        self.keep_takeover_launchers_alive(&live_takeovers).await;
+        let exempt: std::collections::HashSet<&str> =
+            live_takeovers.iter().map(|(sid, _)| sid.as_str()).collect();
+
         let timeout = StdDuration::from_secs(self.config.server.idle_timeout_secs);
         let mut expired_ids = Vec::new();
         {
             let sessions = self.sessions.read().await;
             for (id, rec) in sessions.iter() {
+                if exempt.contains(id.as_str()) {
+                    continue;
+                }
                 if rec.last_activity.lock().await.elapsed() >= timeout {
                     expired_ids.push(id.clone());
                 }
@@ -673,17 +719,70 @@ impl AppState {
         }
         let mut reaped = 0;
         for id in expired_ids {
-            if self.close_session(&id).await.is_ok() {
+            if self
+                .close_session_with_reason(&id, TakeoverEndReason::SessionReaped)
+                .await
+                .is_ok()
+            {
                 tracing::info!("reaped idle browserd session {id}");
                 reaped += 1;
             }
         }
         reaped += self.recheck_grants().await;
-        for handle in self.takeover.reap_expired().await {
-            self.finish_takeover_handle(&handle).await;
-        }
         self.lp_manager.reap_if_idle().await;
         reaped
+    }
+
+    /// Refresh the launcher's x11vnc + Chromium idle timers for every live takeover. The
+    /// launcher has its own (shorter) idle reapers, which would otherwise kill the browser
+    /// behind a link that is still waiting to be opened. browserd's takeover TTLs stay the
+    /// authority; the launcher limits remain a backstop if browserd goes away.
+    async fn keep_takeover_launchers_alive(&self, live: &[(String, String)]) {
+        if !self.config.chromium.is_configured() {
+            return;
+        }
+        for (session_id, launcher_id) in live {
+            if let Err(e) = self.chromium_launcher.start_vnc(launcher_id).await {
+                tracing::warn!(
+                    session_id = %session_id,
+                    "failed to refresh launcher x11vnc for pending takeover: {e}"
+                );
+            }
+        }
+    }
+
+    async fn touch_session(&self, id: &str) {
+        let last_activity = {
+            let sessions = self.sessions.read().await;
+            sessions.get(id).map(|r| Arc::clone(&r.last_activity))
+        };
+        if let Some(la) = last_activity {
+            *la.lock().await = Instant::now();
+        }
+    }
+
+    /// Restart x11vnc when a link is first opened so the launcher's own VNC max-TTL clock
+    /// starts at the claim (matching browserd's), not at issue time.
+    async fn restart_vnc_for_claim(&self, handle: &TakeoverHandle) {
+        self.chromium_launcher
+            .stop_vnc(&handle.launcher_session_id)
+            .await;
+        if let Err(e) = self
+            .chromium_launcher
+            .start_vnc(&handle.launcher_session_id)
+            .await
+        {
+            tracing::warn!(
+                session_id = %handle.session_id,
+                "failed to restart launcher x11vnc on takeover claim: {e}"
+            );
+        }
+        // Session closed / Done raced with the restart: don't leave x11vnc running.
+        if !self.takeover.is_live_hash(&handle.token_hash).await {
+            self.chromium_launcher
+                .stop_vnc(&handle.launcher_session_id)
+                .await;
+        }
     }
 
     /// Enforce S14 on all active grant-backed sessions:
@@ -709,7 +808,11 @@ impl AppState {
                 let token_id = g.token_id.clone();
                 let profile = g.profile.clone();
                 drop(g);
-                if self.close_session(&id).await.is_ok() {
+                if self
+                    .close_session_with_reason(&id, TakeoverEndReason::SessionReaped)
+                    .await
+                    .is_ok()
+                {
                     tracing::info!(
                         session_id = %id,
                         profile = %profile,
@@ -740,7 +843,11 @@ impl AppState {
                     }
                     if g.is_expired() {
                         drop(g);
-                        if self.close_session(&id).await.is_ok() {
+                        if self
+                            .close_session_with_reason(&id, TakeoverEndReason::SessionReaped)
+                            .await
+                            .is_ok()
+                        {
                             closed += 1;
                         }
                     }
@@ -749,7 +856,11 @@ impl AppState {
                     let token_id = g.token_id.clone();
                     let profile = g.profile.clone();
                     drop(g);
-                    if self.close_session(&id).await.is_ok() {
+                    if self
+                        .close_session_with_reason(&id, TakeoverEndReason::SessionReaped)
+                        .await
+                        .is_ok()
+                    {
                         tracing::warn!(
                             session_id = %id,
                             profile = %profile,
@@ -776,7 +887,12 @@ impl AppState {
                         reason = %reason,
                         "periodic sbt_ grant re-introspection failed"
                     );
-                    if should_close && self.close_session(&id).await.is_ok() {
+                    if should_close
+                        && self
+                            .close_session_with_reason(&id, TakeoverEndReason::SessionReaped)
+                            .await
+                            .is_ok()
+                    {
                         tracing::warn!(
                             session_id = %id,
                             profile = %profile,
@@ -1443,20 +1559,100 @@ fn is_https_request(config: &Config, headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+fn takeover_err_status(err: &TakeoverLookupError) -> StatusCode {
+    match err {
+        TakeoverLookupError::NotFound => StatusCode::NOT_FOUND,
+        TakeoverLookupError::Gone(_) => StatusCode::GONE,
+    }
+}
+
+/// JSON error for the ws / asset / done endpoints.
 fn takeover_err_response(err: TakeoverLookupError) -> Response {
-    let (status, msg) = match err {
-        TakeoverLookupError::NotFound => (StatusCode::NOT_FOUND, "takeover link not found"),
-        TakeoverLookupError::Gone(m) => (StatusCode::GONE, m),
-    };
     (
-        status,
+        takeover_err_status(&err),
         [
             (header::CACHE_CONTROL, "no-store"),
             (header::REFERRER_POLICY, "no-referrer"),
         ],
-        Json(json!({ "error": msg })),
+        Json(json!({
+            "error": err.message(),
+            "category": err.category(),
+            "reason": err.reason(),
+        })),
     )
         .into_response()
+}
+
+/// Human-readable HTML error for the takeover page itself (opened in a browser).
+fn takeover_err_page(err: TakeoverLookupError) -> Response {
+    (
+        takeover_err_status(&err),
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            ),
+        ],
+        takeover_ended_html(&err),
+    )
+        .into_response()
+}
+
+/// Sanitize an untrusted header value for logging: printable ASCII only, bounded length.
+fn log_safe_header(headers: &HeaderMap, name: impl header::AsHeaderName) -> String {
+    let Some(v) = headers.get(name) else {
+        return "-".to_string();
+    };
+    let s: String = String::from_utf8_lossy(v.as_bytes())
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .take(256)
+        .collect();
+    if s.is_empty() {
+        "-".to_string()
+    } else {
+        s
+    }
+}
+
+/// Audit log for every takeover redemption attempt. Never logs the token or URL path.
+fn log_takeover_attempt(
+    endpoint: &'static str,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    session_id: Option<&str>,
+    result: &str,
+) {
+    tracing::info!(
+        target: "browserd::takeover_audit",
+        at = %Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        endpoint,
+        method = %method,
+        remote_ip = %peer.map(|p| p.ip().to_string()).unwrap_or_else(|| "-".to_string()),
+        forwarded_for = %log_safe_header(headers, "x-forwarded-for"),
+        user_agent = %log_safe_header(headers, header::USER_AGENT),
+        session_id = session_id.unwrap_or("-"),
+        result,
+        "takeover redemption attempt"
+    );
+}
+
+fn takeover_result_code(r: &std::result::Result<(), TakeoverLookupError>) -> String {
+    match r {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("rejected:{}", e.reason()),
+    }
 }
 
 async fn admin_start_takeover_handler(
@@ -1570,14 +1766,65 @@ fn verify_ws_origin(config: &Config, headers: &HeaderMap) -> bool {
 
 async fn takeover_page_handler(
     State(state): State<AppState>,
+    method: axum::http::Method,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(token): Path<String>,
 ) -> Response {
+    let peer = peer.map(|Extension(ConnectInfo(a))| a);
+
+    // HEAD, prefetch and link-preview bots must never redeem the single-use token. They get
+    // a static page with no secrets and no token state. A spoofed UA only skips redemption.
+    if is_link_preview_request(&method, &headers) {
+        log_takeover_attempt("page", &method, &headers, peer, None, "preview_skipped");
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (
+                    header::HeaderName::from_static("x-robots-tag"),
+                    "noindex, nofollow",
+                ),
+            ],
+            takeover_preview_html(),
+        )
+            .into_response();
+    }
+
     let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
-    let maybe_new_nonce = match state.takeover.claim_page(&token, claim.as_deref()).await {
-        Ok(n) => n,
-        Err(e) => return takeover_err_response(e),
+    let page_claim = match state.takeover.claim_page(&token, claim.as_deref()).await {
+        Ok(c) => c,
+        Err(e) => {
+            log_takeover_attempt(
+                "page",
+                &method,
+                &headers,
+                peer,
+                None,
+                &takeover_result_code(&Err(e)),
+            );
+            return takeover_err_page(e);
+        }
     };
+    log_takeover_attempt(
+        "page",
+        &method,
+        &headers,
+        peer,
+        Some(&page_claim.handle.session_id),
+        if page_claim.new_nonce.is_some() {
+            "redeemed"
+        } else {
+            "reload_with_claim_cookie"
+        },
+    );
+    if page_claim.new_nonce.is_some() {
+        state.restart_vnc_for_claim(&page_claim.handle).await;
+    }
+    let maybe_new_nonce = page_claim.new_nonce;
 
     const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
                        style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; \
@@ -1647,6 +1894,18 @@ async fn takeover_ws_handler(
 ) -> Response {
     use axum::extract::FromRequestParts;
     if !verify_ws_origin(&state.config, req.headers()) {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(a)| *a);
+        log_takeover_attempt(
+            "ws",
+            req.method(),
+            req.headers(),
+            peer,
+            None,
+            "rejected:cross_origin",
+        );
         return (
             StatusCode::FORBIDDEN,
             [
@@ -1667,11 +1926,45 @@ async fn takeover_ws_handler(
         Err(e) => return e.into_response(),
     };
     let headers = &parts.headers;
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(a)| *a);
     let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
     let lease = match state.takeover.claim_ws(&token, claim.as_deref()).await {
         Ok(l) => l,
-        Err(e) => return takeover_err_response(e),
+        Err(e) => {
+            log_takeover_attempt(
+                "ws",
+                &parts.method,
+                headers,
+                peer,
+                None,
+                &takeover_result_code(&Err(e)),
+            );
+            return takeover_err_response(e);
+        }
     };
+    log_takeover_attempt(
+        "ws",
+        &parts.method,
+        headers,
+        peer,
+        Some(&lease.handle.session_id),
+        "ok",
+    );
+    // Idempotent on the launcher: refreshes a running x11vnc, or restarts one the launcher
+    // reaped (e.g. the human reconnects after a long pause).
+    if let Err(e) = state
+        .chromium_launcher
+        .start_vnc(&lease.handle.launcher_session_id)
+        .await
+    {
+        tracing::warn!(
+            session_id = %lease.handle.session_id,
+            "failed to ensure launcher x11vnc before takeover WS: {e}"
+        );
+    }
 
     let (upstream_url, launcher_token) = match state
         .chromium_launcher
@@ -1782,12 +2075,23 @@ async fn proxy_takeover_ws(
 
 async fn takeover_done_handler(
     State(state): State<AppState>,
+    method: axum::http::Method,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(token): Path<String>,
 ) -> Response {
+    let peer = peer.map(|Extension(ConnectInfo(a))| a);
     let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
     let is_admin = state.admin_token.is_some() && verify_admin_auth(&state, &headers).is_ok();
     if !is_admin && !verify_ws_origin(&state.config, &headers) {
+        log_takeover_attempt(
+            "done",
+            &method,
+            &headers,
+            peer,
+            None,
+            "rejected:cross_origin",
+        );
         return (
             StatusCode::FORBIDDEN,
             [
@@ -1798,11 +2102,19 @@ async fn takeover_done_handler(
         )
             .into_response();
     }
-    match state
+    let result = state
         .takeover
         .finish_by_token(&token, claim.as_deref(), is_admin)
-        .await
-    {
+        .await;
+    log_takeover_attempt(
+        "done",
+        &method,
+        &headers,
+        peer,
+        result.as_ref().ok().map(|h| h.session_id.as_str()),
+        &takeover_result_code(&result.as_ref().map(|_| ()).map_err(|e| *e)),
+    );
+    match result {
         Ok(handle) => {
             state.finish_takeover_handle(&handle).await;
             (
@@ -3511,7 +3823,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "request_human_takeover",
-            "description": "Chromium engine only. Start an on-demand loopback noVNC takeover session and return a short-lived single-use URL so a human can solve a CAPTCHA or 2FA challenge directly in the session. All agent browser actions on this session are rejected with TAKEOVER_ACTIVE until the human clicks Done or the token expires.",
+            "description": "Chromium engine only. Start an on-demand loopback noVNC takeover session and return a short-lived single-use URL so a human can solve a CAPTCHA or 2FA challenge directly in the session. All agent browser actions on this session are rejected with TAKEOVER_ACTIVE until the human clicks Done or the link expires (unopened links last 15 minutes by default; previews from chat apps do not use up the link).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
