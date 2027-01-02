@@ -39,9 +39,6 @@ docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true
 docker network rm "$NET" >/dev/null 2>&1 || true
 
 docker network create "$NET" >/dev/null
-docker run -d --name fixture-pk --network "$NET" \
-  --network-alias app.localhost --network-alias other.localhost \
-  -v "$here:/srv:ro" python:3-alpine python -u /srv/fixture_server.py /srv/pages >/dev/null
 
 cat > "$cfg" <<TOML
 [server]
@@ -53,6 +50,11 @@ docker run -d --name bwd-pk-chromium --network "$NET" --init --shm-size=1g \
   --tmpfs /tmp:mode=1777,size=256m -e LAUNCHER_TOKEN=e2e \
   --security-opt "seccomp=$here/../../deploy/seccomp-chromium.json" \
   --security-opt no-new-privileges --cap-drop ALL browserd-chromium:ci >/dev/null
+
+# Share Chromium's network namespace so *.localhost (which Chromium always resolves
+# to 127.0.0.1, ignoring DNS) reaches the fixture server as real W3C Secure Contexts.
+docker run -d --name fixture-pk --network container:bwd-pk-chromium \
+  -v "$here:/srv:ro" python:3-alpine python -u /srv/fixture_server.py /srv/pages >/dev/null
 
 docker run -d --name bwd-pk --network "$NET" -p 8421:8420 \
   -e BROWSERD_ADMIN_TOKEN=e2e -e BROWSERD_VAULT_PASSPHRASE=e2e \
