@@ -292,6 +292,51 @@ pub fn list_profiles(data_dir: &Path) -> Vec<String> {
     names
 }
 
+/// Delete an encrypted named profile file (`<data_dir>/profiles/<name>.enc`).
+/// Strictly validates the profile name and rejects symlinks on both the profiles
+/// directory and target file. Returns `Ok(true)` if deleted, `Ok(false)` if absent.
+pub fn delete_profile(data_dir: &Path, profile_name: &str) -> Result<bool> {
+    validate_profile_name(profile_name)?;
+    let dir = data_dir.join("profiles");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(BrowserError::SecurityViolation(
+                    "profiles directory must be a regular directory (not a symlink)".to_string(),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(BrowserError::Vault(format!(
+                "inspect profiles dir failed: {e}"
+            )));
+        }
+    }
+
+    let path = dir.join(format!("{profile_name}.enc"));
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(BrowserError::Vault(format!("inspect profile failed: {e}")));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(BrowserError::SecurityViolation(format!(
+            "refusing to delete symlink profile '{profile_name}'"
+        )));
+    }
+    if !meta.is_file() {
+        return Err(BrowserError::SecurityViolation(format!(
+            "refusing to delete non-regular profile entry '{profile_name}'"
+        )));
+    }
+    std::fs::remove_file(&path)
+        .map_err(|e| BrowserError::Vault(format!("delete profile failed: {e}")))?;
+    Ok(true)
+}
+
 #[derive(Deserialize)]
 struct JsonCookieInput {
     name: String,

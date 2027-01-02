@@ -488,6 +488,23 @@ impl TakeoverManager {
         inner.remove_entry(&hash)
     }
 
+    /// Return true if a non-expired human takeover is currently active for `session_id`.
+    pub async fn is_active(&self, session_id: &str) -> bool {
+        let mut inner = self.inner.lock().await;
+        let Some(&hash) = inner.by_session.get(session_id) else {
+            return false;
+        };
+        if let Some(entry) = inner.entries.get(&hash) {
+            if entry.expiry_reason().is_some() {
+                inner.remove_entry(&hash);
+                return false;
+            }
+            return true;
+        }
+        inner.by_session.remove(session_id);
+        false
+    }
+
     /// Fail agent CDP actions with `409 Conflict` (`TAKEOVER_ACTIVE`) while a human
     /// takeover is active on `session_id`. Expired entries are returned in the error path
     /// via `reap_expired`.

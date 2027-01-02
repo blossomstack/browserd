@@ -33,7 +33,9 @@ use crate::grant::{
     GrantValidator, IntrospectOutcome, SessionGrant, MAX_CONSECUTIVE_RECHECK_FAILURES,
 };
 use crate::secrets::{canonical_origin_str, NewPasskey, PasskeyMetadata, SecretBroker, SecretKind};
-use crate::session_jar::{list_profiles, parse_cookies_input, SessionJar};
+use crate::session_jar::{
+    delete_profile, list_profiles, parse_cookies_input, validate_profile_name, SessionJar,
+};
 use crate::takeover::{
     extract_claim_cookie, takeover_page_html, TakeoverHandle, TakeoverLookupError, TakeoverManager,
     TAKEOVER_CLAIM_COOKIE,
@@ -63,9 +65,25 @@ pub struct HandoffRecord {
 struct SessionRecord {
     backend: SharedBackend,
     last_activity: Arc<Mutex<Instant>>,
+    created_at: DateTime<Utc>,
     profile: Option<String>,
     owner_client: Option<String>,
     grant: Option<Arc<Mutex<SessionGrant>>>,
+}
+
+/// Non-sensitive metadata for an active session returned by `/admin/sessions`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminSessionSummary {
+    pub id: String,
+    pub engine: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub takeover_active: bool,
 }
 
 #[derive(Clone)]
@@ -225,6 +243,7 @@ impl AppState {
             SessionRecord {
                 backend: Arc::new(Mutex::new(backend)),
                 last_activity: Arc::new(Mutex::new(Instant::now())),
+                created_at: Utc::now(),
                 profile,
                 owner_client,
                 grant: grant.map(|g| Arc::new(Mutex::new(g))),
@@ -588,6 +607,55 @@ impl AppState {
         self.sessions.read().await.len()
     }
 
+    pub async fn has_active_session_for_profile(&self, profile: &str) -> bool {
+        self.sessions
+            .read()
+            .await
+            .values()
+            .any(|rec| rec.profile.as_deref() == Some(profile))
+    }
+
+    pub async fn list_admin_sessions(&self) -> Vec<AdminSessionSummary> {
+        let snapshot: Vec<(String, SharedBackend, Option<String>, DateTime<Utc>)> = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .iter()
+                .map(|(id, rec)| {
+                    (
+                        id.clone(),
+                        Arc::clone(&rec.backend),
+                        rec.profile.clone(),
+                        rec.created_at,
+                    )
+                })
+                .collect()
+        };
+
+        let mut items = Vec::with_capacity(snapshot.len());
+        for (id, backend, profile, created_at) in snapshot {
+            let (engine, url, title) = {
+                let guard = backend.lock().await;
+                (
+                    guard.engine_name().to_string(),
+                    guard.current_url().map(|u| u.to_string()),
+                    guard.current_title(),
+                )
+            };
+            let takeover_active = self.takeover.is_active(&id).await;
+            items.push(AdminSessionSummary {
+                id,
+                engine,
+                profile,
+                url,
+                title,
+                created_at,
+                takeover_active,
+            });
+        }
+        items.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+        items
+    }
+
     /// Reap sessions idle longer than `config.server.idle_timeout_secs`, enforce
     /// grant expiry caps and S14 periodic re-introspection, and reap any idle
     /// spawned Lightpanda process. Returns number of reaped sessions.
@@ -783,6 +851,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/passkeys/{id}", delete(admin_delete_passkey_handler))
         .route("/admin/cookies", post(admin_cookies_handler))
         .route(
+            "/admin/sessions",
+            get(admin_sessions_list_handler).post(admin_sessions_create_handler),
+        )
+        .route(
+            "/admin/sessions/{id}",
+            delete(admin_sessions_delete_handler),
+        )
+        .route(
             "/admin/sessions/{id}/takeover",
             post(admin_start_takeover_handler),
         )
@@ -792,6 +868,10 @@ pub fn build_router(state: AppState) -> Router {
             delete(admin_handoffs_delete_handler),
         )
         .route("/admin/profiles", get(admin_profiles_list_handler))
+        .route(
+            "/admin/profiles/{name}",
+            delete(admin_profiles_delete_handler),
+        )
         .route("/admin/status", get(admin_status_handler))
         .route(
             "/mcp",
@@ -2308,10 +2388,187 @@ async fn admin_profiles_list_handler(
     headers: HeaderMap,
 ) -> Response {
     if let Err(e) = verify_admin_auth(&state, &headers) {
-        return scrubbed_error(&state, e);
+        return no_store_response(scrubbed_error(&state, e));
     }
     let profiles = list_profiles(&state.config.server.data_dir);
-    scrubbed_json(&state, StatusCode::OK, &json!({ "profiles": profiles }))
+    no_store_response(scrubbed_json(
+        &state,
+        StatusCode::OK,
+        &json!({ "profiles": profiles }),
+    ))
+}
+
+async fn admin_profiles_delete_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return no_store_response(scrubbed_error(&state, e));
+    }
+    if let Err(e) = validate_profile_name(&name) {
+        return no_store_response(scrubbed_error(&state, e));
+    }
+    if state.has_active_session_for_profile(&name).await {
+        return no_store_response(scrubbed_error(
+            &state,
+            BrowserError::Conflict(format!(
+                "profile '{name}' is currently in use by an active session"
+            )),
+        ));
+    }
+    let resp = match delete_profile(&state.config.server.data_dir, &name) {
+        Ok(deleted) => scrubbed_json(
+            &state,
+            StatusCode::OK,
+            &json!({ "deleted": deleted, "profile": name }),
+        ),
+        Err(e) => scrubbed_error(&state, e),
+    };
+    no_store_response(resp)
+}
+
+async fn admin_sessions_list_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return no_store_response(scrubbed_error(&state, e));
+    }
+    let sessions = state.list_admin_sessions().await;
+    no_store_response(scrubbed_json(
+        &state,
+        StatusCode::OK,
+        &json!({ "sessions": sessions }),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct AdminCreateSessionReq {
+    #[serde(default)]
+    engine: Option<EngineMode>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn admin_sessions_create_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: Option<Json<AdminCreateSessionReq>>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return no_store_response(scrubbed_error(&state, e));
+    }
+    let req = req.map(|Json(r)| r).unwrap_or_default();
+    let profile = req
+        .profile
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let target_url = req
+        .url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref u) = target_url {
+        let parsed = match url::Url::parse(u) {
+            Ok(p) => p,
+            Err(e) => {
+                return no_store_response(scrubbed_error(
+                    &state,
+                    BrowserError::InvalidUrl(format!("invalid url '{u}': {e}")),
+                ));
+            }
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return no_store_response(scrubbed_error(
+                &state,
+                BrowserError::InvalidUrl(format!(
+                    "unsupported url scheme '{}': only http and https are allowed",
+                    parsed.scheme()
+                )),
+            ));
+        }
+    }
+
+    let session_id = match state
+        .create_session_with_grant(
+            profile.clone(),
+            req.engine,
+            None,
+            SessionEnginePolicy::unrestricted(),
+            None,
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => return no_store_response(scrubbed_error(&state, e)),
+    };
+
+    let (engine, url, title) = {
+        let sess = match state.get_session(&session_id).await {
+            Ok(s) => s,
+            Err(e) => return no_store_response(scrubbed_error(&state, e)),
+        };
+        let mut guard = sess.lock().await;
+        if let Some(ref u) = target_url {
+            if let Err(e) = guard.navigate(u).await {
+                drop(guard);
+                let _ = state.close_session(&session_id).await;
+                return no_store_response(scrubbed_error(&state, e));
+            }
+        }
+        (
+            guard.engine_name().to_string(),
+            guard.current_url().map(|u| u.to_string()),
+            guard.current_title(),
+        )
+    };
+
+    let created_at = state
+        .sessions
+        .read()
+        .await
+        .get(&session_id)
+        .map(|r| r.created_at)
+        .unwrap_or_else(Utc::now);
+
+    let mut body = json!({
+        "session_id": session_id,
+        "engine": engine,
+        "created_at": created_at,
+        "takeover_active": false,
+    });
+    if let Some(p) = profile {
+        body["profile"] = Value::String(p);
+    }
+    if let Some(u) = url {
+        body["url"] = Value::String(u);
+    }
+    if let Some(t) = title {
+        body["title"] = Value::String(t);
+    }
+    no_store_response(scrubbed_json(&state, StatusCode::CREATED, &body))
+}
+
+async fn admin_sessions_delete_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return no_store_response(scrubbed_error(&state, e));
+    }
+    let resp = match state.close_session(&id).await {
+        Ok(()) => scrubbed_json(
+            &state,
+            StatusCode::OK,
+            &json!({ "deleted": true, "session_id": id }),
+        ),
+        Err(e) => scrubbed_error(&state, e),
+    };
+    no_store_response(resp)
 }
 
 fn handoffs_file_path(data_dir: &std::path::Path) -> std::path::PathBuf {

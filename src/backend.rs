@@ -172,6 +172,12 @@ pub trait BrowserBackend: Send + Sync {
     async fn close(&mut self) -> Result<()>;
     fn current_url(&self) -> Option<&Url>;
     fn current_origin(&self) -> Option<String>;
+    fn current_title(&self) -> Option<String> {
+        None
+    }
+    fn engine_name(&self) -> &'static str {
+        "unknown"
+    }
     fn profile_name(&self) -> Option<&str> {
         None
     }
@@ -618,6 +624,17 @@ impl BrowserBackend for Tier0HttpBackend {
         self.current_url
             .as_ref()
             .and_then(|u| canonical_origin(u).ok())
+    }
+
+    fn current_title(&self) -> Option<String> {
+        self.current_snapshot
+            .as_ref()
+            .map(|s| s.title.clone())
+            .filter(|t| !t.is_empty())
+    }
+
+    fn engine_name(&self) -> &'static str {
+        "http"
     }
 }
 
@@ -1158,6 +1175,28 @@ impl BrowserBackend for HybridBackend {
             ActiveTier::Tier0 => self.tier0.current_origin(),
             ActiveTier::Tier1 => self.tier1.as_ref().and_then(|t| t.current_origin()),
             ActiveTier::Chromium => self.tier2.as_ref().and_then(|t| t.current_origin()),
+        }
+    }
+
+    fn current_title(&self) -> Option<String> {
+        match self.active_tier {
+            ActiveTier::Tier0 => self.tier0.current_title(),
+            ActiveTier::Tier1 => self.tier1.as_ref().and_then(|t| t.current_title()),
+            ActiveTier::Chromium => self.tier2.as_ref().and_then(|t| t.current_title()),
+        }
+    }
+
+    fn engine_name(&self) -> &'static str {
+        if self.active_tier == ActiveTier::Chromium
+            || self.engine_override == Some(EngineMode::Chromium)
+        {
+            "chromium"
+        } else if self.active_tier == ActiveTier::Tier1
+            || self.engine_override == Some(EngineMode::Lightpanda)
+        {
+            "lightpanda"
+        } else {
+            "http"
         }
     }
 
