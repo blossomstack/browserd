@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,9 @@ pub struct CdpClient {
     events_tx: broadcast::Sender<CdpEvent>,
     next_id: AtomicU64,
     reader_handle: tokio::task::JoinHandle<()>,
+    /// Set (under the `pending` lock) once the reader stopped, so no call can register
+    /// after the final drain and then wait out its whole timeout.
+    closed: Arc<AtomicBool>,
     timeout: Duration,
 }
 
@@ -94,15 +97,20 @@ impl CdpClient {
         let (events_tx, _) = broadcast::channel(128);
         let lossless: LosslessSinks = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_reader = Arc::clone(&closed);
         let pending_reader = Arc::clone(&pending);
         let events_reader = events_tx.clone();
         let lossless_reader = Arc::clone(&lossless);
 
         let reader_handle = tokio::spawn(async move {
-            while let Some(msg_res) = stream.next().await {
+            let end: std::result::Result<String, String> = loop {
+                let Some(msg_res) = stream.next().await else {
+                    break Ok("stream ended".to_string());
+                };
                 match msg_res {
                     Ok(Message::Text(txt)) => {
-                        if let Ok(val) = serde_json::from_str::<Value>(txt.as_ref()) {
+                        if let Some(val) = parse_cdp_message(txt.as_ref()) {
                             if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
                                 let tx = pending_reader.lock().await.remove(&id);
                                 if let Some(tx) = tx {
@@ -142,13 +150,23 @@ impl CdpClient {
                             }
                         }
                     }
-                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(Message::Close(frame)) => {
+                        break Ok(format!("closed by peer ({frame:?})"));
+                    }
+                    Err(e) => break Err(format!("read error: {e}")),
                     _ => {}
                 }
+            };
+            // Logged so a dropped connection (e.g. a message over the size limit) can be
+            // told apart from a reaped or crashed browser.
+            match end {
+                Ok(why) => tracing::info!("CDP WebSocket connection ended: {why}"),
+                Err(why) => tracing::warn!("CDP WebSocket connection ended: {why}"),
             }
 
             // Fail any in-flight requests if the socket closes unexpectedly
             let mut guard = pending_reader.lock().await;
+            closed_reader.store(true, Ordering::SeqCst);
             for (_, tx) in guard.drain() {
                 let _ = tx.send(Err(BrowserError::Internal(
                     "CDP WebSocket connection closed".to_string(),
@@ -163,13 +181,14 @@ impl CdpClient {
             events_tx,
             next_id: AtomicU64::new(1),
             reader_handle,
+            closed,
             timeout,
         })
     }
 
     /// True once the underlying WebSocket has closed (remote hang-up or error).
     pub fn is_closed(&self) -> bool {
-        self.reader_handle.is_finished()
+        self.closed.load(Ordering::SeqCst) || self.reader_handle.is_finished()
     }
 
     /// Lossless, unbounded stream of `Fetch.requestPaused` events (diverted from the
@@ -225,7 +244,15 @@ impl CdpClient {
     ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        {
+            let mut pending = self.pending.lock().await;
+            if self.is_closed() {
+                return Err(BrowserError::Internal(format!(
+                    "CDP WebSocket connection closed ({method})"
+                )));
+            }
+            pending.insert(id, tx);
+        }
 
         let mut payload = json!({
             "id": id,
@@ -255,11 +282,68 @@ impl CdpClient {
     }
 }
 
+/// Parse one CDP message. Lone UTF-16 surrogates from page strings (e.g. a truncated
+/// emoji in the DOM) can arrive escaped as `\uD83D` without a pair, which serde_json
+/// rejects; such a reply is retried with them replaced by U+FFFD instead of being
+/// dropped (which would leave its caller waiting for the call timeout).
+fn parse_cdp_message(txt: &str) -> Option<Value> {
+    match serde_json::from_str::<Value>(txt) {
+        Ok(v) => Some(v),
+        Err(_) => serde_json::from_str(&replace_lone_surrogates(txt)?).ok(),
+    }
+}
+
+/// `txt` with every `\uXXXX` escape of an unpaired surrogate replaced by `\uFFFD`,
+/// or `None` if it has none.
+fn replace_lone_surrogates(txt: &str) -> Option<String> {
+    fn hex4(b: &[u8]) -> Option<u16> {
+        let s = std::str::from_utf8(b.get(..4)?).ok()?;
+        u16::from_str_radix(s, 16).ok()
+    }
+    let b = txt.as_bytes();
+    let mut out = String::new();
+    let (mut i, mut copied, mut changed) = (0, 0, false);
+    while i < b.len() {
+        if b[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        if b.get(i + 1) != Some(&b'u') {
+            i += 2; // any other escape, including `\\`
+            continue;
+        }
+        let Some(cu) = hex4(&b[i + 2..]) else {
+            i += 2;
+            continue;
+        };
+        let paired = (0xD800..0xDC00).contains(&cu)
+            && b.get(i + 6) == Some(&b'\\')
+            && b.get(i + 7) == Some(&b'u')
+            && hex4(&b[(i + 8).min(b.len())..]).is_some_and(|lo| (0xDC00..0xE000).contains(&lo));
+        if paired {
+            i += 12;
+        } else if (0xD800..0xE000).contains(&cu) {
+            out.push_str(&txt[copied..i]);
+            out.push_str("\\uFFFD");
+            i += 6;
+            copied = i;
+            changed = true;
+        } else {
+            i += 6;
+        }
+    }
+    changed.then(|| {
+        out.push_str(&txt[copied..]);
+        out
+    })
+}
+
 /// Largest CDP message (and frame) accepted. An oversized message is a protocol error
 /// that ends the whole connection, so this sits well above the largest reply browserd
 /// asks for: a screenshot is bounded to `MAX_CAPTURE_PIXELS` device pixels (PNG worst
 /// case ~43 MiB of base64). Chromium sends each message as a single frame, so the frame
-/// limit must match (tungstenite's default of 16 MiB would not).
+/// limit must match (tungstenite's default of 16 MiB would not). The launcher's CDP
+/// proxy uses the same limits on both of its hops.
 pub const CDP_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 fn cdp_ws_config() -> WebSocketConfig {
@@ -468,5 +552,32 @@ impl LightpandaProcessManager {
         }
         guard.ws_url = None;
         guard.active_sessions = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lone_surrogates_are_replaced_paired_ones_and_other_escapes_kept() {
+        let raw = r#"{"id":1,"result":{"v":"a\uD83D b \uDE00 \uD83D\uDE00 \\uD800 \n \u00e9"}}"#;
+        assert!(serde_json::from_str::<Value>(raw).is_err());
+        let v = parse_cdp_message(raw).unwrap();
+        assert_eq!(
+            v["result"]["v"],
+            "a\u{FFFD} b \u{FFFD} \u{1F600} \\uD800 \n \u{e9}"
+        );
+        assert!(replace_lone_surrogates(r#"{"v":"\uD83D\uDE00 \\uDC00"}"#).is_none());
+        // Truncated escapes never panic.
+        for tail in [
+            r#"\uD83D"#,
+            r#"\uD83D\u"#,
+            r#"\uD83D\uDE"#,
+            r#"\u12"#,
+            r#"\"#,
+        ] {
+            let _ = replace_lone_surrogates(tail);
+        }
     }
 }

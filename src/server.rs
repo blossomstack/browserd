@@ -3401,7 +3401,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "click",
-            "description": "Click an interactive element by ref (follows links or submits form buttons).",
+            "description": "Click an interactive element by ref (follows links or submits form buttons). For a [combobox] (e.g. an Angular Material mat-select), click it to open it, take a snapshot, then click the wanted [option].",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3465,7 +3465,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "click_at",
-            "description": "Chromium engine only. Left-click at viewport CSS pixel coordinates (x, y) from the latest screenshot, e.g. a CAPTCHA image tile or checkbox widget. Clicks that would submit a filled secret to an unapproved origin are refused.",
+            "description": "Chromium engine only. Left-click at viewport CSS pixel coordinates (x, y) from the latest screenshot, e.g. a CAPTCHA image tile or checkbox widget. Refused with a request to take a new screenshot if the session was respawned or the page's URL, viewport size or scroll position changed since the last screenshot. Clicks that would submit a filled secret to an unapproved origin are refused.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

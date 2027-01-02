@@ -15,6 +15,14 @@ pub enum ElementKind {
     Textarea,
     Select,
     Button,
+    /// `role="combobox"` or `<mat-select>`: click it to open its options.
+    Combobox,
+    /// `role="listbox"`: a list of options.
+    Listbox,
+    /// `role="option"` or `<mat-option>`: click it to pick it.
+    Option,
+    /// Any other element with `aria-haspopup` (a menu / dialog trigger).
+    Popup,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +49,10 @@ pub struct InteractiveElement {
     pub secret_filled: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub options: Vec<String>,
+    /// ARIA state of a widget: `expanded` (an open combobox / popup trigger),
+    /// `selected` (an option), `disabled`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub state: Option<String>,
 }
 
 impl InteractiveElement {
@@ -129,6 +141,7 @@ pub fn distill_html(
     }
 
     let mut ctx = WalkContext {
+        doc: &doc,
         elements: Vec::new(),
         forms: Vec::new(),
         html_default_values: HashMap::new(),
@@ -164,6 +177,7 @@ pub fn distill_html(
 }
 
 struct WalkContext<'a> {
+    doc: &'a Html,
     elements: Vec<InteractiveElement>,
     forms: Vec<FormInfo>,
     html_default_values: HashMap<String, String>,
@@ -206,6 +220,22 @@ fn walk_node(
 
     let boilerplate = in_boilerplate || is_boilerplate_text_tag(&tag);
     let mut active_form = current_form;
+    if tag == "form" {
+        active_form = Some(ctx.forms.len());
+    }
+
+    // ARIA / Angular Material widgets (anything but the native controls, which get their
+    // own kinds below). Their subtree is still walked, like the page's selector does.
+    let native = match tag.as_str() {
+        "a" => el.value().attr("href").is_some(),
+        "input" | "textarea" | "select" | "button" => true,
+        _ => false,
+    };
+    if !native {
+        if let Some(kind) = widget_kind(&el) {
+            push_widget(&el, kind, active_form, ctx);
+        }
+    }
 
     match tag.as_str() {
         "form" => {
@@ -241,6 +271,7 @@ fn walk_node(
                     value: None,
                     secret_filled: false,
                     options: Vec::new(),
+                    state: None,
                 });
             }
         }
@@ -260,6 +291,10 @@ fn walk_node(
                     ctx.forms[form_idx]
                         .hidden_fields
                         .push((n, html_val.unwrap_or_default()));
+                }
+                // Still matched by the selector's widget part (e.g. `role="combobox"`).
+                if let Some(kind) = widget_kind(&el) {
+                    push_widget(&el, kind, active_form, ctx);
                 }
                 return;
             }
@@ -286,6 +321,7 @@ fn walk_node(
                     value: None,
                     secret_filled: false,
                     options: Vec::new(),
+                    state: None,
                 });
                 return;
             }
@@ -319,6 +355,7 @@ fn walk_node(
                 value: exposed_value,
                 secret_filled,
                 options: Vec::new(),
+                state: None,
             });
             return;
         }
@@ -355,6 +392,7 @@ fn walk_node(
                 value: exposed_value,
                 secret_filled,
                 options: Vec::new(),
+                state: None,
             });
             return;
         }
@@ -398,7 +436,9 @@ fn walk_node(
                 value: exposed_value,
                 secret_filled,
                 options,
+                state: None,
             });
+            push_nested_interactive(&el, active_form, ctx);
             return;
         }
         "button" => {
@@ -431,7 +471,9 @@ fn walk_node(
                 value: None,
                 secret_filled: false,
                 options: Vec::new(),
+                state: None,
             });
+            push_nested_interactive(&el, active_form, ctx);
             return;
         }
         _ => {}
@@ -453,6 +495,154 @@ fn walk_node(
             _ => {}
         }
     }
+}
+
+/// Kind of an element matched only by the widget part of
+/// `cdp_page::INTERACTIVE_SELECTOR` (`[role="combobox"]`, `[role="listbox"]`,
+/// `[role="option"]`, `[aria-haspopup]:not([aria-haspopup="false"])`, `mat-select`,
+/// `mat-option`). Must agree with the selector exactly (attribute values are
+/// case-sensitive there), or refs would point at the wrong element.
+fn widget_kind(el: &ElementRef<'_>) -> Option<ElementKind> {
+    let v = el.value();
+    match v.name() {
+        "mat-select" => return Some(ElementKind::Combobox),
+        "mat-option" => return Some(ElementKind::Option),
+        _ => {}
+    }
+    match v.attr("role") {
+        Some("combobox") => Some(ElementKind::Combobox),
+        Some("listbox") => Some(ElementKind::Listbox),
+        Some("option") => Some(ElementKind::Option),
+        _ => v
+            .attr("aria-haspopup")
+            .filter(|h| *h != "false")
+            .map(|_| ElementKind::Popup),
+    }
+}
+
+/// Whether `el` matches `cdp_page::INTERACTIVE_SELECTOR`.
+fn matches_interactive(el: &ElementRef<'_>) -> bool {
+    let v = el.value();
+    match v.name() {
+        "a" if v.attr("href").is_some() => true,
+        "input"
+            if !v
+                .attr("type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("hidden")) =>
+        {
+            true
+        }
+        "textarea" | "select" | "button" => true,
+        _ => widget_kind(el).is_some(),
+    }
+}
+
+/// Give refs to the selector matches inside an element whose subtree the walk doesn't
+/// enter (`<button>`, `<select>`), in document order, so refs stay aligned with the
+/// page's `querySelectorAll(INTERACTIVE_SELECTOR)`.
+fn push_nested_interactive(el: &ElementRef<'_>, form: Option<usize>, ctx: &mut WalkContext<'_>) {
+    for d in el.descendants().skip(1).filter_map(ElementRef::wrap) {
+        if !matches_interactive(&d) {
+            continue;
+        }
+        let kind = widget_kind(&d).unwrap_or(match d.value().name() {
+            "a" => ElementKind::Link,
+            "input" => ElementKind::Input,
+            "textarea" => ElementKind::Textarea,
+            "select" => ElementKind::Select,
+            _ => ElementKind::Button,
+        });
+        push_widget(&d, kind, form, ctx);
+    }
+}
+
+/// Add a widget (or a nested element, see [`push_nested_interactive`]). Never exposes a
+/// value for anything that can hold typed text: only a combobox / listbox shows its
+/// rendered text (the current selection), and never for an `<input>`.
+fn push_widget(
+    el: &ElementRef<'_>,
+    kind: ElementKind,
+    form: Option<usize>,
+    ctx: &mut WalkContext<'_>,
+) {
+    let ref_id = ctx.alloc_ref();
+    let v = el.value();
+    let text = collapse_ws(&el.text().collect::<Vec<_>>().join(" "));
+    let label = widget_label(el, ctx);
+    let value = match kind {
+        ElementKind::Combobox | ElementKind::Listbox if v.name() != "input" => {
+            Some(text).filter(|t| !t.is_empty() && Some(t) != label.as_ref())
+        }
+        _ => None,
+    };
+    let is = |attr: &str| v.attr(attr) == Some("true");
+    let state = if is("aria-disabled") || v.attr("disabled").is_some() {
+        Some("disabled")
+    } else if is("aria-expanded") {
+        Some("expanded")
+    } else if is("aria-selected") {
+        Some("selected")
+    } else {
+        None
+    };
+    let input_type = match kind {
+        ElementKind::Input => Some(
+            v.attr("type")
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "text".to_string()),
+        ),
+        _ => None,
+    };
+    ctx.elements.push(InteractiveElement {
+        ref_id,
+        kind,
+        input_type,
+        name: v
+            .attr("name")
+            .or_else(|| v.attr("formcontrolname"))
+            .map(str::to_string),
+        label,
+        placeholder: v.attr("placeholder").map(str::to_string),
+        href: v.attr("href").map(|h| h.trim().to_string()),
+        form_index: form,
+        value,
+        secret_filled: false,
+        options: Vec::new(),
+        state: state.map(str::to_string),
+    });
+}
+
+/// Label of a widget: `aria-label`, else the text of its `aria-labelledby` elements,
+/// else the usual label sources.
+fn widget_label(el: &ElementRef<'_>, ctx: &WalkContext<'_>) -> Option<String> {
+    if let Some(aria) = el.value().attr("aria-label") {
+        let s = collapse_ws(aria);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    if let Some(ids) = el.value().attr("aria-labelledby") {
+        let mut parts = Vec::new();
+        for id in ids.split_whitespace().take(8) {
+            if let Some(t) = ctx
+                .doc
+                .tree
+                .nodes()
+                .filter_map(ElementRef::wrap)
+                .find(|e| e.value().id() == Some(id))
+            {
+                let s = collapse_ws(&t.text().collect::<Vec<_>>().join(" "));
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join(" "));
+        }
+    }
+    extract_element_label(el, &ctx.labels_by_for)
 }
 
 fn extract_element_label(
@@ -512,6 +702,14 @@ fn format_action_tree(elements: &[InteractiveElement]) -> String {
                 let t = el.input_type.as_deref().unwrap_or("button");
                 format!("[button:{t}]")
             }
+            ElementKind::Combobox => "[combobox]".to_string(),
+            ElementKind::Listbox => "[listbox]".to_string(),
+            ElementKind::Option => "[option]".to_string(),
+            ElementKind::Popup => "[popup]".to_string(),
+        };
+        let tag_desc = match (&el.state, tag_desc.strip_suffix(']')) {
+            (Some(state), Some(open)) => format!("{open} {state}]"),
+            _ => tag_desc,
         };
 
         parts.push(el.ref_id.clone());
@@ -679,5 +877,119 @@ mod tests {
             out.snapshot.forms[0].hidden_fields,
             vec![("csrf".to_string(), "tok123".to_string())]
         );
+    }
+
+    /// Angular Material markup as on the GCP console's "Create OAuth client ID" page.
+    const MAT_SELECT_PAGE: &str = r#"
+        <html><head><title>Create OAuth client ID</title></head><body>
+        <form>
+          <mat-form-field>
+            <label id="mat-mdc-form-field-label-0">Application type</label>
+            <mat-select role="combobox" aria-haspopup="listbox" aria-expanded="true"
+                formcontrolname="type" aria-labelledby="mat-mdc-form-field-label-0">
+              <div class="mat-mdc-select-value"><span>Web application</span></div>
+            </mat-select>
+          </mat-form-field>
+          <input type="hidden" role="combobox" name="h">
+          <input role="combobox" aria-autocomplete="list" name="search">
+          <button type="button" aria-haspopup="menu">More</button>
+          <select name="native"><option role="option">x</option></select>
+          <button type="submit"><a href="/nested">nested link</a></button>
+        </form>
+        <div class="cdk-overlay-container">
+          <div role="listbox" aria-label="Application type">
+            <mat-option role="option" aria-selected="true">Web application</mat-option>
+            <mat-option role="option">Android</mat-option>
+            <div role="option" aria-disabled="true">iOS</div>
+          </div>
+        </div>
+        <div aria-haspopup="false">not a trigger</div>
+        <div role="COMBOBOX">case differs: not matched by the page's selector</div>
+        <a role="option">option without href</a>
+        </body></html>"#;
+
+    #[test]
+    fn mat_select_and_aria_widgets_are_interactive_refs() {
+        let url = Url::parse("https://console.cloud.google.com/auth/clients/create").unwrap();
+        let out = distill_html(&url, MAT_SELECT_PAGE, &HashMap::new(), &HashSet::new());
+        let els = &out.snapshot.elements;
+        let by_ref = |r: &str| els.iter().find(|e| e.ref_id == r).unwrap();
+
+        let sel = by_ref("@1");
+        assert_eq!(sel.kind, ElementKind::Combobox);
+        assert_eq!(sel.label.as_deref(), Some("Application type"));
+        assert_eq!(sel.name.as_deref(), Some("type"));
+        assert_eq!(sel.value.as_deref(), Some("Web application"));
+        assert_eq!(sel.state.as_deref(), Some("expanded"));
+        assert!(
+            !sel.is_fillable(),
+            "picked by clicking an option, not filled"
+        );
+
+        // An <input role=combobox> stays a (fillable) input with its type.
+        let search = els
+            .iter()
+            .find(|e| e.name.as_deref() == Some("search"))
+            .unwrap();
+        assert_eq!(search.kind, ElementKind::Input);
+        assert_eq!(search.input_type.as_deref(), Some("text"));
+
+        let kinds: Vec<ElementKind> = els.iter().map(|e| e.kind).collect();
+        use ElementKind::*;
+        assert_eq!(
+            kinds,
+            [
+                Combobox, Combobox, Input, Button, Select, Option, Button, Link, Listbox, Option,
+                Option, Option, Option
+            ]
+        );
+        let options: Vec<(&str, std::option::Option<&str>)> = els
+            .iter()
+            .filter(|e| e.kind == Option && e.label.is_some())
+            .map(|e| (e.label.as_deref().unwrap(), e.state.as_deref()))
+            .collect();
+        assert!(options.contains(&("Web application", Some("selected"))));
+        assert!(options.contains(&("Android", None)));
+        assert!(options.contains(&("iOS", Some("disabled"))));
+        let tree = &out.snapshot.tree;
+        assert!(tree.contains("@1 [combobox expanded] Application type value=\"Web application\""));
+        assert!(tree.contains("[option selected] Web application"));
+    }
+
+    /// Refs are indexes into the page's `querySelectorAll(INTERACTIVE_SELECTOR)`: the
+    /// distiller must give one ref to exactly those elements, in the same order.
+    #[test]
+    fn refs_align_with_the_page_selector() {
+        use crate::cdp_page::INTERACTIVE_SELECTOR;
+        let pages = [
+            MAT_SELECT_PAGE,
+            r#"<html><body><a>no href</a><a href="/x">x</a><input type="hidden" name="c">
+               <form role="listbox"><input name="q"><textarea></textarea></form>
+               <nav><span role="option">in nav</span></nav>
+               <button><span role="option">in button</span><input name="in-btn"></button>
+               <div aria-haspopup="dialog"><span aria-haspopup="true">inner</span></div>
+               </body></html>"#,
+        ];
+        for html in pages {
+            let url = Url::parse("https://example.test/").unwrap();
+            let out = distill_html(&url, html, &HashMap::new(), &HashSet::new());
+            let doc = Html::parse_document(html);
+            let sel = Selector::parse(INTERACTIVE_SELECTOR).unwrap();
+            let page: Vec<String> = doc
+                .select(&sel)
+                .map(|e| e.value().name().to_string())
+                .collect();
+            let refs: Vec<String> = out
+                .snapshot
+                .elements
+                .iter()
+                .map(|e| e.ref_id.clone())
+                .collect();
+            let want: Vec<String> = (1..=page.len()).map(|i| format!("@{i}")).collect();
+            assert_eq!(
+                refs, want,
+                "ref count/order differs from the selector: {page:?}"
+            );
+        }
     }
 }

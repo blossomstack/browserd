@@ -225,6 +225,17 @@ snap 200
 click 200 "$(ref register)"
 grep -q POSTED "$body"
 
+echo "== [$ENGINE] Angular Material mat-select: the combobox and its options are clickable refs"
+nav "$A/mat-select.html"
+combo=$(jq -r '[.elements[] | select(.kind == "combobox" and .label == "Application type")][0].ref_id' "$body")
+test "$combo" != null || { echo "FAIL: no combobox ref:"; jq -r .tree "$body"; exit 1; }
+click 200 "$combo"
+opt=$(jq -r '[.elements[] | select(.kind == "option" and .label == "Web application")][0].ref_id' "$body")
+test "$opt" != null || { echo "FAIL: options not exposed once open:"; jq -r .tree "$body"; exit 1; }
+click 200 "$opt"
+jq -e --arg r "$combo" '.elements[] | select(.ref_id == $r) | .value == "Web application"' "$body" >/dev/null ||
+  { echo "FAIL: option not picked:"; jq -r .tree "$body"; exit 1; }
+
 for how in push isproto target getters symbol; do
   echo "== [$ENGINE] page script patches natives ($how), then submits the secret -> still blocked"
   nav "$A/tamper.html?how=$how"
@@ -325,6 +336,28 @@ if [ "$ENGINE" = chromium ]; then
   because "screenshot discarded"
   if jq -e 'has("data_base64")' "$body" >/dev/null; then echo "FAIL: image returned"; exit 1; fi
   still_on "Unmask"
+
+  echo "== [$ENGINE] page re-renders the password field during the capture -> retried once settled, masked"
+  retries() { docker logs bwd 2>&1 | grep -c "retrying once the page settles" || true; }
+  before=$(retries)
+  nav "$A/screenshot-rerender.html"
+  expect 200 POST "/sessions/$sid/screenshot" '{}'
+  jq -e '.masked_fields >= 1 and .byte_len > 0' "$body" >/dev/null ||
+    { echo "FAIL: unexpected screenshot metadata:"; jq 'del(.data_base64)' "$body"; exit 1; }
+  test "$(retries)" -gt "$before" || { echo "FAIL: the re-rendered capture was not retried"; exit 1; }
+
+  echo "== [$ENGINE] CDP replies over 16 MiB (big DOM) keep the session: snapshot + screenshot, no respawn"
+  nav "$A/big-dom.html"
+  snap 200
+  expect 200 POST "/sessions/$sid/screenshot" '{}'
+  jq -e '.masked_fields >= 1' "$body" >/dev/null ||
+    { echo "FAIL: unexpected screenshot metadata:"; jq 'del(.data_base64)' "$body"; exit 1; }
+  snap 200
+  if docker logs bwd 2>&1 | grep -q "respawning sidecar session"; then
+    echo "FAIL: the chromium session was respawned (CDP connection dropped)"
+    docker logs bwd-chromium 2>&1 | grep -i "CDP proxy" | tail -5
+    exit 1
+  fi
 else
   echo "== [$ENGINE] screenshot / click_at are chromium-only -> 400"
   expect 400 POST "/sessions/$sid/screenshot" '{}'

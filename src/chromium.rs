@@ -17,7 +17,7 @@ use crate::cdp_page::{
     check_verify_result, click_at_check_js, click_js, default_extra_headers_params,
     enable_request_interception, inject_value_js, install_guard_bootstrap, parse_ref_index,
     resource_types_to_blocked_patterns, screenshot_mask_js, start_request_interceptor, submit_js,
-    GuardWorld, SecretFillGuard, FRAMES_GUARD_VIOLATION_JS, GUARD_KEY, GUARD_WORLD,
+    GuardWorld, SecretFillGuard, DOM_SETTLE_JS, FRAMES_GUARD_VIOLATION_JS, GUARD_KEY, GUARD_WORLD,
     INTERACTIVE_SELECTOR, MAX_CAPTURE_PIXELS, PAGE_METRICS_JS, SCREENSHOT_UNMASK_JS,
     SCREENSHOT_VERIFY_JS,
 };
@@ -627,6 +627,52 @@ pub struct ChromiumBackend {
     applied_ua: Option<String>,
     init_script_ids: Vec<String>,
     closed: bool,
+    /// Bumped whenever a new Chromium instance is connected (first spawn or respawn).
+    instance_epoch: u64,
+    /// Where the last successful screenshot was taken, so `click_at` can refuse
+    /// coordinates that no longer point at what that screenshot showed.
+    last_shot: Option<ShotState>,
+}
+
+/// Page state a screenshot's coordinates refer to (see [`ChromiumBackend::click_at`]).
+#[derive(Debug, Clone, PartialEq)]
+struct ShotState {
+    epoch: u64,
+    href: String,
+    w: f64,
+    h: f64,
+    sx: f64,
+    sy: f64,
+}
+
+impl ShotState {
+    fn new(epoch: u64, m: &PageMetrics) -> Self {
+        Self {
+            epoch,
+            href: m.href.clone(),
+            w: m.w,
+            h: m.h,
+            sx: m.sx,
+            sy: m.sy,
+        }
+    }
+
+    /// Why coordinates from this screenshot no longer apply to the live page `m` of
+    /// instance `epoch`, if they don't.
+    fn stale_reason(&self, epoch: u64, m: &PageMetrics) -> Option<&'static str> {
+        let moved = |a: f64, b: f64| !a.is_finite() || !b.is_finite() || (a - b).abs() > 1.0;
+        if self.epoch != epoch {
+            Some("the chromium session was respawned and the page reloaded since the last screenshot")
+        } else if self.href != m.href {
+            Some("the page URL changed since the last screenshot")
+        } else if moved(self.w, m.w) || moved(self.h, m.h) {
+            Some("the viewport was resized since the last screenshot")
+        } else if moved(self.sx, m.sx) || moved(self.sy, m.sy) {
+            Some("the page scrolled since the last screenshot")
+        } else {
+            None
+        }
+    }
 }
 
 /// Outcome of [`ChromiumBackend::ensure_connected`].
@@ -684,6 +730,8 @@ impl ChromiumBackend {
             applied_ua: None,
             init_script_ids: Vec::new(),
             closed: false,
+            instance_epoch: 0,
+            last_shot: None,
         }
     }
 
@@ -806,6 +854,7 @@ impl ChromiumBackend {
         self.launcher_session_id = Some(launcher_session.id);
         self.cdp_session_id = cdp_session_id;
         self.client = Some(client);
+        self.instance_epoch += 1;
 
         // Configure per-session download directory via browser-level CDP.
         if let (Some(ref dl_dir), Some(ref c)) = (&launcher_session.download_dir, &self.client) {
@@ -877,10 +926,31 @@ impl ChromiumBackend {
             if let Some(url) = self.current_url.clone() {
                 tracing::info!(url = %url, "reloading page after chromium respawn");
                 self.load(&url).await?;
+                self.restore_scroll().await;
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// After a respawn reload, scroll back to where the last screenshot was taken if it
+    /// was of this page. Best-effort and only a convenience: `click_at` still requires a
+    /// new screenshot, since the reloaded page may render differently.
+    async fn restore_scroll(&self) {
+        let Some(shot) = self.last_shot.as_ref() else {
+            return;
+        };
+        let here = self.current_url.as_ref().map(Url::as_str);
+        if here != Some(shot.href.as_str()) || (shot.sx == 0.0 && shot.sy == 0.0) {
+            return;
+        }
+        if !(shot.sx.is_finite() && shot.sy.is_finite()) {
+            return;
+        }
+        let js = format!("window.scrollTo({}, {}); \"OK\"", shot.sx, shot.sy);
+        if let Err(e) = self.eval_string(&js).await {
+            tracing::debug!("restoring the scroll position after respawn failed: {e}");
+        }
     }
 
     async fn push_cookies_to_cdp(&self, cookies: &[StoredCookie]) {
@@ -1633,7 +1703,8 @@ async fn guard_context(client: &CdpClient, sid: Option<&str>) -> Result<i64> {
 /// Hand the closed shadow roots of the page (and its same-process frames) to the
 /// guard's `addRoot`, so the mask JS reaches into them: the isolated world can't wrap
 /// the page's `attachShadow` to see them created. Best-effort (the DOM is read to a
-/// bounded depth, so a reply stays parseable).
+/// bounded depth). On a large app (the GCP console) this reply alone is tens of MiB,
+/// so every hop must accept `cdp::CDP_MAX_MESSAGE_BYTES`, the launcher's proxy too.
 async fn hand_closed_shadow_roots(client: &CdpClient, sid: Option<&str>, ctx: i64) {
     let Ok(doc) = client
         .call_with_session(
@@ -1744,11 +1815,64 @@ async fn eval_on(
         .to_string())
 }
 
+/// Attempts of [`masked_capture_once`] per screenshot.
+const MASKED_CAPTURE_ATTEMPTS: usize = 3;
+
+/// [`masked_capture_once`], retried up to [`MASKED_CAPTURE_ATTEMPTS`] times when masking
+/// or its verification failed (e.g. an Angular form re-rendering its fields between the
+/// mask and the capture), after waiting for the DOM to settle ([`DOM_SETTLE_JS`]). Every
+/// attempt is fail-closed on its own: an image is only ever returned from an attempt
+/// whose mask was applied and verified, and every attempt unmasks. Other failures (the
+/// capture itself, a lost connection) are not retried.
+async fn masked_capture(
+    client: &CdpClient,
+    sid: Option<&str>,
+    secret_idxs: &[usize],
+    params: Value,
+) -> Result<(Value, u64)> {
+    let mut attempt = 1;
+    loop {
+        let res = masked_capture_once(client, sid, secret_idxs, params.clone()).await;
+        if res.is_ok() {
+            return res;
+        }
+        if client.is_closed() {
+            // The instance is gone, and whatever was masked with it: nothing to retry on.
+            return Err(BrowserError::Internal(
+                "chromium connection lost during the screenshot; take it again".to_string(),
+            ));
+        }
+        if !matches!(res, Err(BrowserError::SecurityViolation(_)))
+            || attempt >= MASKED_CAPTURE_ATTEMPTS
+        {
+            return res;
+        }
+        tracing::info!(
+            attempt,
+            "screenshot: masking could not be verified; retrying once the page settles"
+        );
+        attempt += 1;
+        settle_dom(client, sid).await;
+    }
+}
+
+/// Wait (bounded, see [`DOM_SETTLE_JS`]) until the page's DOM stops changing.
+async fn settle_dom(client: &CdpClient, sid: Option<&str>) {
+    let settled = match guard_context(client, sid).await {
+        Ok(ctx) => eval_on(client, sid, DOM_SETTLE_JS, Some(ctx)).await.is_ok(),
+        Err(_) => false,
+    };
+    if !settled {
+        // No document to observe (e.g. mid-navigation): give it a moment instead.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Mask secrets ([`screenshot_mask_js`]), capture, verify that nothing was unmasked or
 /// added during the capture ([`SCREENSHOT_VERIFY_JS`]), and always unmask. Fails
 /// closed: no capture unless masking verifiably succeeded, and the image is discarded
 /// unless the verify step passes.
-async fn masked_capture(
+async fn masked_capture_once(
     client: &CdpClient,
     sid: Option<&str>,
     secret_idxs: &[usize],
@@ -2174,6 +2298,7 @@ impl BrowserBackend for ChromiumBackend {
                  use format \"jpeg\" with a lower quality, or full_page: false"
             )));
         }
+        self.last_shot = Some(ShotState::new(self.instance_epoch, &metrics));
         Ok(ScreenshotResult {
             mime_type: opts.format.mime_type().to_string(),
             data_base64,
@@ -2204,6 +2329,19 @@ impl BrowserBackend for ChromiumBackend {
             ));
         }
         self.report_guard_violation().await?;
+        // Coordinates from a screenshot only apply while the page still shows what it
+        // showed: refuse instead of clicking whatever is there now.
+        if let Some(shot) = self.last_shot.clone() {
+            let stale = match self.page_metrics().await {
+                Ok(m) => shot.stale_reason(self.instance_epoch, &m),
+                Err(_) => Some("the page's viewport could not be read"),
+            };
+            if let Some(why) = stale {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "{why}; take a new screenshot before click_at"
+                )));
+            }
+        }
         let label = format!("({x}, {y})");
         let res = self.eval_guard(&click_at_check_js(x, y)).await?;
         check_action_result(Some(&label), &res)?;

@@ -13,9 +13,14 @@ use crate::error::{BrowserError, Result};
 use crate::nav_guard::{self, NavGuard};
 use crate::secrets::canonical_origin;
 
-/// Selector matching interactive elements in the exact document order assigned by `distiller.rs`.
-pub const INTERACTIVE_SELECTOR: &str =
-    r#"a[href], input:not([type="hidden"]), textarea, select, button"#;
+/// Selector matching interactive elements in the exact document order assigned by
+/// `distiller.rs` (which mirrors it, including the ARIA / Angular Material widgets:
+/// comboboxes like `<mat-select>`, listboxes, options and popup triggers).
+pub const INTERACTIVE_SELECTOR: &str = concat!(
+    r#"a[href], input:not([type="hidden"]), textarea, select, button, "#,
+    r#"[role="combobox"], [role="listbox"], [role="option"], "#,
+    r#"[aria-haspopup]:not([aria-haspopup="false"]), mat-select, mat-option"#
+);
 
 pub fn parse_ref_index(ref_id: &str) -> Result<usize> {
     let num_str = ref_id
@@ -910,6 +915,28 @@ pub fn check_verify_result(res: &str) -> Result<()> {
         ))
     }
 }
+
+/// JS resolving once the document has had no DOM mutation for 250 ms, or after 2 s at
+/// the latest (`QUIET` / `BUSY`). Run in the guard's isolated world between masked
+/// capture attempts, so a framework that re-renders a form (e.g. Angular) can finish
+/// before browserd masks again. Only ever delays; never changes the page.
+pub const DOM_SETTLE_JS: &str = r#"new Promise((resolve) => {
+    const QUIET_MS = 250, MAX_MS = 2000;
+    let quiet = null, cap = null, obs = null;
+    const done = (r) => {
+        if (obs) obs.disconnect();
+        clearTimeout(quiet);
+        clearTimeout(cap);
+        resolve(r);
+    };
+    const arm = () => { clearTimeout(quiet); quiet = setTimeout(() => done("QUIET"), QUIET_MS); };
+    try {
+        obs = new MutationObserver(arm);
+        obs.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    } catch (e) {}
+    arm();
+    cap = setTimeout(() => done("BUSY"), MAX_MS);
+})"#;
 
 /// JS returning the page's CSS pixel metrics as JSON (`w`, `h`, `dpr`, `sx`, `sy`, the
 /// scrollable size `dw` / `dh`, and `href`).

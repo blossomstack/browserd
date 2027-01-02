@@ -1,0 +1,20 @@
+<!doctype html>
+<html><head><title>Rerender during capture</title></head><body>
+<form action="/login" method="POST"><div><input type="password" name="pw"></div></form>
+<script>
+  // Like an Angular form re-rendering its fields: the first time browserd masks the
+  // password field, the page swaps it for a fresh (unmasked) node. That capture must
+  // be discarded; the retry, once the DOM settled, succeeds.
+  let rerenders = 0;
+  new MutationObserver(() => {
+    const pw = document.querySelector("[name=pw]");
+    if (rerenders < 1 && pw && pw.hasAttribute("data-browserd-mask")) {
+      rerenders++;
+      const n = document.createElement("input");
+      n.type = "password";
+      n.name = "pw";
+      pw.replaceWith(n);
+    }
+  }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["data-browserd-mask"] });
+</script>
+</body></html>

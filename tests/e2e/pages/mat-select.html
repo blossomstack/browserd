@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><title>Mat select</title></head><body>
+<form action="/create" method="POST">
+  <mat-form-field>
+    <label id="type-label">Application type</label>
+    <mat-select role="combobox" aria-haspopup="listbox" aria-expanded="false"
+        aria-labelledby="type-label" formcontrolname="type" tabindex="0">
+      <div class="mat-mdc-select-value"><span id="type-value">Select an application type</span></div>
+    </mat-select>
+  </mat-form-field>
+  <input name="name" placeholder="Name">
+</form>
+<div class="cdk-overlay-container"></div>
+<script>
+  // Angular Material-like select: the options only exist in an overlay while open.
+  const sel = document.querySelector("mat-select");
+  const overlay = document.querySelector(".cdk-overlay-container");
+  const close = () => { overlay.innerHTML = ""; sel.setAttribute("aria-expanded", "false"); };
+  sel.addEventListener("click", () => {
+    if (sel.getAttribute("aria-expanded") === "true") return close();
+    sel.setAttribute("aria-expanded", "true");
+    const list = document.createElement("div");
+    list.setAttribute("role", "listbox");
+    for (const name of ["Web application", "Android", "Desktop app"]) {
+      const o = document.createElement("mat-option");
+      o.setAttribute("role", "option");
+      o.textContent = name;
+      o.addEventListener("click", () => {
+        document.getElementById("type-value").textContent = name;
+        close();
+      });
+      list.appendChild(o);
+    }
+    overlay.appendChild(list);
+  });
+</script>
+</body></html>
