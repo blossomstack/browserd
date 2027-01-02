@@ -19,12 +19,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use browserd::auth::constant_time_eq;
+use browserd::cdp::CDP_MAX_MESSAGE_BYTES;
 use browserd::downloads::{
     delete_download_file, list_downloads_in_dir, read_download_file, validate_download_filename,
 };
@@ -1444,16 +1446,43 @@ async fn cdp_proxy_handler(
     };
 
     *last_activity.lock().await = Instant::now();
-    ws.on_upgrade(move |client_ws| proxy_cdp_ws(client_ws, upstream_ws_url, last_activity, id))
+    with_cdp_limits(ws)
+        .on_upgrade(move |client_ws| proxy_cdp_ws(client_ws, upstream_ws_url, last_activity, id))
 }
 
+/// The browserd hop of the CDP proxy accepts what browserd's own CDP client does
+/// ([`CDP_MAX_MESSAGE_BYTES`]), as does the Chromium hop ([`upstream_ws_config`]).
+/// Chromium sends every CDP message as a single frame, so tungstenite's default 16 MiB
+/// frame limit would end the proxy (and browserd's session with it) on the first big
+/// reply, e.g. a `DOM.getDocument` or `outerHTML` of a large app like the GCP console.
+fn with_cdp_limits(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+    ws.max_message_size(CDP_MAX_MESSAGE_BYTES)
+        .max_frame_size(CDP_MAX_MESSAGE_BYTES)
+}
+
+/// WebSocket limits for the upstream (Chromium) hop of the CDP proxy.
+fn upstream_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(CDP_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(CDP_MAX_MESSAGE_BYTES))
+}
+
+/// Relay CDP messages between browserd and Chromium until either side closes. Why
+/// the relay ended is logged, so a dropped CDP connection can be told apart from a
+/// Chromium crash (reaped, logged separately) or a normal close.
 async fn proxy_cdp_ws(
     client_ws: WebSocket,
     upstream_ws_url: String,
     last_activity: Arc<Mutex<Instant>>,
     session_id: String,
 ) {
-    let upstream = match connect_async(&upstream_ws_url).await {
+    let upstream = match connect_async_with_config(
+        &upstream_ws_url,
+        Some(upstream_ws_config()),
+        false,
+    )
+    .await
+    {
         Ok((stream, _)) => stream,
         Err(e) => {
             tracing::warn!(session_id = %session_id, "failed to connect upstream CDP WS: {e}");
@@ -1466,7 +1495,12 @@ async fn proxy_cdp_ws(
 
     let act_c2u = Arc::clone(&last_activity);
     let c2u = async move {
-        while let Some(Ok(msg)) = client_rx.next().await {
+        loop {
+            let msg = match client_rx.next().await {
+                None => return "browserd disconnected".to_string(),
+                Some(Err(e)) => return format!("reading from browserd failed: {e}"),
+                Some(Ok(msg)) => msg,
+            };
             *act_c2u.lock().await = Instant::now();
             let converted = match msg {
                 AxumWsMsg::Text(t) => TungMsg::Text(t.as_str().into()),
@@ -1475,11 +1509,11 @@ async fn proxy_cdp_ws(
                 AxumWsMsg::Pong(p) => TungMsg::Pong(p),
                 AxumWsMsg::Close(_) => {
                     let _ = up_tx.close().await;
-                    break;
+                    return "browserd closed the connection".to_string();
                 }
             };
-            if up_tx.send(converted).await.is_err() {
-                break;
+            if let Err(e) = up_tx.send(converted).await {
+                return format!("writing to Chromium failed: {e}");
             }
         }
     };
@@ -1487,7 +1521,12 @@ async fn proxy_cdp_ws(
     // Only browserd-issued commands count as activity: a page that keeps emitting
     // CDP events (polling, websockets) must not keep Chromium alive forever.
     let u2c = async move {
-        while let Some(Ok(msg)) = up_rx.next().await {
+        loop {
+            let msg = match up_rx.next().await {
+                None => return "Chromium disconnected".to_string(),
+                Some(Err(e)) => return format!("reading from Chromium failed: {e}"),
+                Some(Ok(msg)) => msg,
+            };
             let converted = match msg {
                 TungMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()),
                 TungMsg::Binary(b) => AxumWsMsg::Binary(b),
@@ -1495,19 +1534,24 @@ async fn proxy_cdp_ws(
                 TungMsg::Pong(p) => AxumWsMsg::Pong(p),
                 TungMsg::Close(_) => {
                     let _ = client_tx.close().await;
-                    break;
+                    return "Chromium closed the connection".to_string();
                 }
                 TungMsg::Frame(_) => continue,
             };
-            if client_tx.send(converted).await.is_err() {
-                break;
+            if let Err(e) = client_tx.send(converted).await {
+                return format!("writing to browserd failed: {e}");
             }
         }
     };
 
-    tokio::select! {
-        _ = c2u => {},
-        _ = u2c => {},
+    let reason = tokio::select! {
+        r = c2u => r,
+        r = u2c => r,
+    };
+    if reason.contains("failed") {
+        tracing::warn!(session_id = %session_id, "CDP proxy connection ended: {reason}");
+    } else {
+        tracing::info!(session_id = %session_id, "CDP proxy connection ended: {reason}");
     }
 }
 
@@ -2268,5 +2312,76 @@ exit 1
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// Regression: the proxy used tungstenite's default 16 MiB frame limit towards
+    /// Chromium, so a single big CDP reply (the GCP console's `DOM.getDocument`) ended
+    /// the relay and browserd respawned the session. Both directions must carry
+    /// messages up to browserd's own limit.
+    #[tokio::test]
+    async fn cdp_proxy_relays_messages_over_16_mib_both_ways() {
+        use tokio_tungstenite::tungstenite::Message as M;
+        const BIG: usize = 24 * 1024 * 1024;
+
+        // Fake Chromium: echoes the size of what it got, then sends one BIG message.
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = up.accept().await.unwrap();
+            let mut ws =
+                tokio_tungstenite::accept_async_with_config(tcp, Some(upstream_ws_config()))
+                    .await
+                    .unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let M::Text(t) = msg {
+                    ws.send(M::Text(format!("got:{}", t.len()).into()))
+                        .await
+                        .unwrap();
+                    ws.send(M::Text("x".repeat(BIG).into())).await.unwrap();
+                }
+            }
+        });
+
+        let upstream = format!("ws://{up_addr}/devtools/browser/fake");
+        let app = Router::new().route(
+            "/cdp",
+            get(move |ws: WebSocketUpgrade| {
+                let upstream = upstream.clone();
+                async move {
+                    with_cdp_limits(ws).on_upgrade(move |c| {
+                        proxy_cdp_ws(
+                            c,
+                            upstream,
+                            Arc::new(Mutex::new(Instant::now())),
+                            "t".into(),
+                        )
+                    })
+                }
+            }),
+        );
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(front, app).await.unwrap() });
+
+        let cfg = upstream_ws_config();
+        let (mut client, _) = tokio_tungstenite::connect_async_with_config(
+            format!("ws://{front_addr}/cdp"),
+            Some(cfg),
+            false,
+        )
+        .await
+        .unwrap();
+        client.send(M::Text("y".repeat(BIG).into())).await.unwrap();
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(20), client.next()).await {
+                Ok(Some(Ok(M::Text(t)))) => got.push(t.len()),
+                other => panic!(
+                    "proxy dropped the connection: {:?}",
+                    other.map(|o| o.map(|r| r.map(|m| m.len())))
+                ),
+            }
+        }
+        assert_eq!(got, vec![format!("got:{BIG}").len(), BIG]);
     }
 }

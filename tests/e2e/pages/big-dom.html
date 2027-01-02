@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><title>Big DOM</title></head><body>
+<form action="/login" method="POST"><input type="password" name="pw"></form>
+<div id="bulk"></div>
+<script>
+  // A large app DOM (like the GCP console): its outerHTML and its DOM.getDocument
+  // (pierce) reply are each well over 16 MiB, the default WebSocket frame limit.
+  const pad = "x".repeat(400);
+  const bulk = document.getElementById("bulk");
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < 50000; i++) {
+    const d = document.createElement("div");
+    d.setAttribute("data-pad", pad);
+    frag.appendChild(d);
+  }
+  bulk.appendChild(frag);
+</script>
+</body></html>

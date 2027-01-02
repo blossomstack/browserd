@@ -1097,7 +1097,7 @@ async fn snapshot_handler(
     if let Err(e) = state.takeover.ensure_not_active(&id).await {
         return scrubbed_error(&state, e);
     }
-    let guard = sess.lock().await;
+    let mut guard = sess.lock().await;
     match guard.snapshot().await {
         Ok(snap) => scrubbed_json(&state, StatusCode::OK, &snap),
         Err(e) => scrubbed_error(&state, e),
@@ -3137,7 +3137,7 @@ async fn dispatch_mcp_tool(
             let sid = req_str(args, "session_id")?;
             let sess = state.get_session_for_client(sid, client).await?;
             state.takeover.ensure_not_active(sid).await?;
-            let guard = sess.lock().await;
+            let mut guard = sess.lock().await;
             let snap = guard.snapshot().await?;
             Ok(serde_json::to_value(snap).unwrap())
         }
@@ -3401,7 +3401,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "click",
-            "description": "Click an interactive element by ref (follows links or submits form buttons).",
+            "description": "Click an interactive element by ref (follows links or submits form buttons). For a [combobox] (e.g. an Angular Material mat-select), click it to open it, take a snapshot, then click the wanted [option].",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3465,7 +3465,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "click_at",
-            "description": "Chromium engine only. Left-click at viewport CSS pixel coordinates (x, y) from the latest screenshot, e.g. a CAPTCHA image tile or checkbox widget. Clicks that would submit a filled secret to an unapproved origin are refused.",
+            "description": "Chromium engine only. Left-click at viewport CSS pixel coordinates (x, y) from the latest screenshot, e.g. a CAPTCHA image tile or checkbox widget. Refused with a request to take a new screenshot if the session was respawned or the page's URL, viewport size or scroll position changed since the last screenshot. Clicks that would submit a filled secret to an unapproved origin are refused.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

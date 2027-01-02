@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><title>SVG refs</title></head><body>
+<!-- Chart-library style widgets inside <svg>: they match the interactive selector in the
+     page but get no ref, so they must not shift the refs of the buttons after them. -->
+<svg width="120" height="40">
+  <g role="button" aria-haspopup="true"><rect width="20" height="20"></rect></g>
+  <g role="option" aria-selected="true"><circle cx="40" cy="10" r="5"></circle></g>
+  <a href="#point"><text x="60" y="15">p</text></a>
+</svg>
+<div id="top"></div>
+<button name="delete">Delete</button>
+<button name="keep">Keep</button>
+<button name="arm">Arm</button>
+<script>
+  for (const n of ["delete", "keep"]) {
+    document.querySelector(`[name=${n}]`).addEventListener("click", () => {
+      document.title = "Clicked " + n;
+    });
+  }
+  // Inserts a button before the others a while after the click, so refs from the
+  // click's snapshot go stale.
+  document.querySelector("[name=arm]").addEventListener("click", () => {
+    setTimeout(() => {
+      const b = document.createElement("button");
+      b.setAttribute("name", "inserted");
+      b.textContent = "Inserted";
+      document.getElementById("top").appendChild(b);
+    }, 4000);
+  });
+</script>
+</body></html>

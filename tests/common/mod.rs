@@ -10,7 +10,7 @@ use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
 use url::Url;
 
-const INTERACTIVE: &str = r#"a[href], input:not([type="hidden"]), textarea, select, button"#;
+use browserd::cdp_page::INTERACTIVE_SELECTOR as INTERACTIVE;
 
 fn interactive(doc: &Html) -> Vec<ElementRef<'_>> {
     let sel = Selector::parse(INTERACTIVE).unwrap();
@@ -159,4 +159,20 @@ pub fn emulate_action(
         }
     }
     None
+}
+
+/// `tag:text` of the element a click expression targets (`els[idx]` of the page's
+/// interactive selector), to check that refs point at the intended element.
+pub fn clicked_element(expr: &str, html: &str) -> Option<String> {
+    if !expr.contains("el.click()") {
+        return None;
+    }
+    let doc = Html::parse_document(html);
+    let el = *interactive(&doc).get(ref_index(expr)?)?;
+    let text = el.text().collect::<Vec<_>>().join(" ");
+    Some(format!(
+        "{}:{}",
+        el.value().name(),
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    ))
 }

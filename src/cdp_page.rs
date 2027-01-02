@@ -13,9 +13,96 @@ use crate::error::{BrowserError, Result};
 use crate::nav_guard::{self, NavGuard};
 use crate::secrets::canonical_origin;
 
-/// Selector matching interactive elements in the exact document order assigned by `distiller.rs`.
-pub const INTERACTIVE_SELECTOR: &str =
-    r#"a[href], input:not([type="hidden"]), textarea, select, button"#;
+/// Selector matching interactive elements in the exact document order assigned by
+/// `distiller.rs` (which mirrors it, including the ARIA / Angular Material widgets:
+/// comboboxes like `<mat-select>`, listboxes, options and popup triggers). Matches in
+/// `<svg>` get no ref: always go through [`interactive_els_js`], never index this alone.
+pub const INTERACTIVE_SELECTOR: &str = concat!(
+    r#"a[href], input:not([type="hidden"]), textarea, select, button, "#,
+    r#"[role="combobox"], [role="listbox"], [role="option"], "#,
+    r#"[aria-haspopup]:not([aria-haspopup="false"]), mat-select, mat-option"#
+);
+
+/// JS statements binding `els` to the elements refs index into: the
+/// [`INTERACTIVE_SELECTOR`] matches that aren't an `<svg>` or inside one (the distiller
+/// skips SVG subtrees, so counting them here would shift every later ref).
+pub fn interactive_els_js() -> String {
+    format!(
+        r#"const els = [];
+                {{
+                    const all = document.querySelectorAll({INTERACTIVE_SELECTOR:?});
+                    for (let i = 0; i < all.length; i++) if (!all[i].closest("svg")) els.push(all[i]);
+                }}"#
+    )
+}
+
+/// A ref resolved against the snapshot the agent acted on: its index into
+/// [`interactive_els_js`] plus what the snapshot said is there. The action JS checks the
+/// live element still matches (kind and `name`) and refuses with `STALE_REF` otherwise,
+/// so a page change that shifted the refs can't redirect a click to another element.
+pub struct RefTarget {
+    idx: usize,
+    kind: &'static str,
+    name: Option<String>,
+}
+
+impl RefTarget {
+    pub fn resolve(snapshot: Option<&DomSnapshot>, ref_id: &str) -> Result<Self> {
+        let idx = parse_ref_index(ref_id)?;
+        let el = snapshot
+            .and_then(|s| s.elements.iter().find(|e| e.ref_id == ref_id))
+            .ok_or_else(|| BrowserError::ElementNotFound(ref_id.to_string()))?;
+        let kind = match el.kind {
+            ElementKind::Link => "link",
+            ElementKind::Input => "input",
+            ElementKind::Textarea => "textarea",
+            ElementKind::Select => "select",
+            ElementKind::Button => "button",
+            ElementKind::Combobox => "combobox",
+            ElementKind::Listbox => "listbox",
+            ElementKind::Option => "option",
+            ElementKind::Popup => "popup",
+        };
+        Ok(Self {
+            idx,
+            kind,
+            name: el.name.clone(),
+        })
+    }
+
+    /// JS binding `el` to the target (`NOT_FOUND` if missing, `STALE_REF` if it no
+    /// longer matches the snapshot). The kind test is the distiller's classification
+    /// loosened to what holds for every element it gave that kind.
+    fn bind_js(&self) -> String {
+        let expect = json!({ "kind": self.kind, "name": self.name }).to_string();
+        format!(
+            r#"{els}
+                const el = els[{idx}];
+                if (!el) return "NOT_FOUND";
+                {{
+                    const x = {expect};
+                    const tag = String(el.tagName || "").toUpperCase();
+                    const a = (n) => el.getAttribute(n);
+                    const role = a("role");
+                    const ok = ({{
+                        link: tag === "A" && a("href") !== null,
+                        input: tag === "INPUT",
+                        textarea: tag === "TEXTAREA",
+                        select: tag === "SELECT",
+                        button: tag === "BUTTON" || tag === "INPUT",
+                        combobox: role === "combobox" || tag === "MAT-SELECT",
+                        listbox: role === "listbox",
+                        option: role === "option" || tag === "MAT-OPTION",
+                        popup: a("aria-haspopup") !== null && a("aria-haspopup") !== "false",
+                    }})[x.kind] === true
+                        && (x.name === null || a("name") === x.name || a("formcontrolname") === x.name);
+                    if (!ok) return "STALE_REF";
+                }}"#,
+            els = interactive_els_js(),
+            idx = self.idx,
+        )
+    }
+}
 
 pub fn parse_ref_index(ref_id: &str) -> Result<usize> {
     let num_str = ref_id
@@ -533,7 +620,7 @@ pub async fn install_guard_bootstrap(
 /// ([`GUARD_BOOTSTRAP_JS`]) before the value is set. Interpret the result with
 /// [`check_inject_result`].
 pub fn inject_value_js(
-    idx: usize,
+    target: &RefTarget,
     value: &str,
     guard: Option<&SecretFillGuard>,
     world: GuardWorld,
@@ -552,9 +639,7 @@ pub fn inject_value_js(
 
     Ok(format!(
         r#"(function() {{
-                const els = document.querySelectorAll({selector:?});
-                const el = els[{idx}];
-                if (!el) return "NOT_FOUND";
+                {bind}
                 const g = {guard_json};
                 if (g) {{{prelude}
                     if (!G) return "GUARD_UNAVAILABLE";
@@ -578,7 +663,7 @@ pub fn inject_value_js(
                 el.dispatchEvent(new Event("change", {{ bubbles: true }}));
                 return "OK";
             }})()"#,
-        selector = INTERACTIVE_SELECTOR,
+        bind = target.bind_js(),
         prelude = guard_prelude(world),
     ))
 }
@@ -589,12 +674,10 @@ pub fn inject_value_js(
 /// `submit`|`image`) is refused up front if the guard would block its submission; a
 /// submission the click still triggers (e.g. via page handlers) and the guard blocks is
 /// reported as `SUBMIT_BLOCKED`. Interpret with [`check_action_result`].
-pub fn click_js(idx: usize, world: GuardWorld) -> String {
+pub fn click_js(target: &RefTarget, world: GuardWorld) -> String {
     format!(
         r#"(function() {{
-                const els = document.querySelectorAll({selector:?});
-                const el = els[{idx}];
-                if (!el) return "NOT_FOUND";{prelude}
+                {bind}{prelude}
                 if (!G) return "GUARD_UNAVAILABLE";
                 if (G.take()) return "BLOCKED_BEFORE";
                 const tag = (el.tagName || "").toUpperCase();
@@ -606,20 +689,19 @@ pub fn click_js(idx: usize, world: GuardWorld) -> String {
                 el.click();
                 return G.take() ? "SUBMIT_BLOCKED" : "OK";
             }})()"#,
-        selector = INTERACTIVE_SELECTOR,
+        bind = target.bind_js(),
         prelude = guard_prelude(world),
     )
 }
 
 /// JS that submits the form owning element `idx` (or the first form), with the same
 /// guard as [`click_js`]. Interpret with [`check_action_result`].
-pub fn submit_js(idx: Option<usize>, world: GuardWorld) -> String {
-    let find_form = match idx {
-        Some(idx) => format!(
-            r#"const els = document.querySelectorAll({INTERACTIVE_SELECTOR:?});
-                const el = els[{idx}];
-                if (!el) return "NOT_FOUND";
-                const form = G.owner(el);"#
+pub fn submit_js(target: Option<&RefTarget>, world: GuardWorld) -> String {
+    let find_form = match target {
+        Some(t) => format!(
+            r#"{bind}
+                const form = G.owner(el);"#,
+            bind = t.bind_js()
         ),
         None => "const form = document.forms[0];".to_string(),
     };
@@ -740,7 +822,8 @@ const MASK_BODY_JS: &str = r###"
             }
         };
         filledIn(G);
-        const refs = document.querySelectorAll(SELECTOR);
+        const refs = [];
+        { const all = document.querySelectorAll(SELECTOR); for (let i = 0; i < all.length; i++) if (!all[i].closest("svg")) refs.push(all[i]); }
         for (let i = 0; i < IDXS.length; i++) add(refs[IDXS[i]]);
         scan(document, G, 0);
         // Closed shadow roots are only reachable through the guard.
@@ -911,6 +994,28 @@ pub fn check_verify_result(res: &str) -> Result<()> {
     }
 }
 
+/// JS resolving once the document has had no DOM mutation for 250 ms, or after 2 s at
+/// the latest (`QUIET` / `BUSY`). Run in the guard's isolated world between masked
+/// capture attempts, so a framework that re-renders a form (e.g. Angular) can finish
+/// before browserd masks again. Only ever delays; never changes the page.
+pub const DOM_SETTLE_JS: &str = r#"new Promise((resolve) => {
+    const QUIET_MS = 250, MAX_MS = 2000;
+    let quiet = null, cap = null, obs = null;
+    const done = (r) => {
+        if (obs) obs.disconnect();
+        clearTimeout(quiet);
+        clearTimeout(cap);
+        resolve(r);
+    };
+    const arm = () => { clearTimeout(quiet); quiet = setTimeout(() => done("QUIET"), QUIET_MS); };
+    try {
+        obs = new MutationObserver(arm);
+        obs.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    } catch (e) {}
+    arm();
+    cap = setTimeout(() => done("BUSY"), MAX_MS);
+})"#;
+
 /// JS returning the page's CSS pixel metrics as JSON (`w`, `h`, `dpr`, `sx`, `sy`, the
 /// scrollable size `dw` / `dh`, and `href`).
 pub const PAGE_METRICS_JS: &str = r#"(function() {
@@ -1008,12 +1113,21 @@ pub const FRAMES_GUARD_VIOLATION_JS: &str = r#"(function() {
 /// parsing then lowercases or punycodes past the scrubber.
 const PAGE_SUBMIT_BLOCKED: &str = "the page tried to submit a form holding a filled secret to an origin it was not approved for; the submission was blocked";
 
+fn stale_ref(ref_id: String) -> BrowserError {
+    BrowserError::InvalidAction {
+        ref_id,
+        reason: "stale ref: the live element no longer matches the snapshot; take a new snapshot"
+            .to_string(),
+    }
+}
+
 /// Map the [`click_js`] / [`submit_js`] result to an error. Only `"OK"` is success.
 pub fn check_action_result(ref_id: Option<&str>, res: &str) -> Result<()> {
     let ref_id = ref_id.unwrap_or("<none>").to_string();
     match res {
         "OK" => Ok(()),
         "NOT_FOUND" => Err(BrowserError::ElementNotFound(ref_id)),
+        "STALE_REF" => Err(stale_ref(ref_id)),
         "NO_FORM" => Err(BrowserError::InvalidAction {
             ref_id,
             reason: "no form found to submit".to_string(),
@@ -1063,6 +1177,7 @@ pub fn check_guard_violation(res: &str) -> Result<()> {
 pub fn check_inject_result(ref_id: &str, res: &str) -> Result<()> {
     match res {
         "NOT_FOUND" => Err(BrowserError::ElementNotFound(ref_id.to_string())),
+        "STALE_REF" => Err(stale_ref(ref_id.to_string())),
         "ORIGIN_MISMATCH" => Err(BrowserError::SecurityViolation(format!(
             "live page or form origin for {ref_id} no longer matches the snapshot; secret not filled"
         ))),
@@ -1337,6 +1452,52 @@ mod tests {
     use crate::distiller::distill_html;
     use std::collections::{HashMap, HashSet};
 
+    fn target(idx: usize) -> RefTarget {
+        RefTarget {
+            idx,
+            kind: "button",
+            name: None,
+        }
+    }
+
+    #[test]
+    fn ref_target_checks_the_live_element_and_skips_svg() {
+        let url = Url::parse("https://site.test/").unwrap();
+        let snap = snapshot(
+            &url,
+            r#"<svg><g role="option" aria-haspopup="true"></g></svg>
+               <button name="keep">Keep</button><a href="/x">x</a>"#,
+        );
+        let t = RefTarget::resolve(Some(&snap), "@1").unwrap();
+        assert_eq!(
+            (t.idx, t.kind, t.name.as_deref()),
+            (0, "button", Some("keep"))
+        );
+        let js = click_js(&t, GuardWorld::Isolated);
+        assert!(js.contains(r#"if (!all[i].closest("svg")) els.push(all[i]);"#));
+        assert!(js.contains(r#"const x = {"kind":"button","name":"keep"};"#));
+        assert!(js.contains(r#"if (!ok) return "STALE_REF";"#));
+        assert_eq!(RefTarget::resolve(Some(&snap), "@2").unwrap().kind, "link");
+        // Unknown ref or no snapshot: refused, never acted on by index alone.
+        for (s, r) in [(Some(&snap), "@3"), (None, "@1")] {
+            assert!(matches!(
+                RefTarget::resolve(s, r),
+                Err(BrowserError::ElementNotFound(_))
+            ));
+        }
+        assert!(matches!(
+            check_action_result(Some("@1"), "STALE_REF"),
+            Err(BrowserError::InvalidAction { .. })
+        ));
+        assert!(matches!(
+            check_inject_result("@1", "STALE_REF"),
+            Err(BrowserError::InvalidAction { .. })
+        ));
+        assert!(
+            screenshot_mask_js(&[]).contains(r#"if (!all[i].closest("svg")) refs.push(all[i]);"#)
+        );
+    }
+
     fn snapshot(url: &Url, html: &str) -> DomSnapshot {
         distill_html(url, html, &HashMap::new(), &HashSet::new()).snapshot
     }
@@ -1376,11 +1537,11 @@ mod tests {
         let url = Url::parse("https://site.test/login").unwrap();
         let snap = snapshot(&url, r#"<form><input type="password"></form>"#);
         let g = SecretFillGuard::from_snapshot(&url, &snap, "@1").unwrap();
-        let js = inject_value_js(0, "pw", Some(&g), GuardWorld::Main).unwrap();
+        let js = inject_value_js(&target(0), "pw", Some(&g), GuardWorld::Main).unwrap();
         assert!(js.contains(
             r#"const g = {"form":"https://site.test","page":"https://site.test","type":"password"};"#
         ));
-        assert!(inject_value_js(0, "v", None, GuardWorld::Isolated)
+        assert!(inject_value_js(&target(0), "v", None, GuardWorld::Isolated)
             .unwrap()
             .contains("const g = null;"));
 
@@ -1452,7 +1613,7 @@ mod tests {
                 Err(BrowserError::Internal(_))
             ));
         }
-        assert!(click_js(3, GuardWorld::Main).contains("const el = els[3];"));
+        assert!(click_js(&target(3), GuardWorld::Main).contains("const el = els[3];"));
         assert!(submit_js(None, GuardWorld::Isolated).contains("document.forms[0]"));
     }
 
@@ -1463,11 +1624,11 @@ mod tests {
         let g = SecretFillGuard::from_snapshot(&url, &snap, "@1").unwrap();
         let bind = format!("const G = window[{GUARD_KEY:?}];");
         for world in [GuardWorld::Main, GuardWorld::Isolated] {
-            let fill = inject_value_js(0, "pw", Some(&g), world).unwrap();
+            let fill = inject_value_js(&target(0), "pw", Some(&g), world).unwrap();
             for js in [
                 fill.as_str(),
-                &click_js(0, world),
-                &submit_js(Some(0), world),
+                &click_js(&target(0), world),
+                &submit_js(Some(&target(0)), world),
                 &submit_js(None, world),
             ] {
                 assert!(js.contains(&bind));

