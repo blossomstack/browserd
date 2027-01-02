@@ -53,6 +53,10 @@ pub struct PasskeyMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub sign_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_eligibility: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_state: Option<bool>,
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<DateTime<Utc>>,
@@ -70,6 +74,8 @@ pub struct PasskeyCredentialMaterial {
     pub private_key_pkcs8_b64: Zeroizing<String>,
     pub user_handle_b64: Option<String>,
     pub sign_count: u32,
+    pub backup_eligibility: Option<bool>,
+    pub backup_state: Option<bool>,
     pub profile: Option<String>,
 }
 
@@ -85,6 +91,8 @@ impl fmt::Debug for PasskeyCredentialMaterial {
                 &self.user_handle_b64.as_ref().map(|_| "[REDACTED]"),
             )
             .field("sign_count", &self.sign_count)
+            .field("backup_eligibility", &self.backup_eligibility)
+            .field("backup_state", &self.backup_state)
             .field("profile", &self.profile)
             .finish()
     }
@@ -108,6 +116,10 @@ struct PasskeyEntry {
     label: Option<String>,
     #[serde(default)]
     sign_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_eligibility: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_state: Option<bool>,
     created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_used_at: Option<DateTime<Utc>>,
@@ -135,6 +147,8 @@ impl fmt::Debug for PasskeyEntry {
             .field("user_name", &self.user_name)
             .field("label", &self.label)
             .field("sign_count", &self.sign_count)
+            .field("backup_eligibility", &self.backup_eligibility)
+            .field("backup_state", &self.backup_state)
             .field("created_at", &self.created_at)
             .field("last_used_at", &self.last_used_at)
             .field("profile", &self.profile)
@@ -150,6 +164,8 @@ impl PasskeyEntry {
             user_name: self.user_name.clone(),
             label: self.label.clone(),
             sign_count: self.sign_count,
+            backup_eligibility: self.backup_eligibility,
+            backup_state: self.backup_state,
             created_at: self.created_at,
             last_used_at: self.last_used_at,
             profile: self.profile.clone(),
@@ -173,6 +189,8 @@ impl PasskeyEntry {
             private_key_pkcs8_b64: Zeroizing::new(self.private_key_pkcs8.clone()),
             user_handle_b64,
             sign_count: self.sign_count,
+            backup_eligibility: self.backup_eligibility,
+            backup_state: self.backup_state,
             profile: self.profile.clone(),
         })
     }
@@ -187,6 +205,8 @@ pub struct NewPasskey {
     pub user_name: Option<String>,
     pub label: Option<String>,
     pub sign_count: u32,
+    pub backup_eligibility: Option<bool>,
+    pub backup_state: Option<bool>,
     pub profile: Option<String>,
 }
 
@@ -203,6 +223,8 @@ impl fmt::Debug for NewPasskey {
             .field("user_name", &self.user_name)
             .field("label", &self.label)
             .field("sign_count", &self.sign_count)
+            .field("backup_eligibility", &self.backup_eligibility)
+            .field("backup_state", &self.backup_state)
             .field("profile", &self.profile)
             .finish()
     }
@@ -538,6 +560,12 @@ impl SecretBroker {
                 entry.sign_count = input.sign_count;
                 entry.last_used_at = Some(now);
             }
+            if input.backup_eligibility.is_some() {
+                entry.backup_eligibility = input.backup_eligibility;
+            }
+            if input.backup_state.is_some() {
+                entry.backup_state = input.backup_state;
+            }
             entry.metadata()
         } else {
             let id = uuid::Uuid::new_v4().to_string();
@@ -550,6 +578,8 @@ impl SecretBroker {
                 user_name,
                 label,
                 sign_count: input.sign_count,
+                backup_eligibility: input.backup_eligibility,
+                backup_state: input.backup_state,
                 created_at: now,
                 last_used_at: None,
                 profile: clean_profile,
@@ -595,12 +625,45 @@ impl SecretBroker {
         Ok(removed)
     }
 
-    /// Return credential material ONLY for passkeys whose `rp_id` strictly matches `host`.
-    pub fn passkeys_for_host(&self, host: &str) -> Vec<PasskeyCredentialMaterial> {
+    /// Assign or clear the `profile` scope on an existing passkey.
+    /// Returns `Ok(None)` if no passkey with `id` exists.
+    pub fn set_passkey_profile(
+        &self,
+        id: &str,
+        profile: Option<String>,
+    ) -> Result<Option<PasskeyMetadata>> {
+        let clean_profile = profile
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let mut guard = self.data.write().unwrap();
+        let Some(entry) = guard.passkeys.get_mut(id) else {
+            return Ok(None);
+        };
+        entry.profile = clean_profile;
+        let meta = entry.metadata();
+        self.persist_locked(&guard)?;
+        Ok(Some(meta))
+    }
+
+    /// Return credential material ONLY for passkeys whose `profile` strictly equals
+    /// `profile` AND whose `rp_id` strictly matches `host`.
+    ///
+    /// Fails closed: when `profile` is `None` (ephemeral session) or empty, returns ZERO
+    /// passkeys. Unscoped passkeys (`entry.profile == None`) are NEVER returned.
+    pub fn passkeys_for_host(
+        &self,
+        profile: Option<&str>,
+        host: &str,
+    ) -> Vec<PasskeyCredentialMaterial> {
+        let Some(active_profile) = profile.map(str::trim).filter(|p| !p.is_empty()) else {
+            return Vec::new();
+        };
         let guard = self.data.read().unwrap();
         let mut out = Vec::new();
         for entry in guard.passkeys.values() {
-            if rp_id_matches_host(&entry.rp_id, host) {
+            if entry.profile.as_deref() == Some(active_profile)
+                && rp_id_matches_host(&entry.rp_id, host)
+            {
                 if let Ok(mat) = entry.to_material() {
                     out.push(mat);
                 }
@@ -674,6 +737,12 @@ impl SecretBroker {
                 if input.sign_count > entry.sign_count {
                     entry.sign_count = input.sign_count;
                     entry.last_used_at = Some(Utc::now());
+                    if entry.backup_eligibility.is_none() && input.backup_eligibility.is_some() {
+                        entry.backup_eligibility = input.backup_eligibility;
+                    }
+                    if entry.backup_state.is_none() && input.backup_state.is_some() {
+                        entry.backup_state = input.backup_state;
+                    }
                     let meta = entry.metadata();
                     self.persist_locked(&guard)?;
                     return Ok(meta);
@@ -1351,11 +1420,15 @@ mod tests {
                     user_name: Some("alice".into()),
                     label: Some("Alice GH".into()),
                     sign_count: 1,
-                    profile: None,
+                    backup_eligibility: Some(true),
+                    backup_state: Some(true),
+                    profile: Some("prof-a".into()),
                 })
                 .unwrap();
             assert_eq!(meta.rp_id, "github.com");
             assert_eq!(meta.sign_count, 1);
+            assert_eq!(meta.backup_eligibility, Some(true));
+            assert_eq!(meta.backup_state, Some(true));
 
             // Scrubber must redact the private key.
             let scrubbed = broker.scrub_str(&format!("oops {pk_b64}"));
@@ -1363,15 +1436,25 @@ mod tests {
             assert!(scrubbed.contains("[REDACTED]"));
 
             // Debug on PasskeyCredentialMaterial must redact private key & credential id.
-            let mats = broker.passkeys_for_host("gist.github.com");
+            let mats = broker.passkeys_for_host(Some("prof-a"), "gist.github.com");
             assert_eq!(mats.len(), 1);
+            assert_eq!(mats[0].backup_eligibility, Some(true));
+            assert_eq!(mats[0].backup_state, Some(true));
             let dbg = format!("{:?}", mats[0]);
             assert!(!dbg.contains(&pk_b64));
             assert!(!dbg.contains(&B64_STD.encode(b"cred-id-bytes-123456")));
             assert!(dbg.contains("[REDACTED]"));
 
             // Suffix spoof must NOT return credential material.
-            assert!(broker.passkeys_for_host("evil-github.com").is_empty());
+            assert!(broker
+                .passkeys_for_host(Some("prof-a"), "evil-github.com")
+                .is_empty());
+
+            // Different profile or ephemeral session must NOT return credential material.
+            assert!(broker
+                .passkeys_for_host(Some("prof-b"), "github.com")
+                .is_empty());
+            assert!(broker.passkeys_for_host(None, "github.com").is_empty());
 
             // Advance sign_count monotonically; lower values are ignored.
             assert!(broker
@@ -1421,6 +1504,8 @@ mod tests {
                 user_name: Some("alice".into()),
                 label: Some("Work Key".into()),
                 sign_count: 2,
+                backup_eligibility: None,
+                backup_state: None,
                 profile: Some("work".into()),
             })
             .unwrap();
@@ -1439,6 +1524,8 @@ mod tests {
                 user_name: Some("bob".into()),
                 label: Some("Other Label".into()),
                 sign_count: 2,
+                backup_eligibility: None,
+                backup_state: None,
                 profile: Some("personal".into()),
             })
             .unwrap();
@@ -1459,6 +1546,8 @@ mod tests {
                 user_name: None,
                 label: None,
                 sign_count: 1,
+                backup_eligibility: None,
+                backup_state: None,
                 profile: Some("personal".into()),
             })
             .unwrap();
@@ -1477,17 +1566,119 @@ mod tests {
                 user_name: None,
                 label: None,
                 sign_count: 5,
+                backup_eligibility: Some(true),
+                backup_state: Some(false),
                 profile: Some("personal".into()),
             })
             .unwrap();
         assert_eq!(advanced.profile.as_deref(), Some("work"));
         assert_eq!(advanced.sign_count, 5);
+        assert_eq!(advanced.backup_eligibility, Some(true));
+        assert_eq!(advanced.backup_state, Some(false));
         assert!(advanced.last_used_at.is_some());
         assert_ne!(std::fs::read(&vault_path).unwrap(), vault_bytes_before);
 
-        let mats = broker.passkeys_for_host("example.com");
+        let mats = broker.passkeys_for_host(Some("work"), "example.com");
         assert_eq!(mats.len(), 1);
         assert_eq!(mats[0].private_key_pkcs8_b64.as_str(), pk_orig);
         assert_eq!(mats[0].profile.as_deref(), Some("work"));
+        assert!(broker
+            .passkeys_for_host(Some("personal"), "example.com")
+            .is_empty());
+    }
+
+    #[test]
+    fn passkey_strict_profile_isolation_and_unscoped_never_injected() {
+        let broker = SecretBroker::new_in_memory();
+
+        let pk_a = broker
+            .put_passkey(NewPasskey {
+                rp_id: "google.com".into(),
+                credential_id: B64_URL.encode(b"cred-google-blossomstack"),
+                private_key_pkcs8: Zeroizing::new(B64_STD.encode(b"pk-google-blossomstack")),
+                user_handle: Some(B64_URL.encode(b"uh-a")),
+                user_name: Some("admin@blossomstack.com".into()),
+                label: Some("BlossomStack".into()),
+                sign_count: 1,
+                backup_eligibility: Some(true),
+                backup_state: Some(true),
+                profile: Some("gcp-blossomstack".into()),
+            })
+            .unwrap();
+
+        let pk_b = broker
+            .put_passkey(NewPasskey {
+                rp_id: "google.com".into(),
+                credential_id: B64_URL.encode(b"cred-google-marketing"),
+                private_key_pkcs8: Zeroizing::new(B64_STD.encode(b"pk-google-marketing")),
+                user_handle: Some(B64_URL.encode(b"uh-b")),
+                user_name: Some("mkt@blossomstack.com".into()),
+                label: Some("Marketing".into()),
+                sign_count: 2,
+                backup_eligibility: Some(false),
+                backup_state: Some(false),
+                profile: Some("gcp-marketing".into()),
+            })
+            .unwrap();
+
+        let pk_unscoped = broker
+            .put_passkey(NewPasskey {
+                rp_id: "google.com".into(),
+                credential_id: B64_URL.encode(b"cred-google-unscoped"),
+                private_key_pkcs8: Zeroizing::new(B64_STD.encode(b"pk-google-unscoped")),
+                user_handle: Some(B64_URL.encode(b"uh-none")),
+                user_name: Some("legacy@example.com".into()),
+                label: Some("Legacy".into()),
+                sign_count: 3,
+                backup_eligibility: None,
+                backup_state: None,
+                profile: None,
+            })
+            .unwrap();
+
+        // Profile A sees ONLY A's passkey.
+        let mats_a = broker.passkeys_for_host(Some("gcp-blossomstack"), "accounts.google.com");
+        assert_eq!(mats_a.len(), 1);
+        assert_eq!(mats_a[0].id, pk_a.id);
+
+        // Profile B sees ONLY B's passkey.
+        let mats_b = broker.passkeys_for_host(Some("gcp-marketing"), "accounts.google.com");
+        assert_eq!(mats_b.len(), 1);
+        assert_eq!(mats_b[0].id, pk_b.id);
+
+        // Ephemeral session (None) and empty string receive ZERO passkeys.
+        assert!(broker
+            .passkeys_for_host(None, "accounts.google.com")
+            .is_empty());
+        assert!(broker
+            .passkeys_for_host(Some("  "), "accounts.google.com")
+            .is_empty());
+
+        // Assigning a profile to the unscoped passkey makes it visible ONLY to that profile.
+        let updated = broker
+            .set_passkey_profile(&pk_unscoped.id, Some("gcp-legacy".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.profile.as_deref(), Some("gcp-legacy"));
+        assert_eq!(
+            broker
+                .passkeys_for_host(Some("gcp-legacy"), "accounts.google.com")
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![pk_unscoped.id.as_str()]
+        );
+        assert_eq!(
+            broker
+                .passkeys_for_host(Some("gcp-blossomstack"), "accounts.google.com")
+                .len(),
+            1
+        );
+        assert_eq!(
+            broker
+                .passkeys_for_host(Some("gcp-marketing"), "accounts.google.com")
+                .len(),
+            1
+        );
     }
 }

@@ -94,8 +94,8 @@ wait_status() {
   exit 1
 }
 
-echo "== [passkeys] Session 1: register passkey on $A"
-expect 201 POST /sessions '{"engine":"chromium"}'
+echo "== [passkeys] Session 1: register passkey on $A (profile=passkey-e2e)"
+expect 201 POST /sessions '{"engine":"chromium","profile":"passkey-e2e"}'
 sid1=$(jq -r .session_id "$body")
 expect 200 POST "/sessions/$sid1/navigate" "{\"url\":\"$A/passkey.html\"}"
 reg_ref=$(btn_ref Register)
@@ -103,16 +103,17 @@ expect 200 POST "/sessions/$sid1/click" "{\"ref\":\"$reg_ref\"}"
 wait_status "$sid1" "register:ok"
 expect 200 DELETE "/sessions/$sid1"
 
-echo "== [passkeys] Verify encrypted vault persisted passkey metadata (no private key!)"
+echo "== [passkeys] Verify encrypted vault persisted passkey metadata (profile-scoped, no private key!)"
 test -f "$vault_dir/secrets.vault.json" || { echo "FAIL: secrets.vault.json missing"; exit 1; }
 expect 200 GET /admin/passkeys
 cat "$body"
 jq -e '.passkeys | length == 1' "$body" >/dev/null
 jq -e '.passkeys[0].rp_id == "app.localhost"' "$body" >/dev/null
+jq -e '.passkeys[0].profile == "passkey-e2e"' "$body" >/dev/null
 jq -e '(.passkeys[0] | has("private_key_pkcs8") or has("private_key") or has("credential_id")) | not' "$body" >/dev/null
 
-echo "== [passkeys] Session 2: headless authentication on $A"
-expect 201 POST /sessions '{"engine":"chromium"}'
+echo "== [passkeys] Session 2: headless authentication on $A (profile=passkey-e2e)"
+expect 201 POST /sessions '{"engine":"chromium","profile":"passkey-e2e"}'
 sid2=$(jq -r .session_id "$body")
 expect 200 POST "/sessions/$sid2/navigate" "{\"url\":\"$A/passkey.html\"}"
 login_ref=$(btn_ref Login)
@@ -134,4 +135,17 @@ expect 200 POST "/sessions/$sid2/click" "{\"ref\":\"$wrong_ref\"}"
 wait_status "$sid2" "wrongrp:rejected"
 
 expect 200 DELETE "/sessions/$sid2"
+
+echo "== [passkeys] Verify ephemeral session does not receive passkey-e2e passkey or persist new ones"
+expect 201 POST /sessions '{"engine":"chromium"}'
+sid_eph=$(jq -r .session_id "$body")
+expect 200 POST "/sessions/$sid_eph/navigate" "{\"url\":\"$A/passkey.html\"}"
+reg_ref=$(btn_ref Register)
+expect 200 POST "/sessions/$sid_eph/click" "{\"ref\":\"$reg_ref\"}"
+wait_status "$sid_eph" "register:ok"
+expect 200 DELETE "/sessions/$sid_eph"
+expect 200 GET /admin/passkeys
+jq -e '.passkeys | length == 1' "$body" >/dev/null
+jq -e '.passkeys[0].profile == "passkey-e2e"' "$body" >/dev/null
+
 echo "PASS: real Chromium WebAuthn/CTAP2 passkeys e2e succeeded"

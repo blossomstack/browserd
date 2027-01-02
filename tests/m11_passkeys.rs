@@ -225,7 +225,34 @@ async fn admin_passkey_endpoints_require_admin_and_never_leak_secrets() {
     assert_eq!(pks.len(), 1);
     assert_eq!(pks[0]["rp_id"], "github.com");
 
-    // 6. Admin DELETE /admin/passkeys/{id}
+    // 6. Admin PATCH /admin/passkeys/{id} updates profile
+    let patch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/admin/passkeys/{id_a}"))
+                .header(header::AUTHORIZATION, "Bearer admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "profile": "prof-renamed" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    assert_eq!(
+        patch_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        json_body(patch_resp).await["passkey"]["profile"],
+        "prof-renamed"
+    );
+
+    // 7. Admin DELETE /admin/passkeys/{id}
     let del = app
         .clone()
         .oneshot(
@@ -365,7 +392,7 @@ async fn chromium_webauthn_scopes_by_rp_id_removes_on_switch_and_persists_events
     let vault_path = dir.path().join("secrets.vault.json");
     let secrets = Arc::new(SecretBroker::open_vault(vault_path.clone(), "pw".into()).unwrap());
 
-    // Preload two passkeys: github.com and apple.com
+    // Preload two passkeys: github.com and apple.com under profile "work"
     secrets
         .put_passkey(NewPasskey {
             rp_id: "github.com".into(),
@@ -375,7 +402,9 @@ async fn chromium_webauthn_scopes_by_rp_id_removes_on_switch_and_persists_events
             user_name: Some("octocat".into()),
             label: None,
             sign_count: 3,
-            profile: None,
+            backup_eligibility: Some(true),
+            backup_state: Some(true),
+            profile: Some("work".into()),
         })
         .unwrap();
     secrets
@@ -387,7 +416,9 @@ async fn chromium_webauthn_scopes_by_rp_id_removes_on_switch_and_persists_events
             user_name: Some("tim".into()),
             label: None,
             sign_count: 1,
-            profile: None,
+            backup_eligibility: None,
+            backup_state: None,
+            profile: Some("work".into()),
         })
         .unwrap();
 
@@ -428,11 +459,11 @@ async fn chromium_webauthn_scopes_by_rp_id_removes_on_switch_and_persists_events
         launcher,
         Arc::new(SessionJar::new()),
         Arc::clone(&secrets),
-        None,
+        Some("work".into()),
         vec!["*".into()],
     );
 
-    // Navigate to github.com -> ONLY github.com passkey injected!
+    // Navigate to github.com -> ONLY github.com passkey injected, with backup flags preserved!
     backend.navigate("https://github.com/login").await.unwrap();
     {
         let st = cdp_state.lock().await;
@@ -447,6 +478,8 @@ async fn chromium_webauthn_scopes_by_rp_id_removes_on_switch_and_persists_events
         assert_eq!(st.added_creds.len(), 1);
         assert_eq!(st.added_creds[0]["rpId"], "github.com");
         assert_eq!(st.added_creds[0]["signCount"], 3);
+        assert_eq!(st.added_creds[0]["backupEligibility"], true);
+        assert_eq!(st.added_creds[0]["backupState"], true);
     }
 
     // Trigger simulated credentialAdded + credentialAsserted events
@@ -488,4 +521,173 @@ async fn chromium_webauthn_scopes_by_rp_id_removes_on_switch_and_persists_events
         .find(|p| p.rp_id == "github.com" && p.user_name.as_deref() == Some("octocat"))
         .unwrap();
     assert_eq!(gh_orig.sign_count, 9);
+    let gh_new = pks
+        .iter()
+        .find(|p| p.rp_id == "github.com" && p.user_name.is_none())
+        .unwrap();
+    assert_eq!(gh_new.profile.as_deref(), Some("work"));
+}
+
+#[tokio::test]
+async fn chromium_webauthn_isolates_profiles_and_ephemeral_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_path = dir.path().join("secrets.vault.json");
+    let secrets = Arc::new(SecretBroker::open_vault(vault_path.clone(), "pw".into()).unwrap());
+
+    secrets
+        .put_passkey(NewPasskey {
+            rp_id: "google.com".into(),
+            credential_id: B64_STD.encode(b"google-cred-a"),
+            private_key_pkcs8: Zeroizing::new(B64_STD.encode(b"google-pk-a")),
+            user_handle: Some(B64_STD.encode(b"google-uh-a")),
+            user_name: Some("admin@blossomstack.com".into()),
+            label: None,
+            sign_count: 1,
+            backup_eligibility: Some(true),
+            backup_state: Some(true),
+            profile: Some("gcp-blossomstack".into()),
+        })
+        .unwrap();
+    secrets
+        .put_passkey(NewPasskey {
+            rp_id: "google.com".into(),
+            credential_id: B64_STD.encode(b"google-cred-b"),
+            private_key_pkcs8: Zeroizing::new(B64_STD.encode(b"google-pk-b")),
+            user_handle: Some(B64_STD.encode(b"google-uh-b")),
+            user_name: Some("marketing@blossomstack.com".into()),
+            label: None,
+            sign_count: 2,
+            backup_eligibility: Some(false),
+            backup_state: Some(false),
+            profile: Some("gcp-marketing".into()),
+        })
+        .unwrap();
+    secrets
+        .put_passkey(NewPasskey {
+            rp_id: "google.com".into(),
+            credential_id: B64_STD.encode(b"google-cred-unscoped"),
+            private_key_pkcs8: Zeroizing::new(B64_STD.encode(b"google-pk-unscoped")),
+            user_handle: Some(B64_STD.encode(b"google-uh-none")),
+            user_name: Some("unscoped@example.com".into()),
+            label: None,
+            sign_count: 3,
+            backup_eligibility: None,
+            backup_state: None,
+            profile: None,
+        })
+        .unwrap();
+
+    let cdp_state = Arc::new(Mutex::new(MockWebAuthnCdpState::default()));
+    let app = Router::new()
+        .route(
+            "/sessions",
+            post(|| async { (StatusCode::CREATED, Json(json!({ "id": "va-sess-iso" }))) }),
+        )
+        .route(
+            "/sessions/{id}",
+            delete(|| async { Json(json!({ "ok": true })) }),
+        )
+        .route(
+            "/cdp/{id}",
+            get(
+                |ws: WebSocketUpgrade, State(s): State<Arc<Mutex<MockWebAuthnCdpState>>>| async move {
+                    ws.on_upgrade(move |socket| handle_mock_cdp_ws(socket, s))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&cdp_state));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let launcher = Arc::new(ChromiumLauncherManager::new(ChromiumConfig {
+        launcher_url: Some(format!("http://{addr}")),
+        ..ChromiumConfig::default()
+    }));
+    let mut cfg = Config::default();
+    cfg.mcp.mode = McpAuthMode::Off;
+    let cfg = Arc::new(cfg);
+
+    // 1. Profile A sees ONLY A's google.com passkey.
+    let mut backend_a = ChromiumBackend::with_secrets(
+        Arc::clone(&cfg),
+        Arc::clone(&launcher),
+        Arc::new(SessionJar::new()),
+        Arc::clone(&secrets),
+        Some("gcp-blossomstack".into()),
+        vec!["*".into()],
+    );
+    backend_a
+        .navigate("https://accounts.google.com/signin")
+        .await
+        .unwrap();
+    {
+        let st = cdp_state.lock().await;
+        assert_eq!(st.added_creds.len(), 1);
+        assert_eq!(
+            st.added_creds[0]["credentialId"],
+            B64_STD.encode(b"google-cred-a")
+        );
+    }
+    backend_a.close().await.unwrap();
+
+    // 2. Profile B sees ONLY B's google.com passkey.
+    cdp_state.lock().await.added_creds.clear();
+    let mut backend_b = ChromiumBackend::with_secrets(
+        Arc::clone(&cfg),
+        Arc::clone(&launcher),
+        Arc::new(SessionJar::new()),
+        Arc::clone(&secrets),
+        Some("gcp-marketing".into()),
+        vec!["*".into()],
+    );
+    backend_b
+        .navigate("https://accounts.google.com/signin")
+        .await
+        .unwrap();
+    {
+        let st = cdp_state.lock().await;
+        assert_eq!(st.added_creds.len(), 1);
+        assert_eq!(
+            st.added_creds[0]["credentialId"],
+            B64_STD.encode(b"google-cred-b")
+        );
+    }
+    backend_b.close().await.unwrap();
+
+    // 3. Ephemeral session (profile: None) receives ZERO passkeys and does NOT persist newly added ones.
+    {
+        let mut st = cdp_state.lock().await;
+        st.added_creds.clear();
+        st.emit_added_on_next_eval = true;
+    }
+    let mut backend_eph = ChromiumBackend::with_secrets(
+        Arc::clone(&cfg),
+        Arc::clone(&launcher),
+        Arc::new(SessionJar::new()),
+        Arc::clone(&secrets),
+        None,
+        vec!["*".into()],
+    );
+    backend_eph
+        .navigate("https://accounts.google.com/signin")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    {
+        let st = cdp_state.lock().await;
+        assert!(
+            st.added_creds.is_empty(),
+            "ephemeral session must receive ZERO passkeys"
+        );
+    }
+    backend_eph.close().await.unwrap();
+    server_task.abort();
+
+    // Reopen vault: still exactly the original 3 passkeys (ephemeral registration was NOT persisted).
+    let reopened = SecretBroker::open_vault(vault_path, "pw".into()).unwrap();
+    assert_eq!(reopened.list_passkeys().len(), 3);
 }
