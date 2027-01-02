@@ -1158,6 +1158,12 @@ async fn masked_capture(
         // Fails closed like a mask JS failure: no capture.
         Err(_) => return check_mask_result("").map(|_| (Value::Null, 0)),
     };
+    // A popup opened by page script can put this tab in the background, where
+    // Page.captureScreenshot may hang and time out. Bring it forward before masking
+    // so nothing extra sits between the mask and the capture.
+    let _ = client
+        .call_with_session("Page.bringToFront", json!({}), sid)
+        .await;
     hand_closed_shadow_roots(client, sid, ctx).await;
     let masked = match eval_on(client, sid, &screenshot_mask_js(secret_idxs), Some(ctx)).await {
         Ok(res) => check_mask_result(&res),
