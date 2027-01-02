@@ -31,7 +31,7 @@ cleanup() {
   docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -f "$body" "$cfg"
-  rm -rf "$vault_dir"
+  rm -rf "$vault_dir" 2>/dev/null || true
   exit "$rc"
 }
 trap cleanup EXIT
