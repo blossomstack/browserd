@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Passkey E2E</title>
+</head>
+<body>
+  <h1>Passkey E2E</h1>
+  <div id="status">idle</div>
+  <button id="register" type="button">Register</button>
+  <button id="login" type="button">Login</button>
+  <button id="loginWrongRp" type="button">LoginWrongRp</button>
+  <pre id="detail"></pre>
+<script>
+const statusEl = document.getElementById("status");
+const detailEl = document.getElementById("detail");
+const params = new URLSearchParams(location.search);
+const rpId = params.get("rpId") || location.hostname;
+
+function setState(st, detail) {
+  statusEl.textContent = st;
+  detailEl.textContent = detail || "";
+}
+
+function randomBytes(n) {
+  const arr = new Uint8Array(n);
+  crypto.getRandomValues(arr);
+  return arr;
+}
+
+function toB64Url(buf) {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function parseSignCount(authData) {
+  const view = new DataView(authData);
+  // WebAuthn authenticatorData: rpIdHash (32 bytes) + flags (1 byte) + signCount (4 bytes big-endian)
+  return view.getUint32(33, false);
+}
+
+document.getElementById("register").addEventListener("click", async () => {
+  try {
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: randomBytes(32),
+        rp: { name: "Browserd E2E", id: rpId },
+        user: {
+          id: new TextEncoder().encode("e2e-user-1"),
+          name: "e2e@example.com",
+          displayName: "E2E User",
+        },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: {
+          authenticatorAttachment: "platform",
+          residentKey: "required",
+          userVerification: "required",
+        },
+        timeout: 15000,
+      },
+    });
+    if (!cred) {
+      setState("register:error", "null credential");
+      return;
+    }
+    setState("register:ok", JSON.stringify({ id: cred.id, rawLen: cred.rawId.byteLength }));
+  } catch (e) {
+    setState("register:error", `${e.name}: ${e.message}`);
+  }
+});
+
+document.getElementById("login").addEventListener("click", async () => {
+  try {
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge: randomBytes(32),
+        rpId: rpId,
+        userVerification: "required",
+        timeout: 5000,
+      },
+    });
+    if (!assertion) {
+      setState("login:error", "null assertion");
+      return;
+    }
+    const sc = parseSignCount(assertion.response.authenticatorData);
+    setState("login:ok", JSON.stringify({ id: toB64Url(assertion.rawId), signCount: sc }));
+  } catch (e) {
+    setState("login:error", `${e.name}: ${e.message}`);
+  }
+});
+
+document.getElementById("loginWrongRp").addEventListener("click", async () => {
+  try {
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge: randomBytes(32),
+        rpId: "app.localhost",
+        userVerification: "required",
+        timeout: 5000,
+      },
+    });
+    setState("wrongrp:unexpected_ok", assertion ? assertion.id : "null");
+  } catch (e) {
+    setState("wrongrp:rejected", `${e.name}: ${e.message}`);
+  }
+});
+</script>
+</body>
+</html>

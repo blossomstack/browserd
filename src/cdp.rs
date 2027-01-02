@@ -28,9 +28,15 @@ pub struct CdpEvent {
 }
 
 /// Events that must never be dropped, routed to their own unbounded stream instead of
-/// the lossy broadcast: a lost `Fetch.requestPaused` would stall a request forever, and
-/// a lost `Target.attachedToTarget` would leave a new popup paused without its guard.
-const LOSSLESS_EVENTS: [&str; 2] = ["Fetch.requestPaused", "Target.attachedToTarget"];
+/// the lossy broadcast: a lost `Fetch.requestPaused` would stall a request forever,
+/// a lost `Target.attachedToTarget` would leave a new popup paused without its guard, and
+/// lost `WebAuthn.*` events could drop newly registered passkeys or `signCount` updates.
+const LOSSLESS_EVENTS: [&str; 4] = [
+    "Fetch.requestPaused",
+    "Target.attachedToTarget",
+    "WebAuthn.credentialAdded",
+    "WebAuthn.credentialAsserted",
+];
 
 type LosslessSinks =
     Arc<std::sync::Mutex<HashMap<&'static str, tokio::sync::mpsc::UnboundedSender<CdpEvent>>>>;
@@ -176,6 +182,16 @@ impl CdpClient {
     /// [`Self::subscribe_fetch_paused`]).
     pub fn subscribe_attached_targets(&self) -> tokio::sync::mpsc::UnboundedReceiver<CdpEvent> {
         self.subscribe_lossless("Target.attachedToTarget")
+    }
+
+    /// Lossless stream of `WebAuthn.credentialAdded` events.
+    pub fn subscribe_webauthn_added(&self) -> tokio::sync::mpsc::UnboundedReceiver<CdpEvent> {
+        self.subscribe_lossless("WebAuthn.credentialAdded")
+    }
+
+    /// Lossless stream of `WebAuthn.credentialAsserted` events.
+    pub fn subscribe_webauthn_asserted(&self) -> tokio::sync::mpsc::UnboundedReceiver<CdpEvent> {
+        self.subscribe_lossless("WebAuthn.credentialAsserted")
     }
 
     /// `method` must be one of [`LOSSLESS_EVENTS`]. Only one subscriber per method; a new

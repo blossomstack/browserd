@@ -42,6 +42,172 @@ pub struct SecretMetadata {
     pub profile: Option<String>,
 }
 
+/// Public, non-sensitive passkey metadata safe to expose to LLMs, `/ui`, and admin APIs.
+/// NEVER includes `private_key_pkcs8`, `credential_id`, or `user_handle`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasskeyMetadata {
+    pub id: String,
+    pub rp_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub sign_count: u32,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// Internal credential material for CDP `WebAuthn.addCredential`.
+/// Private key bytes are zeroized on drop and redacted in `Debug`.
+pub struct PasskeyCredentialMaterial {
+    pub id: String,
+    pub rp_id: String,
+    pub credential_id_b64: String,
+    pub credential_id_key: String,
+    pub private_key_pkcs8_b64: Zeroizing<String>,
+    pub user_handle_b64: Option<String>,
+    pub sign_count: u32,
+    pub profile: Option<String>,
+}
+
+impl fmt::Debug for PasskeyCredentialMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasskeyCredentialMaterial")
+            .field("id", &self.id)
+            .field("rp_id", &self.rp_id)
+            .field("credential_id_b64", &"[REDACTED]")
+            .field("private_key_pkcs8_b64", &"[REDACTED]")
+            .field(
+                "user_handle_b64",
+                &self.user_handle_b64.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("sign_count", &self.sign_count)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
+/// Encrypted-at-rest passkey record stored inside the vault payload.
+#[derive(Clone, Serialize, Deserialize)]
+struct PasskeyEntry {
+    id: String,
+    rp_id: String,
+    /// Canonical base64url (no-pad) credential ID.
+    credential_id: String,
+    /// Standard base64 PKCS#8 DER private key bytes (zeroized on drop, never exposed).
+    private_key_pkcs8: String,
+    /// Optional base64url (no-pad) user handle bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(default)]
+    sign_count: u32,
+    created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_used_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+}
+
+impl Drop for PasskeyEntry {
+    fn drop(&mut self) {
+        self.private_key_pkcs8.zeroize();
+    }
+}
+
+impl fmt::Debug for PasskeyEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasskeyEntry")
+            .field("id", &self.id)
+            .field("rp_id", &self.rp_id)
+            .field("credential_id", &"[REDACTED]")
+            .field("private_key_pkcs8", &"[REDACTED]")
+            .field(
+                "user_handle",
+                &self.user_handle.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("user_name", &self.user_name)
+            .field("label", &self.label)
+            .field("sign_count", &self.sign_count)
+            .field("created_at", &self.created_at)
+            .field("last_used_at", &self.last_used_at)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
+impl PasskeyEntry {
+    fn metadata(&self) -> PasskeyMetadata {
+        PasskeyMetadata {
+            id: self.id.clone(),
+            rp_id: self.rp_id.clone(),
+            user_name: self.user_name.clone(),
+            label: self.label.clone(),
+            sign_count: self.sign_count,
+            created_at: self.created_at,
+            last_used_at: self.last_used_at,
+            profile: self.profile.clone(),
+        }
+    }
+
+    fn to_material(&self) -> Result<PasskeyCredentialMaterial> {
+        let cred_bytes = decode_b64_any(&self.credential_id, "credential_id")?;
+        let user_handle_b64 = match self.user_handle.as_deref() {
+            Some(uh) if !uh.is_empty() => {
+                let bytes = decode_b64_any(uh, "user_handle")?;
+                Some(B64_STD.encode(bytes))
+            }
+            _ => None,
+        };
+        Ok(PasskeyCredentialMaterial {
+            id: self.id.clone(),
+            rp_id: self.rp_id.clone(),
+            credential_id_b64: B64_STD.encode(&cred_bytes),
+            credential_id_key: B64_URL.encode(&cred_bytes),
+            private_key_pkcs8_b64: Zeroizing::new(self.private_key_pkcs8.clone()),
+            user_handle_b64,
+            sign_count: self.sign_count,
+            profile: self.profile.clone(),
+        })
+    }
+}
+
+/// Input parameters for adding/updating a passkey in the encrypted vault.
+pub struct NewPasskey {
+    pub rp_id: String,
+    pub credential_id: String,
+    pub private_key_pkcs8: Zeroizing<String>,
+    pub user_handle: Option<String>,
+    pub user_name: Option<String>,
+    pub label: Option<String>,
+    pub sign_count: u32,
+    pub profile: Option<String>,
+}
+
+impl fmt::Debug for NewPasskey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewPasskey")
+            .field("rp_id", &self.rp_id)
+            .field("credential_id", &"[REDACTED]")
+            .field("private_key_pkcs8", &"[REDACTED]")
+            .field(
+                "user_handle",
+                &self.user_handle.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("user_name", &self.user_name)
+            .field("label", &self.label)
+            .field("sign_count", &self.sign_count)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
 /// Wrapper for resolved secret plaintext that zeroizes on drop and never logs its value.
 pub struct SecretValue(Zeroizing<String>);
 
@@ -110,6 +276,14 @@ struct VaultEnvelope {
 #[derive(Serialize, Deserialize)]
 struct VaultPayload {
     entries: Vec<SecretEntry>,
+    #[serde(default)]
+    passkeys: Vec<PasskeyEntry>,
+}
+
+#[derive(Default)]
+struct VaultData {
+    entries: HashMap<String, SecretEntry>,
+    passkeys: HashMap<String, PasskeyEntry>,
 }
 
 struct VaultPersistence {
@@ -117,9 +291,9 @@ struct VaultPersistence {
     passphrase: Zeroizing<String>,
 }
 
-/// Origin-bound zero-leak secret and TOTP broker.
+/// Origin-bound zero-leak secret, TOTP, and passkey (WebAuthn / CTAP2) broker.
 pub struct SecretBroker {
-    entries: RwLock<HashMap<String, SecretEntry>>,
+    data: RwLock<VaultData>,
     vault: Option<VaultPersistence>,
 }
 
@@ -127,7 +301,7 @@ impl SecretBroker {
     /// Create an in-memory-only broker (no on-disk vault).
     pub fn new_in_memory() -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            data: RwLock::new(VaultData::default()),
             vault: None,
         }
     }
@@ -139,16 +313,19 @@ impl SecretBroker {
             passphrase: Zeroizing::new(passphrase),
         };
 
-        let mut map = HashMap::new();
+        let mut data = VaultData::default();
         if path.exists() {
-            let entries = load_vault_entries(&path, persistence.passphrase.as_str())?;
-            for entry in entries {
-                map.insert(entry.handle.clone(), entry);
+            let payload = load_vault_payload(&path, persistence.passphrase.as_str())?;
+            for entry in payload.entries {
+                data.entries.insert(entry.handle.clone(), entry);
+            }
+            for pk in payload.passkeys {
+                data.passkeys.insert(pk.id.clone(), pk);
             }
         }
 
         Ok(Self {
-            entries: RwLock::new(map),
+            data: RwLock::new(data),
             vault: Some(persistence),
         })
     }
@@ -242,8 +419,8 @@ impl SecretBroker {
         let meta = entry.metadata();
 
         {
-            let mut guard = self.entries.write().unwrap();
-            guard.insert(handle, entry);
+            let mut guard = self.data.write().unwrap();
+            guard.entries.insert(handle, entry);
             if !ephemeral {
                 self.persist_locked(&guard)?;
             }
@@ -255,8 +432,8 @@ impl SecretBroker {
     /// Delete a secret by handle. Returns true if it existed.
     pub fn delete_secret(&self, handle: &str) -> Result<bool> {
         let (norm, _) = normalize_handle(handle);
-        let mut guard = self.entries.write().unwrap();
-        let removed = guard.remove(norm).is_some();
+        let mut guard = self.data.write().unwrap();
+        let removed = guard.entries.remove(norm).is_some();
         if removed {
             self.persist_locked(&guard)?;
         }
@@ -266,8 +443,9 @@ impl SecretBroker {
     /// Look up non-sensitive metadata for a single handle (normalizing `$secret:` / `$totp:` prefixes).
     pub fn get_metadata(&self, handle: &str) -> Option<SecretMetadata> {
         let (norm, _) = normalize_handle(handle);
-        let guard = self.entries.read().unwrap();
+        let guard = self.data.read().unwrap();
         guard
+            .entries
             .get(norm)
             .filter(|e| !e.is_expired())
             .map(SecretEntry::metadata)
@@ -275,14 +453,204 @@ impl SecretBroker {
 
     /// List non-sensitive metadata for all non-expired secrets.
     pub fn list_metadata(&self) -> Vec<SecretMetadata> {
-        let guard = self.entries.read().unwrap();
+        let guard = self.data.read().unwrap();
         let mut items: Vec<SecretMetadata> = guard
+            .entries
             .values()
             .filter(|e| !e.is_expired())
             .map(SecretEntry::metadata)
             .collect();
         items.sort_by(|a, b| a.handle.cmp(&b.handle));
         items
+    }
+
+    /// Store or update a passkey in the encrypted vault.
+    /// If a passkey with the same `(rp_id, credential_id)` already exists, it is updated
+    /// in place (preserving the higher `sign_count`).
+    pub fn put_passkey(&self, input: NewPasskey) -> Result<PasskeyMetadata> {
+        let rp_id = normalize_rp_id(&input.rp_id)?;
+        let cred_bytes = decode_b64_any(&input.credential_id, "credential_id")?;
+        if cred_bytes.is_empty() {
+            return Err(BrowserError::SecurityViolation(
+                "passkey credential_id must not be empty".to_string(),
+            ));
+        }
+        let cred_id_url = B64_URL.encode(&cred_bytes);
+
+        let pk_bytes = Zeroizing::new(decode_b64_any(
+            input.private_key_pkcs8.as_str(),
+            "private_key_pkcs8",
+        )?);
+        if pk_bytes.is_empty() {
+            return Err(BrowserError::SecurityViolation(
+                "passkey private_key_pkcs8 must not be empty".to_string(),
+            ));
+        }
+        let pk_std = B64_STD.encode(pk_bytes.as_slice());
+
+        let user_handle = match input.user_handle.as_deref() {
+            Some(uh) if !uh.trim().is_empty() => {
+                let bytes = decode_b64_any(uh, "user_handle")?;
+                Some(B64_URL.encode(&bytes))
+            }
+            _ => None,
+        };
+
+        let user_name = input
+            .user_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let label = input
+            .label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clean_profile = input
+            .profile
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+
+        let now = Utc::now();
+        let mut guard = self.data.write().unwrap();
+
+        let existing_id = guard
+            .passkeys
+            .values()
+            .find(|p| p.rp_id == rp_id && p.credential_id == cred_id_url)
+            .map(|p| p.id.clone());
+
+        let meta = if let Some(id) = existing_id {
+            let entry = guard.passkeys.get_mut(&id).unwrap();
+            entry.private_key_pkcs8.zeroize();
+            entry.private_key_pkcs8 = pk_std;
+            if user_handle.is_some() {
+                entry.user_handle = user_handle;
+            }
+            if user_name.is_some() {
+                entry.user_name = user_name;
+            }
+            if label.is_some() {
+                entry.label = label;
+            }
+            if clean_profile.is_some() {
+                entry.profile = clean_profile;
+            }
+            if input.sign_count > entry.sign_count {
+                entry.sign_count = input.sign_count;
+                entry.last_used_at = Some(now);
+            }
+            entry.metadata()
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            let entry = PasskeyEntry {
+                id: id.clone(),
+                rp_id,
+                credential_id: cred_id_url,
+                private_key_pkcs8: pk_std,
+                user_handle,
+                user_name,
+                label,
+                sign_count: input.sign_count,
+                created_at: now,
+                last_used_at: None,
+                profile: clean_profile,
+            };
+            let m = entry.metadata();
+            guard.passkeys.insert(id, entry);
+            m
+        };
+
+        self.persist_locked(&guard)?;
+        Ok(meta)
+    }
+
+    /// List non-sensitive metadata for all stored passkeys.
+    pub fn list_passkeys(&self) -> Vec<PasskeyMetadata> {
+        let guard = self.data.read().unwrap();
+        let mut items: Vec<PasskeyMetadata> = guard
+            .passkeys
+            .values()
+            .map(PasskeyEntry::metadata)
+            .collect();
+        items.sort_by(|a, b| {
+            a.rp_id
+                .cmp(&b.rp_id)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
+        items
+    }
+
+    /// Look up non-sensitive metadata for a single passkey by ID.
+    pub fn get_passkey_metadata(&self, id: &str) -> Option<PasskeyMetadata> {
+        let guard = self.data.read().unwrap();
+        guard.passkeys.get(id).map(PasskeyEntry::metadata)
+    }
+
+    /// Delete a passkey by ID. Returns true if it existed.
+    pub fn delete_passkey(&self, id: &str) -> Result<bool> {
+        let mut guard = self.data.write().unwrap();
+        let removed = guard.passkeys.remove(id).is_some();
+        if removed {
+            self.persist_locked(&guard)?;
+        }
+        Ok(removed)
+    }
+
+    /// Return credential material ONLY for passkeys whose `rp_id` strictly matches `host`.
+    pub fn passkeys_for_host(&self, host: &str) -> Vec<PasskeyCredentialMaterial> {
+        let guard = self.data.read().unwrap();
+        let mut out = Vec::new();
+        for entry in guard.passkeys.values() {
+            if rp_id_matches_host(&entry.rp_id, host) {
+                if let Ok(mat) = entry.to_material() {
+                    out.push(mat);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.rp_id.cmp(&b.rp_id).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+
+    /// Persist an updated assertion `sign_count` for `(rp_id, credential_id)`.
+    /// Updates `last_used_at` and writes atomically to disk when `sign_count` advances
+    /// (or matches on first assertion). Returns `true` if a matching passkey was updated.
+    pub fn record_passkey_assertion(
+        &self,
+        rp_id: &str,
+        credential_id_raw: &str,
+        new_sign_count: u32,
+    ) -> Result<bool> {
+        let norm_rp = normalize_rp_id(rp_id)?;
+        let cred_bytes = decode_b64_any(credential_id_raw, "credential_id")?;
+        let cred_id_url = B64_URL.encode(&cred_bytes);
+
+        let mut guard = self.data.write().unwrap();
+        let matched_id = guard
+            .passkeys
+            .values()
+            .find(|p| p.rp_id == norm_rp && p.credential_id == cred_id_url)
+            .map(|p| p.id.clone());
+
+        let Some(id) = matched_id else {
+            return Ok(false);
+        };
+
+        let entry = guard.passkeys.get_mut(&id).unwrap();
+        if new_sign_count < entry.sign_count {
+            return Ok(false);
+        }
+        let changed = new_sign_count > entry.sign_count || entry.last_used_at.is_none();
+        entry.sign_count = new_sign_count;
+        entry.last_used_at = Some(Utc::now());
+        if changed {
+            self.persist_locked(&guard)?;
+        }
+        Ok(changed)
+    }
+
+    /// Persist a passkey discovered from CDP (`WebAuthn.credentialAdded` / `WebAuthn.getCredentials`).
+    /// Never overwrites an existing passkey with a lower `sign_count`.
+    pub fn upsert_discovered_passkey(&self, input: NewPasskey) -> Result<PasskeyMetadata> {
+        self.put_passkey(input)
     }
 
     /// 3-Guard Origin-Bound Injection Check:
@@ -302,10 +670,11 @@ impl SecretBroker {
             None => None,
         };
 
-        let guard = self.entries.read().unwrap();
+        let guard = self.data.read().unwrap();
 
         // Guard 1: Exists & not expired
         let entry = guard
+            .entries
             .get(norm_handle)
             .ok_or_else(|| BrowserError::SecretNotFound(norm_handle.to_string()))?;
 
@@ -349,16 +718,17 @@ impl SecretBroker {
         }
     }
 
-    /// Build a `SecretScrubber` snapshot of all currently active secrets (including live TOTP codes).
+    /// Build a `SecretScrubber` snapshot of all currently active secrets (including live TOTP codes
+    /// and stored passkey private keys).
     pub fn scrubber(&self) -> SecretScrubber {
-        let guard = self.entries.read().unwrap();
+        let guard = self.data.read().unwrap();
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
 
         let mut needles: Vec<String> = Vec::new();
-        for entry in guard.values() {
+        for entry in guard.entries.values() {
             if entry.is_expired() {
                 continue;
             }
@@ -371,6 +741,14 @@ impl SecretBroker {
                     if let Ok(code) = generate_totp_at(&entry.value, ts) {
                         push_scrub_variants(&mut needles, &code);
                     }
+                }
+            }
+        }
+        for pk in guard.passkeys.values() {
+            if pk.private_key_pkcs8.len() >= 8 {
+                needles.push(pk.private_key_pkcs8.clone());
+                if let Ok(raw) = decode_b64_any(&pk.private_key_pkcs8, "private_key_pkcs8") {
+                    needles.push(B64_URL.encode(&raw));
                 }
             }
         }
@@ -390,16 +768,25 @@ impl SecretBroker {
         self.scrubber().scrub_json(value);
     }
 
-    fn persist_locked(&self, entries: &HashMap<String, SecretEntry>) -> Result<()> {
+    fn persist_locked(&self, data: &VaultData) -> Result<()> {
         let Some(ref vault) = self.vault else {
             return Ok(());
         };
-        let persistent: Vec<SecretEntry> = entries
+        let persistent_entries: Vec<SecretEntry> = data
+            .entries
             .values()
             .filter(|e| !e.ephemeral && !e.is_expired())
             .cloned()
             .collect();
-        save_vault_entries(&vault.path, vault.passphrase.as_str(), &persistent)
+        let persistent_passkeys: Vec<PasskeyEntry> = data.passkeys.values().cloned().collect();
+        save_vault_payload(
+            &vault.path,
+            vault.passphrase.as_str(),
+            &VaultPayload {
+                entries: persistent_entries,
+                passkeys: persistent_passkeys,
+            },
+        )
     }
 }
 
@@ -491,6 +878,82 @@ pub fn canonical_origin(url: &Url) -> Result<String> {
         (_, Some(p)) => Ok(format!("{scheme}://{host}:{p}")),
         (_, None) => Ok(format!("{scheme}://{host}")),
     }
+}
+
+/// Decode either standard base64 (padded or unpadded) or base64url (padded or unpadded).
+pub fn decode_b64_any(raw: &str, field_name: &str) -> Result<Vec<u8>> {
+    let trimmed = raw.trim().trim_end_matches('=');
+    if trimmed.is_empty() {
+        return Err(BrowserError::InvalidArgument(format!(
+            "{field_name} must not be empty"
+        )));
+    }
+    B64_URL
+        .decode(trimmed.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed.as_bytes()))
+        .map_err(|e| BrowserError::InvalidArgument(format!("invalid base64 for {field_name}: {e}")))
+}
+
+/// Strictly normalize and validate a WebAuthn Relying Party ID (`rp_id`).
+/// Rejects schemes, paths, ports, wildcards, IP literals, control chars, and invalid DNS labels.
+pub fn normalize_rp_id(raw: &str) -> Result<String> {
+    let s = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if s.is_empty() || s.len() > 253 {
+        return Err(BrowserError::SecurityViolation(format!(
+            "invalid rp_id '{raw}': must be a valid domain between 1 and 253 chars"
+        )));
+    }
+    if s.contains("://")
+        || s.contains('/')
+        || s.contains('?')
+        || s.contains('#')
+        || s.contains(':')
+        || s.contains('@')
+        || s.contains('\\')
+        || s.contains('*')
+        || s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(BrowserError::SecurityViolation(format!(
+            "invalid rp_id '{raw}': must be a bare lowercase domain without scheme, port, path, or wildcard"
+        )));
+    }
+    if s.parse::<std::net::IpAddr>().is_ok() {
+        return Err(BrowserError::SecurityViolation(format!(
+            "invalid rp_id '{raw}': IP addresses are not allowed as WebAuthn RP IDs"
+        )));
+    }
+    for label in s.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(BrowserError::SecurityViolation(format!(
+                "invalid rp_id '{raw}': invalid DNS label"
+            )));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(BrowserError::SecurityViolation(format!(
+                "invalid rp_id '{raw}': DNS label cannot start or end with '-'"
+            )));
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(BrowserError::SecurityViolation(format!(
+                "invalid rp_id '{raw}': DNS label contains invalid character"
+            )));
+        }
+    }
+    Ok(s)
+}
+
+/// WebAuthn RP ID domain-suffix match: `host` must equal `rp_id` or be a strict subdomain of it.
+/// Prevents suffix spoofing (e.g. `evil-github.com` does NOT match `github.com`).
+pub fn rp_id_matches_host(rp_id: &str, host: &str) -> bool {
+    let rp = rp_id.trim().trim_end_matches('.').to_ascii_lowercase();
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if rp.is_empty() || h.is_empty() {
+        return false;
+    }
+    h == rp || h.ends_with(&format!(".{rp}"))
 }
 
 pub fn canonical_origin_str(raw: &str) -> Result<String> {
@@ -625,12 +1088,9 @@ pub fn decrypt_bytes(encoded: &[u8], passphrase: &str) -> Result<Zeroizing<Vec<u
     Ok(Zeroizing::new(plaintext))
 }
 
-fn save_vault_entries(path: &Path, passphrase: &str, entries: &[SecretEntry]) -> Result<()> {
-    let payload = VaultPayload {
-        entries: entries.to_vec(),
-    };
+fn save_vault_payload(path: &Path, passphrase: &str, payload: &VaultPayload) -> Result<()> {
     let plaintext = Zeroizing::new(
-        serde_json::to_vec(&payload)
+        serde_json::to_vec(payload)
             .map_err(|e| BrowserError::Vault(format!("serialize vault failed: {e}")))?,
     );
     let encoded = encrypt_bytes(plaintext.as_slice(), passphrase)?;
@@ -643,8 +1103,15 @@ fn save_vault_entries(path: &Path, passphrase: &str, entries: &[SecretEntry]) ->
     }
 
     let tmp_path = path.with_extension("tmp");
-    std::fs::write(&tmp_path, encoded)
-        .map_err(|e| BrowserError::Vault(format!("write vault temp file failed: {e}")))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| BrowserError::Vault(format!("write vault temp file failed: {e}")))?;
+        f.write_all(&encoded)
+            .map_err(|e| BrowserError::Vault(format!("write vault temp file failed: {e}")))?;
+        f.sync_all()
+            .map_err(|e| BrowserError::Vault(format!("fsync vault temp file failed: {e}")))?;
+    }
 
     #[cfg(unix)]
     {
@@ -658,13 +1125,13 @@ fn save_vault_entries(path: &Path, passphrase: &str, entries: &[SecretEntry]) ->
     Ok(())
 }
 
-fn load_vault_entries(path: &Path, passphrase: &str) -> Result<Vec<SecretEntry>> {
+fn load_vault_payload(path: &Path, passphrase: &str) -> Result<VaultPayload> {
     let raw = std::fs::read(path)
         .map_err(|e| BrowserError::Vault(format!("read vault file failed: {e}")))?;
     let plaintext = decrypt_bytes(&raw, passphrase)?;
     let payload: VaultPayload = serde_json::from_slice(&plaintext)
         .map_err(|e| BrowserError::Vault(format!("corrupted vault payload: {e}")))?;
-    Ok(payload.entries)
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -737,5 +1204,162 @@ mod tests {
         assert!(!scrubbed.contains(url_enc.as_ref()));
         assert!(!scrubbed.contains(&b64));
         assert_eq!(scrubbed, "raw=[REDACTED] url=[REDACTED] b64=[REDACTED]");
+    }
+
+    #[test]
+    fn rp_id_validation_and_host_matching() {
+        for good in [
+            "apple.com",
+            "GITHUB.COM",
+            "bsky.app",
+            "sub.example.com",
+            "example.com.",
+            "localhost",
+            "app.localhost",
+            "fixture",
+        ] {
+            assert!(
+                normalize_rp_id(good).is_ok(),
+                "expected valid rp_id: {good}"
+            );
+        }
+        assert_eq!(normalize_rp_id("GITHUB.COM.").unwrap(), "github.com");
+
+        for bad in [
+            "",
+            "https://github.com",
+            "github.com:443",
+            "github.com/login",
+            "*.github.com",
+            "user@github.com",
+            "127.0.0.1",
+            "::1",
+            "-bad.com",
+            "bad-.com",
+            "bad..com",
+            "bad domain.com",
+            "bad\\host.com",
+        ] {
+            assert!(
+                normalize_rp_id(bad).is_err(),
+                "expected invalid rp_id: {bad}"
+            );
+        }
+
+        assert!(rp_id_matches_host("github.com", "github.com"));
+        assert!(rp_id_matches_host("github.com", "gist.github.com"));
+        assert!(rp_id_matches_host("github.com", "GIST.GITHUB.COM."));
+        assert!(!rp_id_matches_host("github.com", "evil-github.com"));
+        assert!(!rp_id_matches_host("github.com", "github.com.evil.com"));
+        assert!(!rp_id_matches_host("app.localhost", "other.localhost"));
+    }
+
+    #[test]
+    fn vault_backward_compat_without_passkeys_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("legacy.vault.json");
+        let legacy_json = serde_json::json!({
+            "entries": [{
+                "handle": "legacy_pw",
+                "kind": "password",
+                "value": "old-secret-value",
+                "allowed_origins": ["https://legacy.example"],
+                "expires_at": null
+            }]
+        });
+        let encoded = encrypt_bytes(
+            serde_json::to_vec(&legacy_json).unwrap().as_slice(),
+            "vault-pass",
+        )
+        .unwrap();
+        std::fs::write(&vault_path, encoded).unwrap();
+
+        let broker = SecretBroker::open_vault(vault_path, "vault-pass".into()).unwrap();
+        let val = broker
+            .resolve_for_fill("legacy_pw", "https://legacy.example", None)
+            .unwrap();
+        assert_eq!(val.expose(), "old-secret-value");
+        assert!(broker.list_passkeys().is_empty());
+    }
+
+    #[test]
+    fn passkey_vault_roundtrip_sign_count_and_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("secrets.vault.json");
+        let cred_b64 = B64_URL.encode(b"cred-id-bytes-123456");
+        let pk_b64 = B64_STD.encode(b"super-secret-pkcs8-private-key-material");
+        let uh_b64 = B64_URL.encode(b"user-handle-bytes");
+
+        let created_id = {
+            let broker = SecretBroker::open_vault(vault_path.clone(), "pw123".into()).unwrap();
+            broker
+                .put_secret(
+                    "pw".into(),
+                    SecretKind::Password,
+                    "regular-pw".into(),
+                    vec!["https://github.com".into()],
+                    None,
+                    false,
+                )
+                .unwrap();
+            let meta = broker
+                .put_passkey(NewPasskey {
+                    rp_id: "GitHub.com".into(),
+                    credential_id: cred_b64.clone(),
+                    private_key_pkcs8: Zeroizing::new(pk_b64.clone()),
+                    user_handle: Some(uh_b64.clone()),
+                    user_name: Some("alice".into()),
+                    label: Some("Alice GH".into()),
+                    sign_count: 1,
+                    profile: None,
+                })
+                .unwrap();
+            assert_eq!(meta.rp_id, "github.com");
+            assert_eq!(meta.sign_count, 1);
+
+            // Scrubber must redact the private key.
+            let scrubbed = broker.scrub_str(&format!("oops {pk_b64}"));
+            assert!(!scrubbed.contains(&pk_b64));
+            assert!(scrubbed.contains("[REDACTED]"));
+
+            // Debug on PasskeyCredentialMaterial must redact private key & credential id.
+            let mats = broker.passkeys_for_host("gist.github.com");
+            assert_eq!(mats.len(), 1);
+            let dbg = format!("{:?}", mats[0]);
+            assert!(!dbg.contains(&pk_b64));
+            assert!(!dbg.contains(&B64_STD.encode(b"cred-id-bytes-123456")));
+            assert!(dbg.contains("[REDACTED]"));
+
+            // Suffix spoof must NOT return credential material.
+            assert!(broker.passkeys_for_host("evil-github.com").is_empty());
+
+            // Advance sign_count monotonically; lower values are ignored.
+            assert!(broker
+                .record_passkey_assertion("github.com", &cred_b64, 5)
+                .unwrap());
+            assert!(!broker
+                .record_passkey_assertion("github.com", &cred_b64, 3)
+                .unwrap());
+            meta.id
+        };
+
+        // Reopen vault: both password and passkey with sign_count=5 must survive.
+        let reopened = SecretBroker::open_vault(vault_path, "pw123".into()).unwrap();
+        assert_eq!(
+            reopened
+                .resolve_for_fill("pw", "https://github.com", None)
+                .unwrap()
+                .expose(),
+            "regular-pw"
+        );
+        let list = reopened.list_passkeys();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, created_id);
+        assert_eq!(list[0].sign_count, 5);
+        assert!(list[0].last_used_at.is_some());
+
+        // Delete persists cleanly.
+        assert!(reopened.delete_passkey(&created_id).unwrap());
+        assert!(reopened.list_passkeys().is_empty());
     }
 }

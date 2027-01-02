@@ -247,6 +247,61 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       </tbody>
     </table>
   </section>
+
+  <section class="card" id="passkeys">
+    <h2>Passkeys (WebAuthn / CTAP2 — Encrypted Vault, Metadata Only)</h2>
+    <p style="margin:0 0 12px 0;font-size:0.84rem;color:var(--muted)">
+      Passkeys registered during Chromium human takeover are automatically persisted encrypted in <span class="mono">secrets.vault.json</span> and injected strictly for their matching <span class="mono">rp_id</span>. Private keys are never returned or displayed.
+    </p>
+    <table style="margin-bottom:14px">
+      <thead>
+        <tr>
+          <th>RP ID</th>
+          <th>User / Label</th>
+          <th>Sign Count</th>
+          <th>Last Used</th>
+          <th>Profile</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="passkeysBody">
+        <tr><td colspan="6" style="color:var(--muted)">Unlock to view passkeys.</td></tr>
+      </tbody>
+    </table>
+    <form id="passkeyForm">
+      <div class="row" style="margin-bottom:10px">
+        <div>
+          <label for="pkRpId">RP ID (domain)</label>
+          <input id="pkRpId" required placeholder="github.com" />
+        </div>
+        <div>
+          <label for="pkLabel">Label / User Name (optional)</label>
+          <input id="pkLabel" placeholder="alice@example.com" />
+        </div>
+        <div>
+          <label for="pkSignCount">Initial Sign Count</label>
+          <input id="pkSignCount" type="number" min="0" value="0" />
+        </div>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <div>
+          <label for="pkCredId">Credential ID (base64 / base64url)</label>
+          <input id="pkCredId" class="mono" required autocomplete="off" placeholder="base64url credential id" />
+        </div>
+        <div>
+          <label for="pkUserHandle">User Handle (optional base64 / base64url)</label>
+          <input id="pkUserHandle" class="mono" autocomplete="off" placeholder="optional" />
+        </div>
+      </div>
+      <div style="margin-bottom:10px">
+        <label for="pkPrivKey">PKCS#8 Private Key (base64 DER — zeroized, never shown again)</label>
+        <input id="pkPrivKey" type="password" class="mono" required autocomplete="off" placeholder="MIGHAgEAMBMGByqGSM49..." />
+      </div>
+      <div style="display:flex;justify-content:flex-end">
+        <button type="submit">Import Passkey</button>
+      </div>
+    </form>
+  </section>
 </div>
 
 <script>
@@ -338,8 +393,89 @@ async function refreshAll() {
   } catch (e) {
     flash("Failed to load secrets list.", true);
   }
+  await refreshPasskeys();
   await refreshHandoffs();
 }
+
+async function refreshPasskeys() {
+  const tbody = $("passkeysBody");
+  const tok = getToken();
+  if (!tok) {
+    tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">Unlock to view passkeys.</td></tr>';
+    return;
+  }
+  try {
+    const resp = await fetch("/admin/passkeys", { headers: { Authorization: "Bearer " + tok } });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const list = data.passkeys || [];
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No passkeys stored.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = "";
+    for (const p of list) {
+      const tr = document.createElement("tr");
+      const lastUsed = p.last_used_at ? new Date(p.last_used_at).toLocaleString() : "never";
+      const display = [p.user_name, p.label].filter(Boolean).join(" • ") || "—";
+      tr.innerHTML = `
+        <td class="mono"></td>
+        <td></td>
+        <td class="mono"></td>
+        <td></td>
+        <td class="mono"></td>
+        <td><button type="button" class="danger">Delete</button></td>
+      `;
+      tr.children[0].textContent = p.rp_id;
+      tr.children[1].textContent = display;
+      tr.children[2].textContent = String(p.sign_count ?? 0);
+      tr.children[3].textContent = lastUsed;
+      tr.children[4].textContent = p.profile || "*";
+      tr.children[5].firstChild.addEventListener("click", () => deletePasskey(p.id, p.rp_id));
+      tbody.appendChild(tr);
+    }
+  } catch (_) {}
+}
+
+async function deletePasskey(id, rpId) {
+  const tok = getToken();
+  if (!tok) { flash("Unlock with admin token first.", true); return; }
+  const resp = await fetch("/admin/passkeys/" + encodeURIComponent(id), {
+    method: "DELETE",
+    headers: { Authorization: "Bearer " + tok }
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) { flash(data.error || "Delete passkey failed", true); return; }
+  flash("Deleted passkey for '" + rpId + "'.", false);
+  refreshPasskeys();
+}
+
+$("passkeyForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const tok = getToken();
+  if (!tok) { flash("Unlock with admin token first.", true); return; }
+  const payload = {
+    action: "put",
+    rp_id: $("pkRpId").value.trim(),
+    credential_id: $("pkCredId").value.trim(),
+    private_key_pkcs8: $("pkPrivKey").value.trim(),
+    user_handle: $("pkUserHandle").value.trim() || null,
+    label: $("pkLabel").value.trim() || null,
+    sign_count: parseInt($("pkSignCount").value || "0", 10) || 0,
+  };
+  const resp = await fetch("/admin/passkeys", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + tok },
+    body: JSON.stringify(payload)
+  });
+  const data = await resp.json().catch(() => ({}));
+  $("pkPrivKey").value = "";
+  if (!resp.ok) { flash(data.error || "Failed to import passkey", true); return; }
+  $("pkCredId").value = "";
+  $("pkUserHandle").value = "";
+  flash("Stored passkey for '" + (data.passkey?.rp_id || payload.rp_id) + "'.", false);
+  refreshPasskeys();
+});
 
 async function refreshHandoffs() {
   const container = $("handoffsList");

@@ -32,7 +32,7 @@ use crate::error::{BrowserError, Result};
 use crate::grant::{
     GrantValidator, IntrospectOutcome, SessionGrant, MAX_CONSECUTIVE_RECHECK_FAILURES,
 };
-use crate::secrets::{canonical_origin_str, SecretBroker, SecretKind};
+use crate::secrets::{canonical_origin_str, NewPasskey, PasskeyMetadata, SecretBroker, SecretKind};
 use crate::session_jar::{list_profiles, parse_cookies_input, SessionJar};
 use crate::takeover::{
     extract_claim_cookie, takeover_page_html, TakeoverHandle, TakeoverLookupError, TakeoverManager,
@@ -209,11 +209,12 @@ impl AppState {
         };
 
         let id = Uuid::new_v4().to_string();
-        let backend: Box<dyn BrowserBackend> = Box::new(HybridBackend::with_policy(
+        let backend: Box<dyn BrowserBackend> = Box::new(HybridBackend::with_policy_and_secrets(
             Arc::clone(&self.config),
             Arc::clone(&self.lp_manager),
             Arc::clone(&self.chromium_launcher),
             jar,
+            Arc::clone(&self.secrets),
             persistence,
             engine,
             engine_policy,
@@ -247,6 +248,7 @@ impl AppState {
         let policy = SessionEnginePolicy {
             client_name: client.name.clone(),
             profile: profile.map(str::to_string),
+            allowed_profiles: client.allowed_profiles.clone(),
             mode: self.mcp_auth.mode(),
             allow_http,
             allow_lightpanda,
@@ -774,6 +776,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/secrets", get(list_secrets_handler))
         .route("/admin/secrets", post(admin_secrets_handler))
+        .route(
+            "/admin/passkeys",
+            get(admin_list_passkeys_handler).post(admin_passkeys_handler),
+        )
+        .route("/admin/passkeys/{id}", delete(admin_delete_passkey_handler))
         .route("/admin/cookies", post(admin_cookies_handler))
         .route(
             "/admin/sessions/{id}/takeover",
@@ -1981,6 +1988,115 @@ async fn admin_secrets_handler(
     }
 }
 
+/// Passkey metadata visible to `client`: filtered by `allowed_profiles` in enforce mode.
+fn visible_passkeys(state: &AppState, client: &McpClientIdentity) -> Vec<PasskeyMetadata> {
+    let all = state.secrets.list_passkeys();
+    match state.mcp_auth.mode() {
+        McpAuthMode::Enforce => all
+            .into_iter()
+            .filter(|m| {
+                if client.allows_all() {
+                    return true;
+                }
+                m.profile
+                    .as_deref()
+                    .map(|p| client.allows_profile(p))
+                    .unwrap_or(false)
+            })
+            .collect(),
+        McpAuthMode::Log | McpAuthMode::Off => all,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+enum AdminPasskeyReq {
+    Put {
+        rp_id: String,
+        credential_id: String,
+        private_key_pkcs8: String,
+        #[serde(default)]
+        user_handle: Option<String>,
+        #[serde(default)]
+        user_name: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        sign_count: u32,
+        #[serde(default)]
+        profile: Option<String>,
+    },
+    Delete {
+        id: String,
+    },
+}
+
+async fn admin_list_passkeys_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+    let passkeys = state.secrets.list_passkeys();
+    scrubbed_json(&state, StatusCode::OK, &json!({ "passkeys": passkeys }))
+}
+
+async fn admin_passkeys_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminPasskeyReq>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+    match req {
+        AdminPasskeyReq::Put {
+            rp_id,
+            credential_id,
+            private_key_pkcs8,
+            user_handle,
+            user_name,
+            label,
+            sign_count,
+            profile,
+        } => {
+            let input = NewPasskey {
+                rp_id,
+                credential_id,
+                private_key_pkcs8: zeroize::Zeroizing::new(private_key_pkcs8),
+                user_handle,
+                user_name,
+                label,
+                sign_count,
+                profile,
+            };
+            match state.secrets.put_passkey(input) {
+                Ok(meta) => scrubbed_json(&state, StatusCode::OK, &json!({ "passkey": meta })),
+                Err(e) => scrubbed_error(&state, e),
+            }
+        }
+        AdminPasskeyReq::Delete { id } => match state.secrets.delete_passkey(&id) {
+            Ok(deleted) => scrubbed_json(&state, StatusCode::OK, &json!({ "deleted": deleted })),
+            Err(e) => scrubbed_error(&state, e),
+        },
+    }
+}
+
+async fn admin_delete_passkey_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+    match state.secrets.delete_passkey(&id) {
+        Ok(deleted) => scrubbed_json(&state, StatusCode::OK, &json!({ "deleted": deleted })),
+        Err(e) => scrubbed_error(&state, e),
+    }
+}
+
 #[derive(Deserialize)]
 struct AdminCookiesReq {
     origin: String,
@@ -2550,6 +2666,7 @@ async fn handle_mcp_tool_call(
             | "screenshot"
             | "click_at"
             | "secret_list"
+            | "list_passkeys"
             | "request_cookie_handoff"
             | "handoff_status"
             | "request_human_takeover"
@@ -2763,6 +2880,10 @@ async fn dispatch_mcp_tool(
         "secret_list" => {
             let list = visible_secrets(state, client);
             Ok(json!({ "secrets": list }))
+        }
+        "list_passkeys" => {
+            let list = visible_passkeys(state, client);
+            Ok(json!({ "passkeys": list }))
         }
         "request_cookie_handoff" => {
             let sid = req_str(args, "session_id")?;
@@ -3013,6 +3134,11 @@ fn mcp_tool_definitions() -> Value {
         {
             "name": "secret_list",
             "description": "List available secret handles, kinds, allowed_origins, and expiries (never returns plaintext values).",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "list_passkeys",
+            "description": "List configured WebAuthn passkey metadata (id, rp_id, user_name, label, sign_count, created_at, last_used_at, profile). Never returns private keys or raw credential IDs.",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
         },
         {
