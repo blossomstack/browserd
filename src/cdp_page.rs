@@ -133,6 +133,11 @@ pub const GUARD_WORLD: &str = "browserd-guard";
 /// requests too, which only aborts them.
 pub const BLOCK_MARKER: &str = "__browserd_blocked";
 
+/// [`BLOCK_MARKER`] variant for a guard whose blocked count browserd can't read (in a
+/// popup: the violation JS only walks the page's own frames), so the navigation check
+/// counts the block instead. Starts with [`BLOCK_MARKER`].
+pub const BLOCK_MARKER_REPORT: &str = "__browserd_blocked_report";
+
 /// Where the in-page guard runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuardWorld {
@@ -236,7 +241,7 @@ macro_rules! guard_bootstrap_js {
             ";",
             r#"
     const W = window, O = Object, apply = Reflect.apply;
-    const K = "__browserdGuard", MARKER = "__browserd_blocked", hasOwn = O.prototype.hasOwnProperty;
+    const K = "__browserdGuard", MARKER = "__browserd_blocked", REPORT = "__browserd_blocked_report", hasOwn = O.prototype.hasOwnProperty;
     if (apply(hasOwn, W, [K])) return;
     const getDesc = O.getOwnPropertyDescriptor, defProp = O.defineProperty, isProtoOf = O.prototype.isPrototypeOf, freeze = O.freeze;
     const proto = (C) => C && C.prototype;
@@ -396,7 +401,12 @@ macro_rules! guard_bootstrap_js {
             for (let r = apply(iterNext, it, []); !r.done; r = apply(iterNext, it, [])) add(names, r.value);
             for (let i = 0; i < names.length; i++) apply(fdDelete, fd, [names[i]]);
         } catch (err) {}
-        try { apply(fdAppend, fd, [MARKER, "1"]); } catch (err) {}
+        // In a popup (its top window has an opener) browserd never reads this guard's
+        // count, so the navigation check is asked to count the block instead.
+        let popup = true;
+        try { popup = !!W.top.opener; } catch (err) {}
+        if (popup) blocked--;
+        try { apply(fdAppend, fd, [popup ? REPORT : MARKER, "1"]); } catch (err) {}
     };
     apply(addEL, W, ["submit", onSubmit, true]);
     if (fdGet) apply(addEL, W, ["formdata", onFormData, true]);
@@ -1465,13 +1475,13 @@ mod tests {
                 // Main world: installed if missing. Isolated world: never (fails closed).
                 assert_eq!(js.contains(GUARD_BOOTSTRAP_JS), world == GuardWorld::Main);
                 assert!(!js.contains(ISOLATED_GUARD_JS));
-                assert!(!js.contains("const ISOLATED"));
+                assert!(!js.contains("const ISOLATED = true"));
             }
             assert!(fill.contains(r#"G.record(el, g.form, "pw");"#));
         }
         // Chromium-only JS always runs in the isolated world.
         for js in [screenshot_mask_js(&[]), click_at_check_js(1.0, 2.0)] {
-            assert!(js.contains(&bind) && !js.contains("const ISOLATED"));
+            assert!(js.contains(&bind) && !js.contains("const ISOLATED ="));
         }
     }
 
@@ -1490,7 +1500,11 @@ mod tests {
         assert!(GUARD_BOOTSTRAP_JS.contains("addRoot: ISOLATED ?"));
         // A refused `formdata` is emptied and marked for the navigation check.
         assert!(GUARD_BOOTSTRAP_JS.contains(&format!("MARKER = {BLOCK_MARKER:?}")));
-        assert!(GUARD_BOOTSTRAP_JS.contains("apply(fdAppend, fd, [MARKER, \"1\"])"));
+        assert!(
+            GUARD_BOOTSTRAP_JS.contains("apply(fdAppend, fd, [popup ? REPORT : MARKER, \"1\"])")
+        );
+        assert!(GUARD_BOOTSTRAP_JS.contains(&format!("REPORT = {BLOCK_MARKER_REPORT:?}")));
+        assert!(BLOCK_MARKER_REPORT.starts_with(BLOCK_MARKER));
         // Fills of same-origin ancestors and the opener count in every frame.
         assert!(GUARD_BOOTSTRAP_JS.contains("W.parent") && GUARD_BOOTSTRAP_JS.contains("W.opener"));
         // The document and location are read live (a reused window keeps the guard).

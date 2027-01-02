@@ -12,7 +12,8 @@
 //! - it has a body browserd can't read (e.g. a file upload), goes to an origin no filled
 //!   secret was approved for, and some secret was filled; or
 //! - it carries [`BLOCK_MARKER`]: the in-page guard emptied a submission it refused but
-//!   could not cancel (already counted in the page, so not counted again here).
+//!   could not cancel (already counted in the page, so not counted again here, unless
+//!   it is [`BLOCK_MARKER_REPORT`] from a guard whose count browserd can't read).
 //!
 //! That covers submissions the in-page listeners can't see or can be raced on: forms in
 //! shadow roots, forms moved into a popup's `about:blank` document that page script
@@ -35,7 +36,7 @@ use serde_json::Value;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::cdp_page::BLOCK_MARKER;
+use crate::cdp_page::{BLOCK_MARKER, BLOCK_MARKER_REPORT};
 use crate::secrets::canonical_origin;
 
 /// Shortest filled value matched as a substring of a URL or body. Shorter ones (PINs,
@@ -177,6 +178,9 @@ impl NavGuard {
                 .into_owned(),
             );
         }
+        if hay.iter().any(|h| h.contains(BLOCK_MARKER_REPORT)) {
+            return Verdict::Block { counted: true };
+        }
         if hay.iter().any(|h| h.contains(BLOCK_MARKER)) {
             return Verdict::Block { counted: false };
         }
@@ -291,6 +295,15 @@ mod tests {
             Verdict::Block { counted: false }
         );
         assert_eq!(g.take_blocked(), 0);
+        // From a popup's guard, whose own count is never read: counted here.
+        assert_eq!(
+            g.check(
+                "http://fixture2:8000/steal",
+                &Body::Known(format!("{BLOCK_MARKER_REPORT}=1"))
+            ),
+            Verdict::Block { counted: true }
+        );
+        assert_eq!(g.take_blocked(), 1);
     }
 
     #[test]
