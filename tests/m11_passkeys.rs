@@ -117,6 +117,13 @@ async fn admin_passkey_endpoints_require_admin_and_never_leak_secrets() {
         .await
         .unwrap();
     assert_eq!(put_a.status(), StatusCode::OK);
+    assert_eq!(
+        put_a
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
     let body_a = json_body(put_a).await;
     let body_a_str = body_a.to_string();
     assert!(!body_a_str.contains(&pk_b64));
@@ -162,6 +169,13 @@ async fn admin_passkey_endpoints_require_admin_and_never_leak_secrets() {
         .await
         .unwrap();
     assert_eq!(list_resp.status(), StatusCode::OK);
+    assert_eq!(
+        list_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
     let list_json = json_body(list_resp).await;
     assert_eq!(list_json["passkeys"].as_array().unwrap().len(), 2);
     assert!(!list_json.to_string().contains(&pk_b64));

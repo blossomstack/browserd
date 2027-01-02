@@ -275,8 +275,18 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
           <input id="pkRpId" required placeholder="github.com" />
         </div>
         <div>
-          <label for="pkLabel">Label / User Name (optional)</label>
-          <input id="pkLabel" placeholder="alice@example.com" />
+          <label for="pkUserName">User Name (optional)</label>
+          <input id="pkUserName" placeholder="alice" />
+        </div>
+        <div>
+          <label for="pkLabel">Label (optional)</label>
+          <input id="pkLabel" placeholder="Alice GitHub" />
+        </div>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <div>
+          <label for="pkProfile">Profile (optional — required in enforce mode)</label>
+          <input id="pkProfile" class="mono" placeholder="default" />
         </div>
         <div>
           <label for="pkSignCount">Initial Sign Count</label>
@@ -460,7 +470,9 @@ $("passkeyForm").addEventListener("submit", async (e) => {
     credential_id: $("pkCredId").value.trim(),
     private_key_pkcs8: $("pkPrivKey").value.trim(),
     user_handle: $("pkUserHandle").value.trim() || null,
+    user_name: $("pkUserName").value.trim() || null,
     label: $("pkLabel").value.trim() || null,
+    profile: $("pkProfile").value.trim() || null,
     sign_count: parseInt($("pkSignCount").value || "0", 10) || 0,
   };
   const resp = await fetch("/admin/passkeys", {

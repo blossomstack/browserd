@@ -355,7 +355,25 @@ async fn takeover_lifecycle_single_use_mobile_ui_and_blocks_agent() {
     assert!(html.contains("Done — Resume Agent"));
     assert!(html.contains("scaleViewport = true"));
 
-    // Second claim is rejected with 410 Gone (no-store).
+    // Reloading with the matching claim cookie succeeds (200 OK, no Set-Cookie needed).
+    let reload_with_cookie = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&rel)
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reload_with_cookie.status(), StatusCode::OK);
+    assert!(reload_with_cookie
+        .headers()
+        .get(header::SET_COOKIE)
+        .is_none());
+
+    // Second claim without cookie is rejected with 410 Gone (no-store).
     let second_claim = app
         .clone()
         .oneshot(Request::builder().uri(&rel).body(Body::empty()).unwrap())
@@ -429,7 +447,7 @@ async fn takeover_lifecycle_single_use_mobile_ui_and_blocks_agent() {
                 .method("POST")
                 .uri(format!("{rel}done"))
                 .header(header::ORIGIN, "https://browserd.lan.tthh.ca")
-                .header(header::COOKIE, cookie_kv)
+                .header(header::COOKIE, &cookie_kv)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -438,13 +456,25 @@ async fn takeover_lifecycle_single_use_mobile_ui_and_blocks_agent() {
     assert_eq!(done_ok.status(), StatusCode::OK);
     assert_eq!(mock.lock().await.vnc_stopped, vec!["launch-test-1"]);
 
-    // Token reuse after /done returns 410 Gone.
+    // Token reuse after /done returns 410 Gone (both without and WITH the claim cookie).
     let reused = app
         .clone()
         .oneshot(Request::builder().uri(&rel).body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(reused.status(), StatusCode::GONE);
+    let reused_with_cookie = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&rel)
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reused_with_cookie.status(), StatusCode::GONE);
     assert!(state.takeover.ensure_not_active(&sid).await.is_ok());
 }
 

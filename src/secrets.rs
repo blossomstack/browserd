@@ -648,8 +648,40 @@ impl SecretBroker {
     }
 
     /// Persist a passkey discovered from CDP (`WebAuthn.credentialAdded` / `WebAuthn.getCredentials`).
-    /// Never overwrites an existing passkey with a lower `sign_count`.
+    /// When `(rp_id, credential_id)` already exists, preserves `private_key_pkcs8`, `profile`,
+    /// `user_handle`, `user_name`, and `label`, only advancing `sign_count` / `last_used_at`
+    /// and rewriting the vault when `input.sign_count > stored.sign_count`.
     pub fn upsert_discovered_passkey(&self, input: NewPasskey) -> Result<PasskeyMetadata> {
+        let rp_id = normalize_rp_id(&input.rp_id)?;
+        let cred_bytes = decode_b64_any(&input.credential_id, "credential_id")?;
+        if cred_bytes.is_empty() {
+            return Err(BrowserError::SecurityViolation(
+                "passkey credential_id must not be empty".to_string(),
+            ));
+        }
+        let cred_id_url = B64_URL.encode(&cred_bytes);
+
+        {
+            let mut guard = self.data.write().unwrap();
+            let existing_id = guard
+                .passkeys
+                .values()
+                .find(|p| p.rp_id == rp_id && p.credential_id == cred_id_url)
+                .map(|p| p.id.clone());
+
+            if let Some(id) = existing_id {
+                let entry = guard.passkeys.get_mut(&id).unwrap();
+                if input.sign_count > entry.sign_count {
+                    entry.sign_count = input.sign_count;
+                    entry.last_used_at = Some(Utc::now());
+                    let meta = entry.metadata();
+                    self.persist_locked(&guard)?;
+                    return Ok(meta);
+                }
+                return Ok(entry.metadata());
+            }
+        }
+
         self.put_passkey(input)
     }
 
@@ -1105,18 +1137,26 @@ fn save_vault_payload(path: &Path, passphrase: &str, payload: &VaultPayload) -> 
     let tmp_path = path.with_extension("tmp");
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp_path)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
             .map_err(|e| BrowserError::Vault(format!("write vault temp file failed: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| BrowserError::Vault(format!("chmod vault temp file failed: {e}")))?;
+        }
         f.write_all(&encoded)
             .map_err(|e| BrowserError::Vault(format!("write vault temp file failed: {e}")))?;
         f.sync_all()
             .map_err(|e| BrowserError::Vault(format!("fsync vault temp file failed: {e}")))?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
     }
 
     std::fs::rename(&tmp_path, path)
@@ -1361,5 +1401,93 @@ mod tests {
         // Delete persists cleanly.
         assert!(reopened.delete_passkey(&created_id).unwrap());
         assert!(reopened.list_passkeys().is_empty());
+    }
+
+    #[test]
+    fn upsert_discovered_passkey_preserves_profile_and_skips_unchanged_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("secrets.vault.json");
+        let cred_b64 = B64_URL.encode(b"cred-id-resync-test");
+        let pk_orig = B64_STD.encode(b"original-private-key-bytes");
+        let pk_other = B64_STD.encode(b"other-private-key-bytes");
+
+        let broker = SecretBroker::open_vault(vault_path.clone(), "pw123".into()).unwrap();
+        let initial = broker
+            .put_passkey(NewPasskey {
+                rp_id: "example.com".into(),
+                credential_id: cred_b64.clone(),
+                private_key_pkcs8: Zeroizing::new(pk_orig.clone()),
+                user_handle: None,
+                user_name: Some("alice".into()),
+                label: Some("Work Key".into()),
+                sign_count: 2,
+                profile: Some("work".into()),
+            })
+            .unwrap();
+        assert_eq!(initial.profile.as_deref(), Some("work"));
+        assert_eq!(initial.sign_count, 2);
+
+        let vault_bytes_before = std::fs::read(&vault_path).unwrap();
+
+        // Re-syncing with same sign_count must preserve profile & private key and NOT rewrite vault.
+        let same = broker
+            .upsert_discovered_passkey(NewPasskey {
+                rp_id: "example.com".into(),
+                credential_id: cred_b64.clone(),
+                private_key_pkcs8: Zeroizing::new(pk_other.clone()),
+                user_handle: None,
+                user_name: Some("bob".into()),
+                label: Some("Other Label".into()),
+                sign_count: 2,
+                profile: Some("personal".into()),
+            })
+            .unwrap();
+        assert_eq!(same.id, initial.id);
+        assert_eq!(same.profile.as_deref(), Some("work"));
+        assert_eq!(same.user_name.as_deref(), Some("alice"));
+        assert_eq!(same.label.as_deref(), Some("Work Key"));
+        assert_eq!(same.sign_count, 2);
+        assert_eq!(std::fs::read(&vault_path).unwrap(), vault_bytes_before);
+
+        // Lower sign_count must also be a no-op with no vault rewrite.
+        let lower = broker
+            .upsert_discovered_passkey(NewPasskey {
+                rp_id: "example.com".into(),
+                credential_id: cred_b64.clone(),
+                private_key_pkcs8: Zeroizing::new(pk_other.clone()),
+                user_handle: None,
+                user_name: None,
+                label: None,
+                sign_count: 1,
+                profile: Some("personal".into()),
+            })
+            .unwrap();
+        assert_eq!(lower.profile.as_deref(), Some("work"));
+        assert_eq!(lower.sign_count, 2);
+        assert_eq!(std::fs::read(&vault_path).unwrap(), vault_bytes_before);
+
+        // Higher sign_count advances sign_count / last_used_at and rewrites vault,
+        // while STILL preserving profile and private key.
+        let advanced = broker
+            .upsert_discovered_passkey(NewPasskey {
+                rp_id: "example.com".into(),
+                credential_id: cred_b64,
+                private_key_pkcs8: Zeroizing::new(pk_other),
+                user_handle: None,
+                user_name: None,
+                label: None,
+                sign_count: 5,
+                profile: Some("personal".into()),
+            })
+            .unwrap();
+        assert_eq!(advanced.profile.as_deref(), Some("work"));
+        assert_eq!(advanced.sign_count, 5);
+        assert!(advanced.last_used_at.is_some());
+        assert_ne!(std::fs::read(&vault_path).unwrap(), vault_bytes_before);
+
+        let mats = broker.passkeys_for_host("example.com");
+        assert_eq!(mats.len(), 1);
+        assert_eq!(mats[0].private_key_pkcs8_b64.as_str(), pk_orig);
+        assert_eq!(mats[0].profile.as_deref(), Some("work"));
     }
 }

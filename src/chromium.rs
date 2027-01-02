@@ -1084,17 +1084,33 @@ impl ChromiumBackend {
                 .collect()
         };
         for (rp, cred_key) in to_remove {
-            if let Ok(raw) = decode_b64_any(&cred_key, "credential_id") {
-                let b64_std = base64::engine::general_purpose::STANDARD.encode(raw);
-                let _ = self
-                    .cdp_call(
-                        "WebAuthn.removeCredential",
-                        json!({ "authenticatorId": auth_id, "credentialId": b64_std }),
-                    )
-                    .await;
-            }
-            if let Ok(mut va) = self.virtual_auth.lock() {
-                va.loaded.remove(&(rp, cred_key));
+            let Ok(raw) = decode_b64_any(&cred_key, "credential_id") else {
+                tracing::warn!(
+                    rp_id = %rp,
+                    "failed to decode credential id for WebAuthn.removeCredential"
+                );
+                continue;
+            };
+            let b64_std = base64::engine::general_purpose::STANDARD.encode(raw);
+            match self
+                .cdp_call(
+                    "WebAuthn.removeCredential",
+                    json!({ "authenticatorId": auth_id, "credentialId": b64_std }),
+                )
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(mut va) = self.virtual_auth.lock() {
+                        va.loaded.remove(&(rp, cred_key));
+                    }
+                }
+                Err(e) => {
+                    // Keep tracked in va.loaded so the next host change retries removal.
+                    tracing::warn!(
+                        rp_id = %rp,
+                        "WebAuthn.removeCredential failed: {e}"
+                    );
+                }
             }
         }
 

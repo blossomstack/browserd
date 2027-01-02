@@ -1489,25 +1489,17 @@ async fn takeover_page_handler(
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
-    let nonce = match state.takeover.claim_page(&token).await {
+    let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
+    let maybe_new_nonce = match state.takeover.claim_page(&token, claim.as_deref()).await {
         Ok(n) => n,
         Err(e) => return takeover_err_response(e),
     };
-
-    let secure_attr = if is_https_request(&state.config, &headers) {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "{TAKEOVER_CLAIM_COOKIE}={nonce}; Path=/takeover/{token}/; HttpOnly; SameSite=Strict{secure_attr}"
-    );
 
     const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
                        style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; \
                        img-src 'self' data: blob:; frame-ancestors 'none'";
 
-    (
+    let mut resp = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
@@ -1515,11 +1507,26 @@ async fn takeover_page_handler(
             (header::REFERRER_POLICY, "no-referrer".to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_SECURITY_POLICY, CSP.to_string()),
-            (header::SET_COOKIE, cookie),
         ],
         takeover_page_html(),
     )
-        .into_response()
+        .into_response();
+
+    if let Some(nonce) = maybe_new_nonce {
+        let secure_attr = if is_https_request(&state.config, &headers) {
+            "; Secure"
+        } else {
+            ""
+        };
+        let cookie = format!(
+            "{TAKEOVER_CLAIM_COOKIE}={nonce}; Path=/takeover/{token}/; HttpOnly; SameSite=Strict{secure_attr}"
+        );
+        if let Ok(val) = axum::http::HeaderValue::from_str(&cookie) {
+            resp.headers_mut().insert(header::SET_COOKIE, val);
+        }
+    }
+
+    resp
 }
 
 async fn takeover_novnc_asset_handler(
@@ -1577,42 +1584,43 @@ async fn takeover_ws_handler(
     };
     let headers = &parts.headers;
     let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
-    let handle = match state.takeover.claim_ws(&token, claim.as_deref()).await {
-        Ok(h) => h,
+    let lease = match state.takeover.claim_ws(&token, claim.as_deref()).await {
+        Ok(l) => l,
         Err(e) => return takeover_err_response(e),
     };
 
     let (upstream_url, launcher_token) = match state
         .chromium_launcher
-        .vnc_ws_url(&handle.launcher_session_id)
+        .vnc_ws_url(&lease.handle.launcher_session_id)
     {
         Ok(v) => v,
         Err(e) => {
-            if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
-                state.finish_takeover_handle(&done).await;
-            }
+            state
+                .takeover
+                .release_ws(&lease.handle.token_hash, lease.conn_id)
+                .await;
             return scrubbed_error(&state, e);
         }
     };
 
     ws.protocols(["binary"]).on_upgrade(move |client_ws| {
-        proxy_takeover_ws(state, handle, client_ws, upstream_url, launcher_token)
+        proxy_takeover_ws(state, lease, client_ws, upstream_url, launcher_token)
     })
 }
 
 async fn proxy_takeover_ws(
     state: AppState,
-    handle: TakeoverHandle,
+    mut lease: crate::takeover::TakeoverWsLease,
     client_ws: WebSocket,
     upstream_url: String,
     launcher_token: Option<String>,
 ) {
+    let handle = lease.handle;
+    let conn_id = lease.conn_id;
     let mut req = match upstream_url.as_str().into_client_request() {
         Ok(r) => r,
         Err(_) => {
-            if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
-                state.finish_takeover_handle(&done).await;
-            }
+            state.takeover.release_ws(&handle.token_hash, conn_id).await;
             return;
         }
     };
@@ -1631,9 +1639,7 @@ async fn proxy_takeover_ws(
         Ok((s, _)) => s,
         Err(e) => {
             tracing::warn!(session_id = %handle.session_id, "failed to connect launcher VNC WS: {e}");
-            if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
-                state.finish_takeover_handle(&done).await;
-            }
+            state.takeover.release_ws(&handle.token_hash, conn_id).await;
             return;
         }
     };
@@ -1684,11 +1690,10 @@ async fn proxy_takeover_ws(
     tokio::select! {
         _ = c2u => {},
         _ = u2c => {},
+        _ = &mut lease.cancel_rx => {},
     }
 
-    if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
-        state.finish_takeover_handle(&done).await;
-    }
+    state.takeover.release_ws(&handle.token_hash, conn_id).await;
 }
 
 async fn takeover_done_handler(
@@ -2008,13 +2013,32 @@ fn visible_passkeys(state: &AppState, client: &McpClientIdentity) -> Vec<Passkey
     }
 }
 
+fn deserialize_zeroizing_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<zeroize::Zeroizing<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    Ok(zeroize::Zeroizing::new(s))
+}
+
+fn no_store_response(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 enum AdminPasskeyReq {
     Put {
         rp_id: String,
         credential_id: String,
-        private_key_pkcs8: String,
+        #[serde(deserialize_with = "deserialize_zeroizing_string")]
+        private_key_pkcs8: zeroize::Zeroizing<String>,
         #[serde(default)]
         user_handle: Option<String>,
         #[serde(default)]
@@ -2036,10 +2060,14 @@ async fn admin_list_passkeys_handler(
     headers: HeaderMap,
 ) -> Response {
     if let Err(e) = verify_admin_auth(&state, &headers) {
-        return scrubbed_error(&state, e);
+        return no_store_response(scrubbed_error(&state, e));
     }
     let passkeys = state.secrets.list_passkeys();
-    scrubbed_json(&state, StatusCode::OK, &json!({ "passkeys": passkeys }))
+    no_store_response(scrubbed_json(
+        &state,
+        StatusCode::OK,
+        &json!({ "passkeys": passkeys }),
+    ))
 }
 
 async fn admin_passkeys_handler(
@@ -2048,9 +2076,9 @@ async fn admin_passkeys_handler(
     Json(req): Json<AdminPasskeyReq>,
 ) -> Response {
     if let Err(e) = verify_admin_auth(&state, &headers) {
-        return scrubbed_error(&state, e);
+        return no_store_response(scrubbed_error(&state, e));
     }
-    match req {
+    let resp = match req {
         AdminPasskeyReq::Put {
             rp_id,
             credential_id,
@@ -2064,7 +2092,7 @@ async fn admin_passkeys_handler(
             let input = NewPasskey {
                 rp_id,
                 credential_id,
-                private_key_pkcs8: zeroize::Zeroizing::new(private_key_pkcs8),
+                private_key_pkcs8,
                 user_handle,
                 user_name,
                 label,
@@ -2080,7 +2108,8 @@ async fn admin_passkeys_handler(
             Ok(deleted) => scrubbed_json(&state, StatusCode::OK, &json!({ "deleted": deleted })),
             Err(e) => scrubbed_error(&state, e),
         },
-    }
+    };
+    no_store_response(resp)
 }
 
 async fn admin_delete_passkey_handler(
@@ -2089,12 +2118,13 @@ async fn admin_delete_passkey_handler(
     Path(id): Path<String>,
 ) -> Response {
     if let Err(e) = verify_admin_auth(&state, &headers) {
-        return scrubbed_error(&state, e);
+        return no_store_response(scrubbed_error(&state, e));
     }
-    match state.secrets.delete_passkey(&id) {
+    let resp = match state.secrets.delete_passkey(&id) {
         Ok(deleted) => scrubbed_json(&state, StatusCode::OK, &json!({ "deleted": deleted })),
         Err(e) => scrubbed_error(&state, e),
-    }
+    };
+    no_store_response(resp)
 }
 
 #[derive(Deserialize)]
