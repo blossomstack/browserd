@@ -153,7 +153,7 @@ fn chromium_only(action: &str) -> BrowserError {
 #[async_trait]
 pub trait BrowserBackend: Send + Sync {
     async fn navigate(&mut self, url: &str) -> Result<DomSnapshot>;
-    async fn snapshot(&self) -> Result<DomSnapshot>;
+    async fn snapshot(&mut self) -> Result<DomSnapshot>;
     async fn click(&mut self, ref_id: &str) -> Result<DomSnapshot>;
     async fn fill(&mut self, ref_id: &str, value: &str) -> Result<()>;
     async fn fill_secret(
@@ -351,7 +351,7 @@ impl BrowserBackend for Tier0HttpBackend {
         Ok(self.apply_response(final_url, body))
     }
 
-    async fn snapshot(&self) -> Result<DomSnapshot> {
+    async fn snapshot(&mut self) -> Result<DomSnapshot> {
         self.current_snapshot
             .clone()
             .ok_or(BrowserError::NoActivePage)
@@ -1041,19 +1041,19 @@ impl BrowserBackend for HybridBackend {
         Ok(snap)
     }
 
-    async fn snapshot(&self) -> Result<DomSnapshot> {
+    async fn snapshot(&mut self) -> Result<DomSnapshot> {
         match self.active_tier {
             ActiveTier::Tier0 => self.tier0.snapshot().await,
             ActiveTier::Tier1 => {
                 self.tier1
-                    .as_ref()
+                    .as_mut()
                     .ok_or(BrowserError::NoActivePage)?
                     .snapshot()
                     .await
             }
             ActiveTier::Chromium => {
                 self.tier2
-                    .as_ref()
+                    .as_mut()
                     .ok_or(BrowserError::NoActivePage)?
                     .snapshot()
                     .await

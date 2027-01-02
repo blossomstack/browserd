@@ -451,13 +451,15 @@ impl BrowserBackend for LightpandaBackend {
         self.refresh_live_snapshot().await
     }
 
-    async fn snapshot(&self) -> Result<DomSnapshot> {
+    async fn snapshot(&mut self) -> Result<DomSnapshot> {
         if let Some(ref url) = self.current_url {
             if self.client.is_some() {
                 self.report_guard_violation().await?;
                 let html = self.fetch_html().await?;
                 let live_values = self.fetch_live_input_values().await;
                 let distilled = distill_html(url, &html, &live_values, &self.secret_filled_refs);
+                // Actions resolve refs against the snapshot the agent last saw.
+                self.current_snapshot = Some(distilled.snapshot.clone());
                 return Ok(distilled.snapshot);
             }
         }

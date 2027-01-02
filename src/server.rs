@@ -1097,7 +1097,7 @@ async fn snapshot_handler(
     if let Err(e) = state.takeover.ensure_not_active(&id).await {
         return scrubbed_error(&state, e);
     }
-    let guard = sess.lock().await;
+    let mut guard = sess.lock().await;
     match guard.snapshot().await {
         Ok(snap) => scrubbed_json(&state, StatusCode::OK, &snap),
         Err(e) => scrubbed_error(&state, e),
@@ -3137,7 +3137,7 @@ async fn dispatch_mcp_tool(
             let sid = req_str(args, "session_id")?;
             let sess = state.get_session_for_client(sid, client).await?;
             state.takeover.ensure_not_active(sid).await?;
-            let guard = sess.lock().await;
+            let mut guard = sess.lock().await;
             let snap = guard.snapshot().await?;
             Ok(serde_json::to_value(snap).unwrap())
         }
