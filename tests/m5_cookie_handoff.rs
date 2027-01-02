@@ -217,11 +217,12 @@ async fn end_to_end_challenge_handoff_cookie_import_and_profile_ua_persistence()
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 16);
     assert!(names.contains(&"request_cookie_handoff"));
     assert!(names.contains(&"handoff_status"));
     assert!(names.contains(&"request_human_takeover"));
     assert!(names.contains(&"list_downloads"));
+    assert!(names.contains(&"list_passkeys"));
 
     // 2. Verify /ui includes Cookie Handoff panel
     let ui_html = client
