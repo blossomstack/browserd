@@ -40,6 +40,15 @@ pub struct TakeoverHandle {
     pub launcher_session_id: String,
 }
 
+/// Active WebSocket proxy lease for a claimed takeover session.
+/// When a newer WS reconnects with the matching claim cookie (or when the session ends),
+/// `cancel_rx` resolves so the stale proxy task shuts down immediately.
+pub struct TakeoverWsLease {
+    pub handle: TakeoverHandle,
+    pub conn_id: u64,
+    pub cancel_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TakeoverIssued {
     /// Raw 256-bit token — returned ONCE to the caller and NEVER logged or stored in plaintext.
@@ -67,6 +76,9 @@ struct TakeoverEntry {
     phase: TakeoverPhase,
     /// Hash of the random claim nonce sent in the `HttpOnly` cookie on first page claim.
     claim_nonce_hash: Option<[u8; 32]>,
+    /// Active WS proxy cancellation channel + monotonic connection id.
+    ws_cancel: Option<(u64, tokio::sync::oneshot::Sender<()>)>,
+    next_ws_conn_id: u64,
 }
 
 impl TakeoverEntry {
@@ -221,6 +233,8 @@ impl TakeoverManager {
                 max_ttl: self.max_ttl,
                 phase: TakeoverPhase::Pending,
                 claim_nonce_hash: None,
+                ws_cancel: None,
+                next_ws_conn_id: 1,
             },
         );
 
@@ -236,13 +250,18 @@ impl TakeoverManager {
         )
     }
 
-    /// Claim a `Pending` takeover page on first `GET /takeover/<token>/`.
-    /// Returns a fresh claim nonce (to set in an `HttpOnly; SameSite=Strict` cookie).
-    /// Any second attempt to claim the same token fails with `410 Gone`.
+    /// Claim a `Pending` takeover page on first `GET /takeover/<token>/`, returning `Ok(Some(nonce))`
+    /// (to set in an `HttpOnly; SameSite=Strict` cookie).
+    ///
+    /// If the takeover is still active (`Claimed` or `Connected`) and the request presents the
+    /// valid matching claim cookie, allows reloading the takeover page (`Ok(None)`, preserving the
+    /// existing cookie) — essential for iOS Safari which suspends/reloads tabs when switching apps.
+    /// Any request without the matching claim cookie is rejected with `410 Gone`.
     pub async fn claim_page(
         &self,
         raw_token: &str,
-    ) -> std::result::Result<String, TakeoverLookupError> {
+        claim_nonce: Option<&str>,
+    ) -> std::result::Result<Option<String>, TakeoverLookupError> {
         let mut inner = self.inner.lock().await;
         inner.prune_tombstones();
         let Some(hash) = inner.lookup_hash(raw_token) else {
@@ -262,17 +281,32 @@ impl TakeoverManager {
         }
 
         let entry = inner.entries.get_mut(&hash).unwrap();
-        if entry.phase != TakeoverPhase::Pending {
-            return Err(TakeoverLookupError::Gone(
-                "takeover link has already been claimed",
-            ));
+        match entry.phase {
+            TakeoverPhase::Pending => {
+                let nonce = random_token_hex();
+                entry.claim_nonce_hash = Some(sha256_bytes(&nonce));
+                entry.phase = TakeoverPhase::Claimed;
+                entry.last_activity = Instant::now();
+                Ok(Some(nonce))
+            }
+            TakeoverPhase::Claimed | TakeoverPhase::Connected => {
+                let Some(expected_hash) = entry.claim_nonce_hash else {
+                    return Err(TakeoverLookupError::Gone(
+                        "takeover link has already been claimed",
+                    ));
+                };
+                let matches = claim_nonce
+                    .map(|n| constant_time_eq(&sha256_bytes(n), &expected_hash))
+                    .unwrap_or(false);
+                if !matches {
+                    return Err(TakeoverLookupError::Gone(
+                        "takeover link has already been claimed",
+                    ));
+                }
+                entry.last_activity = Instant::now();
+                Ok(None)
+            }
         }
-
-        let nonce = random_token_hex();
-        entry.claim_nonce_hash = Some(sha256_bytes(&nonce));
-        entry.phase = TakeoverPhase::Claimed;
-        entry.last_activity = Instant::now();
-        Ok(nonce)
     }
 
     /// Verify that `raw_token` is active and (once claimed) matches `claim_nonce`.
@@ -311,12 +345,16 @@ impl TakeoverManager {
     }
 
     /// Transition a claimed takeover token to `Connected` for `/takeover/<token>/ws`.
-    /// Rejects a second WebSocket client or mismatched claim cookie with `410 Gone`.
+    ///
+    /// If already `Connected` AND the request presents the valid matching claim cookie,
+    /// cancels/replaces the stale prior WebSocket connection so iOS Safari can seamlessly
+    /// reconnect after app-switching. Any request without the matching claim cookie is
+    /// rejected with `410 Gone`.
     pub async fn claim_ws(
         &self,
         raw_token: &str,
         claim_nonce: Option<&str>,
-    ) -> std::result::Result<TakeoverHandle, TakeoverLookupError> {
+    ) -> std::result::Result<TakeoverWsLease, TakeoverLookupError> {
         let mut inner = self.inner.lock().await;
         inner.prune_tombstones();
         let Some(hash) = inner.lookup_hash(raw_token) else {
@@ -339,7 +377,7 @@ impl TakeoverManager {
                     "takeover page must be claimed before opening WebSocket",
                 ));
             }
-            TakeoverPhase::Claimed => {
+            TakeoverPhase::Claimed | TakeoverPhase::Connected => {
                 let Some(expected_hash) = entry.claim_nonce_hash else {
                     return Err(TakeoverLookupError::Gone(
                         "takeover session missing claim nonce",
@@ -353,20 +391,46 @@ impl TakeoverManager {
                         "takeover session claimed by another client",
                     ));
                 }
-                entry.phase = TakeoverPhase::Connected;
-            }
-            TakeoverPhase::Connected => {
-                return Err(TakeoverLookupError::Gone(
-                    "takeover WebSocket is already connected",
-                ));
             }
         }
+
+        // Cancel any stale prior WebSocket connection for this same claimed session.
+        if let Some((_old_id, old_tx)) = entry.ws_cancel.take() {
+            let _ = old_tx.send(());
+        }
+        let conn_id = entry.next_ws_conn_id;
+        entry.next_ws_conn_id = entry.next_ws_conn_id.saturating_add(1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        entry.ws_cancel = Some((conn_id, tx));
+        entry.phase = TakeoverPhase::Connected;
         entry.last_activity = Instant::now();
-        Ok(TakeoverHandle {
-            token_hash: entry.token_hash,
-            session_id: entry.session_id.clone(),
-            launcher_session_id: entry.launcher_session_id.clone(),
+        Ok(TakeoverWsLease {
+            handle: TakeoverHandle {
+                token_hash: entry.token_hash,
+                session_id: entry.session_id.clone(),
+                launcher_session_id: entry.launcher_session_id.clone(),
+            },
+            conn_id,
+            cancel_rx: rx,
         })
+    }
+
+    /// Release a WebSocket lease when its proxy task exits.
+    /// Keeps the takeover entry active in `Claimed` phase so the same browser with its valid
+    /// claim cookie can reload and reconnect until `POST /done` or idle/max TTL expiry.
+    /// No-op if a newer WebSocket connection has already replaced `conn_id`.
+    pub async fn release_ws(&self, token_hash: &[u8; 32], conn_id: u64) {
+        let mut inner = self.inner.lock().await;
+        let Some(entry) = inner.entries.get_mut(token_hash) else {
+            return;
+        };
+        if entry.ws_cancel.as_ref().map(|(id, _)| *id) == Some(conn_id) {
+            entry.ws_cancel = None;
+            if entry.phase == TakeoverPhase::Connected {
+                entry.phase = TakeoverPhase::Claimed;
+            }
+            entry.last_activity = Instant::now();
+        }
     }
 
     /// Record human activity on an active takeover (resets idle timeout).
@@ -884,7 +948,7 @@ mod tests {
         // Unknown token -> NotFound.
         let unknown = "0".repeat(64);
         assert!(matches!(
-            mgr.claim_page(&unknown).await,
+            mgr.claim_page(&unknown, None).await,
             Err(TakeoverLookupError::NotFound)
         ));
 
@@ -895,40 +959,75 @@ mod tests {
         ));
 
         // First page claim succeeds and returns a claim nonce.
-        let nonce = mgr.claim_page(&issued.token).await.unwrap();
+        let nonce = mgr.claim_page(&issued.token, None).await.unwrap().unwrap();
         assert_eq!(nonce.len(), 64);
 
-        // Second page claim is rejected (410 Gone).
+        // Second page claim without cookie (or wrong cookie) is rejected (410 Gone).
         assert!(matches!(
-            mgr.claim_page(&issued.token).await,
+            mgr.claim_page(&issued.token, None).await,
+            Err(TakeoverLookupError::Gone(_))
+        ));
+        assert!(matches!(
+            mgr.claim_page(&issued.token, Some("wrong")).await,
             Err(TakeoverLookupError::Gone(_))
         ));
 
-        // Wrong cookie on WS is rejected; right cookie succeeds once.
+        // Reloading the page with the valid claim cookie succeeds (iOS Safari app-switch).
+        assert!(mgr
+            .claim_page(&issued.token, Some(&nonce))
+            .await
+            .unwrap()
+            .is_none());
+
+        // Wrong cookie on WS is rejected; right cookie succeeds.
         assert!(matches!(
             mgr.claim_ws(&issued.token, Some("wrong")).await,
             Err(TakeoverLookupError::Gone(_))
         ));
-        let handle = mgr.claim_ws(&issued.token, Some(&nonce)).await.unwrap();
-        assert_eq!(handle.session_id, "sess-1");
+        let mut lease1 = mgr.claim_ws(&issued.token, Some(&nonce)).await.unwrap();
+        assert_eq!(lease1.handle.session_id, "sess-1");
 
-        // Second WS connection is rejected (410 Gone).
+        // Reloading page while Connected with valid claim cookie still succeeds.
+        assert!(mgr
+            .claim_page(&issued.token, Some(&nonce))
+            .await
+            .unwrap()
+            .is_none());
+
+        // Reconnecting WS without cookie or with wrong cookie is rejected (410 Gone).
         assert!(matches!(
-            mgr.claim_ws(&issued.token, Some(&nonce)).await,
+            mgr.claim_ws(&issued.token, None).await,
+            Err(TakeoverLookupError::Gone(_))
+        ));
+        assert!(matches!(
+            mgr.claim_ws(&issued.token, Some("wrong")).await,
             Err(TakeoverLookupError::Gone(_))
         ));
 
-        // Finish invalidates token and unblocks agent actions.
+        // Reconnecting WS with the valid claim cookie cancels the stale connection and succeeds.
+        let lease2 = mgr.claim_ws(&issued.token, Some(&nonce)).await.unwrap();
+        assert!(lease1.cancel_rx.try_recv().is_ok());
+
+        // Releasing the stale conn_id must not disturb the active lease.
+        mgr.release_ws(&lease1.handle.token_hash, lease1.conn_id)
+            .await;
+
+        // Finish invalidates token, closes active WS cancel channel, and unblocks agent actions.
         let done = mgr
             .finish_by_token(&issued.token, Some(&nonce), false)
             .await
             .unwrap();
         assert_eq!(done.launcher_session_id, "launch-1");
         assert!(mgr.ensure_not_active("sess-1").await.is_ok());
+        drop(lease2.cancel_rx);
 
-        // Reusing finished token returns Gone (410), not NotFound (404).
+        // Reusing finished token returns Gone (410) even WITH the claim cookie.
         assert!(matches!(
-            mgr.claim_page(&issued.token).await,
+            mgr.claim_page(&issued.token, Some(&nonce)).await,
+            Err(TakeoverLookupError::Gone(_))
+        ));
+        assert!(matches!(
+            mgr.claim_ws(&issued.token, Some(&nonce)).await,
             Err(TakeoverLookupError::Gone(_))
         ));
     }
@@ -945,7 +1044,7 @@ mod tests {
         assert_eq!(reaped[0].session_id, "sess-idle");
         assert!(mgr.ensure_not_active("sess-idle").await.is_ok());
         assert!(matches!(
-            mgr.claim_page(&issued.token).await,
+            mgr.claim_page(&issued.token, None).await,
             Err(TakeoverLookupError::Gone(_))
         ));
     }

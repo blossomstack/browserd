@@ -26,8 +26,13 @@ use crate::distiller::{distill_html, DomSnapshot};
 use crate::downloads::{validate_download_filename, DownloadInfo, MAX_DOWNLOAD_BYTES};
 use crate::error::{BrowserError, Result};
 use crate::nav_guard::NavGuard;
-use crate::secrets::{canonical_origin, SecretBroker};
+use crate::secrets::{
+    canonical_origin, decode_b64_any, normalize_rp_id, rp_id_matches_host, NewPasskey, SecretBroker,
+};
 use crate::session_jar::{normalize_same_site, SessionJar, StoredCookie};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+use base64::Engine;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone)]
 pub struct LauncherSession {
@@ -577,6 +582,15 @@ fn build_ws_url(base_http: &str, ws_path: &str) -> Result<String> {
     Ok(format!("{}{path}", base_ws.trim_end_matches('/')))
 }
 
+/// Tracks credentials currently loaded into a Chromium virtual authenticator so we
+/// inject each matching credential once and remove unrelated ones on host change.
+#[derive(Default)]
+struct VirtualAuthState {
+    authenticator_id: Option<String>,
+    /// Set of `(rp_id, credential_id_b64url)` currently loaded in Chromium.
+    loaded: HashSet<(String, String)>,
+}
+
 /// Opt-in Tier-2 Headed Chromium (Xvfb) Backend implementing `BrowserBackend` over CDP.
 /// Spawns an isolated Chromium instance on demand via `browserd-chromium-launcher` and
 /// destroys it cleanly on session close/reap/drop. If the sidecar reaps or loses the
@@ -586,6 +600,9 @@ pub struct ChromiumBackend {
     config: Arc<Config>,
     launcher: Arc<ChromiumLauncherManager>,
     session_jar: Arc<SessionJar>,
+    secrets: Arc<SecretBroker>,
+    passkey_profile: Option<String>,
+    allowed_profiles: Vec<String>,
     client: Option<Arc<CdpClient>>,
     launcher_session_id: Option<String>,
     cdp_session_id: Option<String>,
@@ -594,6 +611,10 @@ pub struct ChromiumBackend {
     header_task: Option<tokio::task::JoinHandle<()>>,
     /// Background handler installing the guard in auto-attached popups.
     attach_task: Option<tokio::task::JoinHandle<()>>,
+    /// Background lossless listener for `WebAuthn.credentialAdded` and `credentialAsserted`.
+    webauthn_task: Option<tokio::task::JoinHandle<()>>,
+    /// State of the per-session CDP WebAuthn virtual authenticator.
+    virtual_auth: Arc<StdMutex<VirtualAuthState>>,
     /// Secrets filled in this Chromium instance, for the browser-level navigation check.
     nav_guard: Arc<NavGuard>,
     /// Whether navigations are intercepted for `nav_guard` yet (from the first fill).
@@ -621,15 +642,38 @@ impl ChromiumBackend {
         launcher: Arc<ChromiumLauncherManager>,
         session_jar: Arc<SessionJar>,
     ) -> Self {
+        Self::with_secrets(
+            config,
+            launcher,
+            session_jar,
+            Arc::new(SecretBroker::new_in_memory()),
+            None,
+            vec!["*".to_string()],
+        )
+    }
+
+    pub fn with_secrets(
+        config: Arc<Config>,
+        launcher: Arc<ChromiumLauncherManager>,
+        session_jar: Arc<SessionJar>,
+        secrets: Arc<SecretBroker>,
+        passkey_profile: Option<String>,
+        allowed_profiles: Vec<String>,
+    ) -> Self {
         Self {
             config,
             launcher,
             session_jar,
+            secrets,
+            passkey_profile,
+            allowed_profiles,
             client: None,
             launcher_session_id: None,
             cdp_session_id: None,
             header_task: None,
             attach_task: None,
+            webauthn_task: None,
+            virtual_auth: Arc::new(StdMutex::new(VirtualAuthState::default())),
             nav_guard: Arc::new(NavGuard::new()),
             nav_interception: false,
             current_url: None,
@@ -641,6 +685,19 @@ impl ChromiumBackend {
             init_script_ids: Vec::new(),
             closed: false,
         }
+    }
+
+    fn allows_passkey_profile(&self, passkey_profile: Option<&str>) -> bool {
+        if self.allowed_profiles.iter().any(|p| p == "*") {
+            return true;
+        }
+        passkey_profile
+            .map(|p| {
+                self.allowed_profiles
+                    .iter()
+                    .any(|a| crate::auth::glob_match(a, p))
+            })
+            .unwrap_or(false)
     }
 
     fn live_client(&self) -> Option<&Arc<CdpClient>> {
@@ -656,11 +713,20 @@ impl ChromiumBackend {
 
     /// Drop the CDP connection + sidecar session and all per-instance state.
     async fn teardown_instance(&mut self) {
-        for task in [self.header_task.take(), self.attach_task.take()]
-            .into_iter()
-            .flatten()
+        self.sync_passkeys_from_cdp().await;
+        for task in [
+            self.header_task.take(),
+            self.attach_task.take(),
+            self.webauthn_task.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             task.abort();
+        }
+        if let Ok(mut va) = self.virtual_auth.lock() {
+            va.authenticator_id = None;
+            va.loaded.clear();
         }
         // A new instance starts without fills (the page is reloaded, never refilled).
         self.nav_guard = Arc::new(NavGuard::new());
@@ -762,6 +828,7 @@ impl ChromiumBackend {
         // signal and `Runtime.evaluate` works without it.
         let _ = self.cdp_call("Page.enable", json!({})).await;
         let _ = self.cdp_call("Network.enable", json!({})).await;
+        self.setup_webauthn_authenticator().await;
         // Secret submission guard first, so it runs before any page script: registered
         // before the first navigation, in its own isolated world.
         if let Some(client) = self.client.clone() {
@@ -899,8 +966,248 @@ impl ChromiumBackend {
             .cdp_call("Network.setBlockedURLs", json!({ "urls": blocked_urls }))
             .await;
 
+        // Strictly scope virtual-authenticator passkeys to the current host's RP ID.
+        self.sync_passkeys_for_host(&host).await;
+
         self.configured_host = Some(host);
         Ok(())
+    }
+
+    /// Enable CDP WebAuthn virtual authenticator (CTAP2 internal platform authenticator)
+    /// and spawn lossless event listeners to persist newly registered credentials and
+    /// updated `signCount` values immediately into the encrypted vault.
+    async fn setup_webauthn_authenticator(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if let Err(e) = self
+            .cdp_call("WebAuthn.enable", json!({ "enableUI": false }))
+            .await
+        {
+            tracing::debug!("WebAuthn.enable unavailable: {e}");
+            return;
+        }
+        let auth_res = match self
+            .cdp_call(
+                "WebAuthn.addVirtualAuthenticator",
+                json!({
+                    "options": {
+                        "protocol": "ctap2",
+                        "transport": "internal",
+                        "hasResidentKey": true,
+                        "hasUserVerification": true,
+                        "isUserVerified": true,
+                        "automaticPresenceSimulation": true
+                    }
+                }),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("WebAuthn.addVirtualAuthenticator failed: {e}");
+                return;
+            }
+        };
+        let Some(auth_id) = auth_res
+            .get("authenticatorId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            tracing::warn!("WebAuthn.addVirtualAuthenticator returned no authenticatorId");
+            return;
+        };
+
+        if let Ok(mut va) = self.virtual_auth.lock() {
+            va.authenticator_id = Some(auth_id.clone());
+            va.loaded.clear();
+        }
+
+        let mut added_rx = client.subscribe_webauthn_added();
+        let mut asserted_rx = client.subscribe_webauthn_asserted();
+        let secrets = Arc::clone(&self.secrets);
+        let virtual_auth = Arc::clone(&self.virtual_auth);
+        let passkey_profile = self.passkey_profile.clone();
+
+        self.webauthn_task = Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    ev = added_rx.recv() => {
+                        let Some(ev) = ev else { break };
+                        if ev.params.get("authenticatorId").and_then(Value::as_str) != Some(auth_id.as_str()) {
+                            continue;
+                        }
+                        if let Some(cred) = ev.params.get("credential") {
+                            persist_cdp_credential_added(&secrets, &virtual_auth, cred, passkey_profile.as_deref());
+                        }
+                    }
+                    ev = asserted_rx.recv() => {
+                        let Some(ev) = ev else { break };
+                        if ev.params.get("authenticatorId").and_then(Value::as_str) != Some(auth_id.as_str()) {
+                            continue;
+                        }
+                        if let Some(cred) = ev.params.get("credential") {
+                            persist_cdp_credential_asserted(&secrets, cred);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    /// Reconcile the virtual authenticator's credentials with the vault for `host`:
+    /// first persist any newly added/updated credentials from CDP, remove any credentials
+    /// whose `rp_id` does not match `host`, then inject vault passkeys matching `host`.
+    async fn sync_passkeys_for_host(&self, host: &str) {
+        let auth_id = {
+            let Ok(va) = self.virtual_auth.lock() else {
+                return;
+            };
+            va.authenticator_id.clone()
+        };
+        let Some(auth_id) = auth_id else {
+            return;
+        };
+
+        // 1. Persist any pending registrations or signCount bumps before switching hosts.
+        self.sync_passkeys_from_cdp().await;
+
+        // 2. Remove previously injected credentials that do not match the new host.
+        let to_remove: Vec<(String, String)> = {
+            let Ok(va) = self.virtual_auth.lock() else {
+                return;
+            };
+            va.loaded
+                .iter()
+                .filter(|(rp, _)| !rp_id_matches_host(rp, host))
+                .cloned()
+                .collect()
+        };
+        for (rp, cred_key) in to_remove {
+            let Ok(raw) = decode_b64_any(&cred_key, "credential_id") else {
+                tracing::warn!(
+                    rp_id = %rp,
+                    "failed to decode credential id for WebAuthn.removeCredential"
+                );
+                continue;
+            };
+            let b64_std = base64::engine::general_purpose::STANDARD.encode(raw);
+            match self
+                .cdp_call(
+                    "WebAuthn.removeCredential",
+                    json!({ "authenticatorId": auth_id, "credentialId": b64_std }),
+                )
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(mut va) = self.virtual_auth.lock() {
+                        va.loaded.remove(&(rp, cred_key));
+                    }
+                }
+                Err(e) => {
+                    // Keep tracked in va.loaded so the next host change retries removal.
+                    tracing::warn!(
+                        rp_id = %rp,
+                        "WebAuthn.removeCredential failed: {e}"
+                    );
+                }
+            }
+        }
+
+        // 3. Inject vault passkeys whose rp_id strictly matches `host` and pass profile policy.
+        let matching = self.secrets.passkeys_for_host(host);
+        for cred in matching {
+            if !self.allows_passkey_profile(cred.profile.as_deref()) {
+                continue;
+            }
+            let key = (cred.rp_id.clone(), cred.credential_id_key.clone());
+            let already_loaded = self
+                .virtual_auth
+                .lock()
+                .map(|va| va.loaded.contains(&key))
+                .unwrap_or(false);
+            if already_loaded {
+                continue;
+            }
+            let mut cred_obj = json!({
+                "credentialId": cred.credential_id_b64,
+                "isResidentCredential": true,
+                "rpId": cred.rp_id,
+                "privateKey": cred.private_key_pkcs8_b64.as_str(),
+                "signCount": cred.sign_count,
+                "userHandle": cred.user_handle_b64.clone().unwrap_or_default(),
+            });
+            // Keep backup flags unset unless needed; Chromium defaults handle CTAP2 properly.
+            if cred_obj["userHandle"].as_str() == Some("") {
+                // Some Chromium versions require a non-empty userHandle for resident credentials.
+                cred_obj.as_object_mut().unwrap().remove("userHandle");
+            }
+            match self
+                .cdp_call(
+                    "WebAuthn.addCredential",
+                    json!({
+                        "authenticatorId": auth_id,
+                        "credential": cred_obj,
+                    }),
+                )
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(mut va) = self.virtual_auth.lock() {
+                        va.loaded.insert(key);
+                    }
+                    tracing::info!(
+                        rp_id = %cred.rp_id,
+                        sign_count = cred.sign_count,
+                        "injected passkey into virtual authenticator"
+                    );
+                }
+                Err(e) => {
+                    // Never log credential material or private key.
+                    tracing::warn!(
+                        rp_id = %cred.rp_id,
+                        "WebAuthn.addCredential failed: {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Poll `WebAuthn.getCredentials` and persist any newly registered passkeys or
+    /// incremented `signCount` values back to the encrypted vault.
+    async fn sync_passkeys_from_cdp(&self) {
+        if self.live_client().is_none() {
+            return;
+        }
+        let auth_id = {
+            let Ok(va) = self.virtual_auth.lock() else {
+                return;
+            };
+            va.authenticator_id.clone()
+        };
+        let Some(auth_id) = auth_id else {
+            return;
+        };
+        let Ok(res) = self
+            .cdp_call(
+                "WebAuthn.getCredentials",
+                json!({ "authenticatorId": auth_id }),
+            )
+            .await
+        else {
+            return;
+        };
+        let Some(creds) = res.get("credentials").and_then(Value::as_array) else {
+            return;
+        };
+        for cred in creds {
+            persist_cdp_credential_added(
+                &self.secrets,
+                &self.virtual_auth,
+                cred,
+                self.passkey_profile.as_deref(),
+            );
+        }
     }
 
     /// Re-apply hooks when a click/submit navigated to another host.
@@ -1577,9 +1884,13 @@ fn ua_override_params(ua: &str) -> Value {
 
 impl Drop for ChromiumBackend {
     fn drop(&mut self) {
-        for task in [self.header_task.take(), self.attach_task.take()]
-            .into_iter()
-            .flatten()
+        for task in [
+            self.header_task.take(),
+            self.attach_task.take(),
+            self.webauthn_task.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             task.abort();
         }
@@ -1649,6 +1960,7 @@ impl BrowserBackend for ChromiumBackend {
 
         Self::wait_for_load_event(&mut events, 2_000).await;
         self.sync_cookies_from_cdp().await;
+        self.sync_passkeys_from_cdp().await;
         let snap = self.refresh_live_snapshot().await;
         self.reapply_hooks_if_host_changed().await;
         snap
@@ -1742,6 +2054,7 @@ impl BrowserBackend for ChromiumBackend {
 
         Self::wait_for_load_event(&mut events, 3_000).await;
         self.sync_cookies_from_cdp().await;
+        self.sync_passkeys_from_cdp().await;
         let snap = self.refresh_live_snapshot().await;
         self.reapply_hooks_if_host_changed().await;
         snap
@@ -1875,6 +2188,7 @@ impl BrowserBackend for ChromiumBackend {
 
         Self::wait_for_click_settle(&mut events).await;
         self.sync_cookies_from_cdp().await;
+        self.sync_passkeys_from_cdp().await;
         let _ = self.refresh_live_snapshot().await;
         self.reapply_hooks_if_host_changed().await;
         // A submission the click triggered and the guard of the main document or of a
@@ -1905,6 +2219,106 @@ impl BrowserBackend for ChromiumBackend {
 
     async fn sync_cookies_after_takeover(&self) {
         self.sync_cookies_from_cdp().await;
+        self.sync_passkeys_from_cdp().await;
+    }
+}
+
+/// Persist a credential reported by `WebAuthn.credentialAdded` or `WebAuthn.getCredentials`.
+/// Never logs private key material or raw credential IDs.
+fn persist_cdp_credential_added(
+    secrets: &SecretBroker,
+    virtual_auth: &Arc<StdMutex<VirtualAuthState>>,
+    cred: &Value,
+    profile: Option<&str>,
+) {
+    let Some(rp_id_raw) = cred.get("rpId").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(rp_id) = normalize_rp_id(rp_id_raw) else {
+        return;
+    };
+    let Some(cred_id_raw) = cred.get("credentialId").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(cred_bytes) = decode_b64_any(cred_id_raw, "credentialId") else {
+        return;
+    };
+    let cred_key = B64_URL.encode(&cred_bytes);
+    let sign_count = cred
+        .get("signCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+
+    if let Some(pk_raw) = cred.get("privateKey").and_then(Value::as_str) {
+        let user_handle = cred
+            .get("userHandle")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let user_name = cred
+            .get("userName")
+            .or_else(|| cred.get("userDisplayName"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        match secrets.upsert_discovered_passkey(NewPasskey {
+            rp_id: rp_id.clone(),
+            credential_id: cred_id_raw.to_string(),
+            private_key_pkcs8: Zeroizing::new(pk_raw.to_string()),
+            user_handle,
+            user_name,
+            label: None,
+            sign_count,
+            profile: profile.map(str::to_string),
+        }) {
+            Ok(meta) => {
+                if let Ok(mut va) = virtual_auth.lock() {
+                    va.loaded.insert((rp_id.clone(), cred_key));
+                }
+                tracing::info!(
+                    passkey_id = %meta.id,
+                    rp_id = %meta.rp_id,
+                    sign_count = meta.sign_count,
+                    "persisted WebAuthn passkey in encrypted vault"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(rp_id = %rp_id, "failed to persist discovered passkey: {e}");
+            }
+        }
+    } else {
+        let _ = secrets.record_passkey_assertion(&rp_id, cred_id_raw, sign_count);
+    }
+}
+
+/// Persist an updated `signCount` from `WebAuthn.credentialAsserted`.
+/// Never logs private key material or raw credential IDs.
+fn persist_cdp_credential_asserted(secrets: &SecretBroker, cred: &Value) {
+    let Some(rp_id_raw) = cred.get("rpId").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(cred_id_raw) = cred.get("credentialId").and_then(Value::as_str) else {
+        return;
+    };
+    let sign_count = cred
+        .get("signCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    match secrets.record_passkey_assertion(rp_id_raw, cred_id_raw, sign_count) {
+        Ok(true) => {
+            tracing::info!(
+                rp_id = %rp_id_raw,
+                sign_count,
+                "persisted updated passkey signCount"
+            );
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(rp_id = %rp_id_raw, "failed to persist passkey signCount: {e}");
+        }
     }
 }
 

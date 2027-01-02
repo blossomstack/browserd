@@ -642,6 +642,7 @@ struct ProfilePersistence {
 pub struct SessionEnginePolicy {
     pub client_name: String,
     pub profile: Option<String>,
+    pub allowed_profiles: Vec<String>,
     pub mode: McpAuthMode,
     pub allow_http: bool,
     pub allow_lightpanda: bool,
@@ -653,6 +654,7 @@ impl SessionEnginePolicy {
         Self {
             client_name: "local".to_string(),
             profile: None,
+            allowed_profiles: vec!["*".to_string()],
             mode: McpAuthMode::Off,
             allow_http: true,
             allow_lightpanda: true,
@@ -668,6 +670,7 @@ pub struct HybridBackend {
     lp_manager: Arc<LightpandaProcessManager>,
     chromium_launcher: Arc<ChromiumLauncherManager>,
     session_jar: Arc<SessionJar>,
+    secrets: Arc<SecretBroker>,
     tier0: Tier0HttpBackend,
     tier1: Option<LightpandaBackend>,
     tier2: Option<ChromiumBackend>,
@@ -706,6 +709,29 @@ impl HybridBackend {
         engine_override: Option<EngineMode>,
         engine_policy: SessionEnginePolicy,
     ) -> Self {
+        Self::with_policy_and_secrets(
+            config,
+            lp_manager,
+            chromium_launcher,
+            session_jar,
+            Arc::new(SecretBroker::new_in_memory()),
+            profile,
+            engine_override,
+            engine_policy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_policy_and_secrets(
+        config: Arc<Config>,
+        lp_manager: Arc<LightpandaProcessManager>,
+        chromium_launcher: Arc<ChromiumLauncherManager>,
+        session_jar: Arc<SessionJar>,
+        secrets: Arc<SecretBroker>,
+        profile: Option<(PathBuf, String, String)>,
+        engine_override: Option<EngineMode>,
+        engine_policy: SessionEnginePolicy,
+    ) -> Self {
         let tier0 = Tier0HttpBackend::with_jar(Arc::clone(&config), Arc::clone(&session_jar));
         let profile = profile.map(|(data_dir, profile_name, passphrase)| ProfilePersistence {
             data_dir,
@@ -717,6 +743,7 @@ impl HybridBackend {
             lp_manager,
             chromium_launcher,
             session_jar,
+            secrets,
             tier0,
             tier1: None,
             tier2: None,
@@ -744,10 +771,18 @@ impl HybridBackend {
 
     fn ensure_chromium(&mut self) -> &mut ChromiumBackend {
         if self.tier2.is_none() {
-            self.tier2 = Some(ChromiumBackend::new(
+            let allowed_profiles = if self.engine_policy.mode == McpAuthMode::Enforce {
+                self.engine_policy.allowed_profiles.clone()
+            } else {
+                vec!["*".to_string()]
+            };
+            self.tier2 = Some(ChromiumBackend::with_secrets(
                 Arc::clone(&self.config),
                 Arc::clone(&self.chromium_launcher),
                 Arc::clone(&self.session_jar),
+                Arc::clone(&self.secrets),
+                self.engine_policy.profile.clone(),
+                allowed_profiles,
             ));
         }
         self.tier2.as_mut().unwrap()

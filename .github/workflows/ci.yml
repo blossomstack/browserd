@@ -200,3 +200,6 @@ jobs:
       - name: Load images
         run: for f in *-image.tar.gz; do gunzip -c "$f" | docker load; done
       - run: tests/e2e/secret_guards.sh ${{ matrix.engine }}
+      - name: WebAuthn / CTAP2 passkeys e2e (real Chromium)
+        if: matrix.engine == 'chromium'
+        run: tests/e2e/passkeys.sh

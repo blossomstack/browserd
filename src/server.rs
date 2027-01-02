@@ -32,7 +32,7 @@ use crate::error::{BrowserError, Result};
 use crate::grant::{
     GrantValidator, IntrospectOutcome, SessionGrant, MAX_CONSECUTIVE_RECHECK_FAILURES,
 };
-use crate::secrets::{canonical_origin_str, SecretBroker, SecretKind};
+use crate::secrets::{canonical_origin_str, NewPasskey, PasskeyMetadata, SecretBroker, SecretKind};
 use crate::session_jar::{list_profiles, parse_cookies_input, SessionJar};
 use crate::takeover::{
     extract_claim_cookie, takeover_page_html, TakeoverHandle, TakeoverLookupError, TakeoverManager,
@@ -209,11 +209,12 @@ impl AppState {
         };
 
         let id = Uuid::new_v4().to_string();
-        let backend: Box<dyn BrowserBackend> = Box::new(HybridBackend::with_policy(
+        let backend: Box<dyn BrowserBackend> = Box::new(HybridBackend::with_policy_and_secrets(
             Arc::clone(&self.config),
             Arc::clone(&self.lp_manager),
             Arc::clone(&self.chromium_launcher),
             jar,
+            Arc::clone(&self.secrets),
             persistence,
             engine,
             engine_policy,
@@ -247,6 +248,7 @@ impl AppState {
         let policy = SessionEnginePolicy {
             client_name: client.name.clone(),
             profile: profile.map(str::to_string),
+            allowed_profiles: client.allowed_profiles.clone(),
             mode: self.mcp_auth.mode(),
             allow_http,
             allow_lightpanda,
@@ -774,6 +776,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/secrets", get(list_secrets_handler))
         .route("/admin/secrets", post(admin_secrets_handler))
+        .route(
+            "/admin/passkeys",
+            get(admin_list_passkeys_handler).post(admin_passkeys_handler),
+        )
+        .route("/admin/passkeys/{id}", delete(admin_delete_passkey_handler))
         .route("/admin/cookies", post(admin_cookies_handler))
         .route(
             "/admin/sessions/{id}/takeover",
@@ -1482,25 +1489,17 @@ async fn takeover_page_handler(
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
-    let nonce = match state.takeover.claim_page(&token).await {
+    let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
+    let maybe_new_nonce = match state.takeover.claim_page(&token, claim.as_deref()).await {
         Ok(n) => n,
         Err(e) => return takeover_err_response(e),
     };
-
-    let secure_attr = if is_https_request(&state.config, &headers) {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "{TAKEOVER_CLAIM_COOKIE}={nonce}; Path=/takeover/{token}/; HttpOnly; SameSite=Strict{secure_attr}"
-    );
 
     const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
                        style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; \
                        img-src 'self' data: blob:; frame-ancestors 'none'";
 
-    (
+    let mut resp = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
@@ -1508,11 +1507,26 @@ async fn takeover_page_handler(
             (header::REFERRER_POLICY, "no-referrer".to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_SECURITY_POLICY, CSP.to_string()),
-            (header::SET_COOKIE, cookie),
         ],
         takeover_page_html(),
     )
-        .into_response()
+        .into_response();
+
+    if let Some(nonce) = maybe_new_nonce {
+        let secure_attr = if is_https_request(&state.config, &headers) {
+            "; Secure"
+        } else {
+            ""
+        };
+        let cookie = format!(
+            "{TAKEOVER_CLAIM_COOKIE}={nonce}; Path=/takeover/{token}/; HttpOnly; SameSite=Strict{secure_attr}"
+        );
+        if let Ok(val) = axum::http::HeaderValue::from_str(&cookie) {
+            resp.headers_mut().insert(header::SET_COOKIE, val);
+        }
+    }
+
+    resp
 }
 
 async fn takeover_novnc_asset_handler(
@@ -1570,42 +1584,43 @@ async fn takeover_ws_handler(
     };
     let headers = &parts.headers;
     let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
-    let handle = match state.takeover.claim_ws(&token, claim.as_deref()).await {
-        Ok(h) => h,
+    let lease = match state.takeover.claim_ws(&token, claim.as_deref()).await {
+        Ok(l) => l,
         Err(e) => return takeover_err_response(e),
     };
 
     let (upstream_url, launcher_token) = match state
         .chromium_launcher
-        .vnc_ws_url(&handle.launcher_session_id)
+        .vnc_ws_url(&lease.handle.launcher_session_id)
     {
         Ok(v) => v,
         Err(e) => {
-            if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
-                state.finish_takeover_handle(&done).await;
-            }
+            state
+                .takeover
+                .release_ws(&lease.handle.token_hash, lease.conn_id)
+                .await;
             return scrubbed_error(&state, e);
         }
     };
 
     ws.protocols(["binary"]).on_upgrade(move |client_ws| {
-        proxy_takeover_ws(state, handle, client_ws, upstream_url, launcher_token)
+        proxy_takeover_ws(state, lease, client_ws, upstream_url, launcher_token)
     })
 }
 
 async fn proxy_takeover_ws(
     state: AppState,
-    handle: TakeoverHandle,
+    mut lease: crate::takeover::TakeoverWsLease,
     client_ws: WebSocket,
     upstream_url: String,
     launcher_token: Option<String>,
 ) {
+    let handle = lease.handle;
+    let conn_id = lease.conn_id;
     let mut req = match upstream_url.as_str().into_client_request() {
         Ok(r) => r,
         Err(_) => {
-            if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
-                state.finish_takeover_handle(&done).await;
-            }
+            state.takeover.release_ws(&handle.token_hash, conn_id).await;
             return;
         }
     };
@@ -1624,9 +1639,7 @@ async fn proxy_takeover_ws(
         Ok((s, _)) => s,
         Err(e) => {
             tracing::warn!(session_id = %handle.session_id, "failed to connect launcher VNC WS: {e}");
-            if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
-                state.finish_takeover_handle(&done).await;
-            }
+            state.takeover.release_ws(&handle.token_hash, conn_id).await;
             return;
         }
     };
@@ -1677,11 +1690,10 @@ async fn proxy_takeover_ws(
     tokio::select! {
         _ = c2u => {},
         _ = u2c => {},
+        _ = &mut lease.cancel_rx => {},
     }
 
-    if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
-        state.finish_takeover_handle(&done).await;
-    }
+    state.takeover.release_ws(&handle.token_hash, conn_id).await;
 }
 
 async fn takeover_done_handler(
@@ -1979,6 +1991,140 @@ async fn admin_secrets_handler(
             Err(e) => scrubbed_error(&state, e),
         },
     }
+}
+
+/// Passkey metadata visible to `client`: filtered by `allowed_profiles` in enforce mode.
+fn visible_passkeys(state: &AppState, client: &McpClientIdentity) -> Vec<PasskeyMetadata> {
+    let all = state.secrets.list_passkeys();
+    match state.mcp_auth.mode() {
+        McpAuthMode::Enforce => all
+            .into_iter()
+            .filter(|m| {
+                if client.allows_all() {
+                    return true;
+                }
+                m.profile
+                    .as_deref()
+                    .map(|p| client.allows_profile(p))
+                    .unwrap_or(false)
+            })
+            .collect(),
+        McpAuthMode::Log | McpAuthMode::Off => all,
+    }
+}
+
+fn deserialize_zeroizing_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<zeroize::Zeroizing<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    Ok(zeroize::Zeroizing::new(s))
+}
+
+fn no_store_response(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+enum AdminPasskeyReq {
+    Put {
+        rp_id: String,
+        credential_id: String,
+        #[serde(deserialize_with = "deserialize_zeroizing_string")]
+        private_key_pkcs8: zeroize::Zeroizing<String>,
+        #[serde(default)]
+        user_handle: Option<String>,
+        #[serde(default)]
+        user_name: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        sign_count: u32,
+        #[serde(default)]
+        profile: Option<String>,
+    },
+    Delete {
+        id: String,
+    },
+}
+
+async fn admin_list_passkeys_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return no_store_response(scrubbed_error(&state, e));
+    }
+    let passkeys = state.secrets.list_passkeys();
+    no_store_response(scrubbed_json(
+        &state,
+        StatusCode::OK,
+        &json!({ "passkeys": passkeys }),
+    ))
+}
+
+async fn admin_passkeys_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminPasskeyReq>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return no_store_response(scrubbed_error(&state, e));
+    }
+    let resp = match req {
+        AdminPasskeyReq::Put {
+            rp_id,
+            credential_id,
+            private_key_pkcs8,
+            user_handle,
+            user_name,
+            label,
+            sign_count,
+            profile,
+        } => {
+            let input = NewPasskey {
+                rp_id,
+                credential_id,
+                private_key_pkcs8,
+                user_handle,
+                user_name,
+                label,
+                sign_count,
+                profile,
+            };
+            match state.secrets.put_passkey(input) {
+                Ok(meta) => scrubbed_json(&state, StatusCode::OK, &json!({ "passkey": meta })),
+                Err(e) => scrubbed_error(&state, e),
+            }
+        }
+        AdminPasskeyReq::Delete { id } => match state.secrets.delete_passkey(&id) {
+            Ok(deleted) => scrubbed_json(&state, StatusCode::OK, &json!({ "deleted": deleted })),
+            Err(e) => scrubbed_error(&state, e),
+        },
+    };
+    no_store_response(resp)
+}
+
+async fn admin_delete_passkey_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return no_store_response(scrubbed_error(&state, e));
+    }
+    let resp = match state.secrets.delete_passkey(&id) {
+        Ok(deleted) => scrubbed_json(&state, StatusCode::OK, &json!({ "deleted": deleted })),
+        Err(e) => scrubbed_error(&state, e),
+    };
+    no_store_response(resp)
 }
 
 #[derive(Deserialize)]
@@ -2550,6 +2696,7 @@ async fn handle_mcp_tool_call(
             | "screenshot"
             | "click_at"
             | "secret_list"
+            | "list_passkeys"
             | "request_cookie_handoff"
             | "handoff_status"
             | "request_human_takeover"
@@ -2763,6 +2910,10 @@ async fn dispatch_mcp_tool(
         "secret_list" => {
             let list = visible_secrets(state, client);
             Ok(json!({ "secrets": list }))
+        }
+        "list_passkeys" => {
+            let list = visible_passkeys(state, client);
+            Ok(json!({ "passkeys": list }))
         }
         "request_cookie_handoff" => {
             let sid = req_str(args, "session_id")?;
@@ -3013,6 +3164,11 @@ fn mcp_tool_definitions() -> Value {
         {
             "name": "secret_list",
             "description": "List available secret handles, kinds, allowed_origins, and expiries (never returns plaintext values).",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "list_passkeys",
+            "description": "List configured WebAuthn passkey metadata (id, rp_id, user_name, label, sign_count, created_at, last_used_at, profile). Never returns private keys or raw credential IDs.",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
         },
         {
