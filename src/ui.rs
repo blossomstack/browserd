@@ -115,6 +115,25 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
     </div>
   </section>
 
+  <section class="card" id="takeover">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h2 style="margin:0">Human Takeover (noVNC)</h2>
+    </div>
+    <p style="margin:0 0 10px 0;font-size:0.84rem;color:var(--muted)">
+      Launch a short-lived, single-use interactive viewer for an active Chromium session (e.g. to solve a CAPTCHA or 2FA prompt). Agent actions pause until you tap <strong>Done — Resume Agent</strong>.
+    </p>
+    <div class="row">
+      <div>
+        <label for="tkSessionId">Chromium Session ID</label>
+        <input id="tkSessionId" class="mono" placeholder="Paste session_id…" autocomplete="off" />
+      </div>
+      <div style="flex:0 0 auto">
+        <button id="tkStartBtn" type="button">Start Takeover</button>
+      </div>
+    </div>
+    <div id="tkResult" style="margin-top:10px;font-size:0.86rem"></div>
+  </section>
+
   <section class="card" id="handoff">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
       <h2 style="margin:0">Cookie Handoff (Human Verification)</h2>
@@ -366,6 +385,12 @@ async function refreshHandoffs() {
       openLink.textContent = "Open Site";
       openLink.style.cssText = "padding:5px 10px;border-radius:6px;border:1px solid var(--accent);color:var(--accent);text-decoration:none;font-size:0.82rem";
 
+      const takeoverBtn = document.createElement("button");
+      takeoverBtn.type = "button";
+      takeoverBtn.className = "secondary";
+      takeoverBtn.textContent = "Takeover";
+      takeoverBtn.addEventListener("click", () => startTakeover(h.session_id));
+
       const fulfillBtn = document.createElement("button");
       fulfillBtn.type = "button";
       fulfillBtn.textContent = "Fulfill";
@@ -392,6 +417,7 @@ async function refreshHandoffs() {
       });
 
       actions.appendChild(openLink);
+      actions.appendChild(takeoverBtn);
       actions.appendChild(fulfillBtn);
       actions.appendChild(dismissBtn);
       box.appendChild(info);
@@ -499,6 +525,45 @@ $("pasteUrl").addEventListener("input", () => {
   }
 });
 
+async function startTakeover(sessionId) {
+  const tok = getToken();
+  if (!tok) { flash("Unlock with your admin token first.", true); return; }
+  const sid = (sessionId || "").trim();
+  if (!sid) { flash("Enter a Chromium session_id first.", true); return; }
+  const out = $("tkResult");
+  out.textContent = "Starting on-demand noVNC viewer…";
+  try {
+    const resp = await fetch("/admin/sessions/" + encodeURIComponent(sid) + "/takeover", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + tok },
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      out.textContent = "";
+      flash("Takeover failed: " + (data.error || resp.status), true);
+      return;
+    }
+    const url = data.takeover_url || data.relative_url;
+    out.innerHTML = "";
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = "Open Takeover Session (single-use link)";
+    a.style.cssText = "color:var(--accent);font-weight:600";
+    out.appendChild(a);
+    const meta = document.createElement("span");
+    meta.style.cssText = "margin-left:8px;color:var(--muted)";
+    meta.textContent = "(expires in " + (data.max_ttl_secs || 900) + "s, idle " + (data.idle_timeout_secs || 300) + "s)";
+    out.appendChild(meta);
+    flash("Takeover link ready (single-use).", false);
+  } catch (e) {
+    out.textContent = "";
+    flash("Takeover request failed.", true);
+  }
+}
+
+$("tkStartBtn").addEventListener("click", () => startTakeover($("tkSessionId").value));
 $("refreshBtn").addEventListener("click", refreshAll);
 syncAuthUi();
 refreshAll();

@@ -2,6 +2,9 @@
 bind = "127.0.0.1:8787"
 data_dir = "./data"
 idle_timeout_secs = 300
+# Optional public base URL for directly clickable noVNC human takeover links
+# (env: BROWSERD_PUBLIC_URL). When unset, derived from X-Forwarded-Proto/Host or relative.
+# public_url = "https://browserd.lan.tthh.ca"
 # admin_token = "change-me-or-set-BROWSERD_ADMIN_TOKEN"
 # vault_path = "./secrets.vault.json"
 # vault_passphrase = "change-me-or-set-BROWSERD_VAULT_PASSPHRASE"
@@ -62,6 +65,9 @@ idle_timeout_secs = 300
 max_sessions = 2
 # Idle timeout in seconds (env: BROWSERD_CHROMIUM_IDLE_TIMEOUT_SECS, default: 300)
 idle_timeout_secs = 300
+# Human takeover VNC idle timeout & hard max TTL in seconds (defaults: 300 / 900)
+takeover_idle_timeout_secs = 300
+takeover_max_ttl_secs = 900
 viewport_width = 1440
 viewport_height = 900
 # Keep equal to the sidecar's LAUNCHER_STARTUP_TIMEOUT_MS; browserd waits 2x + 15 s for a spawn.

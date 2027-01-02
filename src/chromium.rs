@@ -23,6 +23,7 @@ use crate::cdp_page::{
 };
 use crate::config::{ChromiumConfig, Config, EffectiveDomainProfile};
 use crate::distiller::{distill_html, DomSnapshot};
+use crate::downloads::{validate_download_filename, DownloadInfo, MAX_DOWNLOAD_BYTES};
 use crate::error::{BrowserError, Result};
 use crate::nav_guard::NavGuard;
 use crate::secrets::{canonical_origin, SecretBroker};
@@ -32,11 +33,24 @@ use crate::session_jar::{normalize_same_site, SessionJar, StoredCookie};
 pub struct LauncherSession {
     pub id: String,
     pub ws_url: String,
+    pub download_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CreateLauncherSessionResp {
     id: String,
+    #[serde(default)]
+    download_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListDownloadsResp {
+    downloads: Vec<DownloadInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteDownloadResp {
+    deleted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -280,6 +294,7 @@ impl ChromiumLauncherManager {
         Ok(LauncherSession {
             id: parsed.id,
             ws_url,
+            download_dir: parsed.download_dir,
         })
     }
 
@@ -302,6 +317,240 @@ impl ChromiumLauncherManager {
             }
         }
     }
+
+    /// Start on-demand loopback `x11vnc` for a sidecar Chromium session.
+    pub async fn start_vnc(&self, session_id: &str) -> Result<String> {
+        let base = self.base_url()?;
+        if !is_valid_session_id(session_id) {
+            return Err(BrowserError::InvalidArgument("invalid session id".into()));
+        }
+        let mut req = self
+            .ctl_http
+            .post(format!("{base}/sessions/{session_id}/vnc"));
+        if let Some(tok) = self.bearer_token() {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!("failed to reach chromium launcher: {e}"))
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or_else(|| format!("launcher returned HTTP {status}"));
+            return Err(BrowserError::ServiceUnavailable(format!(
+                "failed to start x11vnc: {detail}"
+            )));
+        }
+        build_ws_url(base, &format!("/vnc/{session_id}"))
+    }
+
+    /// Stop on-demand `x11vnc` for a sidecar Chromium session. Best-effort/idempotent.
+    pub async fn stop_vnc(&self, session_id: &str) {
+        if !is_valid_session_id(session_id) {
+            return;
+        }
+        if let Ok(base) = self.base_url() {
+            let mut req = self
+                .ctl_http
+                .delete(format!("{base}/sessions/{session_id}/vnc"));
+            if let Some(tok) = self.bearer_token() {
+                req = req.bearer_auth(tok);
+            }
+            if let Err(e) = req.send().await {
+                tracing::warn!(session_id = %session_id, "failed to stop launcher x11vnc: {e}");
+            }
+        }
+    }
+
+    /// Build the authenticated WebSocket URL for a session's VNC RFB bridge.
+    pub fn vnc_ws_url(&self, session_id: &str) -> Result<(String, Option<String>)> {
+        let base = self.base_url()?;
+        if !is_valid_session_id(session_id) {
+            return Err(BrowserError::InvalidArgument("invalid session id".into()));
+        }
+        Ok((
+            build_ws_url(base, &format!("/vnc/{session_id}"))?,
+            self.bearer_token().map(str::to_string),
+        ))
+    }
+
+    /// Fetch a static noVNC asset from the sidecar launcher.
+    pub async fn fetch_novnc_asset(&self, rel_path: &str) -> Result<(String, Vec<u8>)> {
+        if !is_safe_novnc_relpath(rel_path) {
+            return Err(BrowserError::InvalidArgument(
+                "invalid noVNC asset path".to_string(),
+            ));
+        }
+        let base = self.base_url()?;
+        let mut req = self.ctl_http.get(format!("{base}/novnc/{rel_path}"));
+        if let Some(tok) = self.bearer_token() {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!("failed to fetch noVNC asset: {e}"))
+        })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(BrowserError::ElementNotFound("asset not found".to_string()));
+        }
+        if !status.is_success() {
+            return Err(BrowserError::ServiceUnavailable(format!(
+                "launcher returned HTTP {status} for noVNC asset"
+            )));
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = resp.bytes().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!("failed to read noVNC asset: {e}"))
+        })?;
+        Ok((content_type, bytes.to_vec()))
+    }
+
+    /// List download metadata for a sidecar Chromium session (never file contents).
+    pub async fn list_downloads(&self, session_id: &str) -> Result<Vec<DownloadInfo>> {
+        let base = self.base_url()?;
+        if !is_valid_session_id(session_id) {
+            return Err(BrowserError::InvalidArgument("invalid session id".into()));
+        }
+        let mut req = self
+            .ctl_http
+            .get(format!("{base}/sessions/{session_id}/downloads"));
+        if let Some(tok) = self.bearer_token() {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!("failed to list downloads: {e}"))
+        })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !status.is_success() {
+            return Err(BrowserError::ServiceUnavailable(format!(
+                "launcher returned HTTP {status} listing downloads"
+            )));
+        }
+        let parsed: ListDownloadsResp = resp.json().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!("invalid downloads response: {e}"))
+        })?;
+        Ok(parsed.downloads)
+    }
+
+    /// Fetch raw bytes of a downloaded file from a sidecar Chromium session.
+    /// Enforces filename validation and [`MAX_DOWNLOAD_BYTES`].
+    pub async fn get_download(&self, session_id: &str, filename: &str) -> Result<Vec<u8>> {
+        validate_download_filename(filename)?;
+        let base = self.base_url()?;
+        if !is_valid_session_id(session_id) {
+            return Err(BrowserError::InvalidArgument("invalid session id".into()));
+        }
+        let encoded = urlencoding::encode(filename);
+        let mut req = self
+            .ctl_http
+            .get(format!("{base}/sessions/{session_id}/downloads/{encoded}"));
+        if let Some(tok) = self.bearer_token() {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!("failed to fetch download: {e}"))
+        })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(BrowserError::ElementNotFound(format!(
+                "download not found: {filename}"
+            )));
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Err(BrowserError::Forbidden(
+                "download refused (symlinks and non-regular files are forbidden)".to_string(),
+            ));
+        }
+        if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            return Err(BrowserError::PayloadTooLarge(format!(
+                "download exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+            )));
+        }
+        if !status.is_success() {
+            return Err(BrowserError::ServiceUnavailable(format!(
+                "launcher returned HTTP {status} fetching download"
+            )));
+        }
+        if let Some(len) = resp.content_length() {
+            if len > MAX_DOWNLOAD_BYTES {
+                return Err(BrowserError::PayloadTooLarge(format!(
+                    "download exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+                )));
+            }
+        }
+        let bytes = resp.bytes().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!("failed to read download body: {e}"))
+        })?;
+        if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+            return Err(BrowserError::PayloadTooLarge(format!(
+                "download exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+            )));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// Delete a downloaded file from a sidecar Chromium session.
+    pub async fn delete_download(&self, session_id: &str, filename: &str) -> Result<bool> {
+        validate_download_filename(filename)?;
+        let base = self.base_url()?;
+        if !is_valid_session_id(session_id) {
+            return Err(BrowserError::InvalidArgument("invalid session id".into()));
+        }
+        let encoded = urlencoding::encode(filename);
+        let mut req = self
+            .ctl_http
+            .delete(format!("{base}/sessions/{session_id}/downloads/{encoded}"));
+        if let Some(tok) = self.bearer_token() {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!("failed to delete download: {e}"))
+        })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Err(BrowserError::Forbidden(
+                "download delete refused (symlinks and non-regular files are forbidden)"
+                    .to_string(),
+            ));
+        }
+        if !status.is_success() {
+            return Err(BrowserError::ServiceUnavailable(format!(
+                "launcher returned HTTP {status} deleting download"
+            )));
+        }
+        let parsed: DeleteDownloadResp = resp.json().await.map_err(|e| {
+            BrowserError::ServiceUnavailable(format!("invalid delete download response: {e}"))
+        })?;
+        Ok(parsed.deleted)
+    }
+}
+
+fn is_safe_novnc_relpath(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains('?')
+        || rel.contains('#')
+        || rel.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    rel.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !seg.starts_with('.'))
 }
 
 fn is_valid_session_id(id: &str) -> bool {
@@ -491,6 +740,23 @@ impl ChromiumBackend {
         self.launcher_session_id = Some(launcher_session.id);
         self.cdp_session_id = cdp_session_id;
         self.client = Some(client);
+
+        // Configure per-session download directory via browser-level CDP.
+        if let (Some(ref dl_dir), Some(ref c)) = (&launcher_session.download_dir, &self.client) {
+            if let Err(e) = c
+                .call(
+                    "Browser.setDownloadBehavior",
+                    json!({
+                        "behavior": "allow",
+                        "downloadPath": dl_dir,
+                        "eventsEnabled": true,
+                    }),
+                )
+                .await
+            {
+                tracing::warn!("Browser.setDownloadBehavior failed: {e}");
+            }
+        }
 
         // NOTE: deliberately no `Runtime.enable` — it is a well-known CDP bot-detection
         // signal and `Runtime.evaluate` works without it.
@@ -1625,6 +1891,21 @@ impl BrowserBackend for ChromiumBackend {
             y,
         })
     }
+
+    fn launcher_session_id(&self) -> Option<&str> {
+        self.launcher_session_id.as_deref()
+    }
+
+    async fn ensure_chromium_for_takeover(&mut self) -> Result<String> {
+        self.ensure_connected().await?;
+        self.launcher_session_id
+            .clone()
+            .ok_or_else(|| BrowserError::ServiceUnavailable("no active chromium session".into()))
+    }
+
+    async fn sync_cookies_after_takeover(&self) {
+        self.sync_cookies_from_cdp().await;
+    }
 }
 
 #[cfg(test)]
@@ -1757,5 +2038,20 @@ mod tests {
             build_ws_url("https://chromium.internal/", "cdp/xyz").unwrap(),
             "wss://chromium.internal/cdp/xyz"
         );
+    }
+
+    #[test]
+    fn validates_novnc_relpath() {
+        assert!(is_safe_novnc_relpath("core/rfb.js"));
+        assert!(is_safe_novnc_relpath("vendor/pako/lib/zlib/inflate.js"));
+        assert!(!is_safe_novnc_relpath(""));
+        assert!(!is_safe_novnc_relpath("/core/rfb.js"));
+        assert!(!is_safe_novnc_relpath("../secret"));
+        assert!(!is_safe_novnc_relpath("core/../secret"));
+        assert!(!is_safe_novnc_relpath("core\\rfb.js"));
+        assert!(!is_safe_novnc_relpath("core/rfb.js?x=1"));
+        assert!(!is_safe_novnc_relpath("core/rfb.js#frag"));
+        assert!(!is_safe_novnc_relpath("core/rfb\0.js"));
+        assert!(!is_safe_novnc_relpath(".hidden"));
     }
 }

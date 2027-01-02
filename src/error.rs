@@ -53,6 +53,15 @@ pub enum BrowserError {
     #[error("too many requests: {0}")]
     TooManyRequests(String),
 
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    #[error("gone: {0}")]
+    Gone(String),
+
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
+
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
@@ -78,6 +87,9 @@ impl BrowserError {
                 StatusCode::FORBIDDEN
             }
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Gone(_) => StatusCode::GONE,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Http(_) | Self::Navigation(_) => StatusCode::BAD_GATEWAY,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,

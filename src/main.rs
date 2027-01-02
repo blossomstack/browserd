@@ -81,6 +81,10 @@ struct Cli {
     #[arg(long, env = "BROWSERD_CHROMIUM_IDLE_TIMEOUT_SECS")]
     chromium_idle_timeout_secs: Option<u64>,
 
+    /// Optional public base URL (e.g. https://browserd.lan.tthh.ca) for takeover links
+    #[arg(long, env = "BROWSERD_PUBLIC_URL")]
+    public_url: Option<String>,
+
     /// Run MCP JSON-RPC 2.0 server over stdin/stdout instead of HTTP
     #[arg(long)]
     mcp_stdio: bool,
@@ -464,6 +468,12 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(secs) = cli.chromium_idle_timeout_secs {
         cfg.chromium.idle_timeout_secs = secs;
+    }
+    if let Some(url) = cli.public_url {
+        let trimmed = url.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            cfg.server.public_url = Some(trimmed);
+        }
     }
     if cfg.secret_broker.mode != SecretBrokerMode::Off {
         let has_url = cfg

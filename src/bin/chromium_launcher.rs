@@ -15,7 +15,8 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio_tungstenite::connect_async;
@@ -24,11 +25,19 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use browserd::auth::constant_time_eq;
+use browserd::downloads::{
+    delete_download_file, list_downloads_in_dir, read_download_file, validate_download_filename,
+};
+use browserd::error::BrowserError;
 
 /// Prefix of per-session temp `--user-data-dir` directories (swept at startup).
 const USER_DATA_DIR_PREFIX: &str = "browserd-chromium-";
+/// Prefix of per-session download directories (swept at startup).
+const DOWNLOAD_DIR_PREFIX: &str = "browserd-dl-";
 /// Max time to wait for the Xvfb display socket to appear.
 const XVFB_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Max time to wait for x11vnc loopback RFB port to accept connections.
+const X11VNC_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -61,6 +70,26 @@ struct Cli {
     /// Xvfb binary path or name
     #[arg(long, env = "XVFB_BIN", default_value = "Xvfb")]
     xvfb_bin: String,
+
+    /// x11vnc binary path or name (spawned on-demand for human takeover)
+    #[arg(long, env = "X11VNC_BIN", default_value = "x11vnc")]
+    x11vnc_bin: String,
+
+    /// Idle timeout in seconds for an active human takeover x11vnc process
+    #[arg(long, env = "LAUNCHER_VNC_IDLE_TIMEOUT_SECS", default_value_t = 300)]
+    vnc_idle_timeout_secs: u64,
+
+    /// Hard max TTL in seconds for an active human takeover x11vnc process
+    #[arg(long, env = "LAUNCHER_VNC_MAX_TTL_SECS", default_value_t = 900)]
+    vnc_max_ttl_secs: u64,
+
+    /// Directory holding static noVNC web assets (served only via authenticated /novnc/*)
+    #[arg(long, env = "LAUNCHER_NOVNC_DIR", default_value = "/usr/share/novnc")]
+    novnc_dir: PathBuf,
+
+    /// Base directory for per-session downloads (defaults to <temp_dir>/downloads)
+    #[arg(long, env = "LAUNCHER_DOWNLOADS_DIR")]
+    downloads_dir: Option<PathBuf>,
 
     /// Default browser viewport width
     #[arg(long, env = "LAUNCHER_VIEWPORT_WIDTH", default_value_t = 1440)]
@@ -386,15 +415,34 @@ impl StderrTail {
     }
 }
 
+struct ManagedVnc {
+    x11vnc: ProcessGroupGuard,
+    rfb_addr: String,
+    started_at: Instant,
+    last_activity: Arc<Mutex<Instant>>,
+    idle_timeout: Duration,
+    max_ttl: Duration,
+}
+
+impl ManagedVnc {
+    fn is_expired_or_dead(&mut self, idle: Duration) -> bool {
+        self.x11vnc.has_exited()
+            || self.started_at.elapsed() >= self.max_ttl
+            || idle >= self.idle_timeout
+    }
+}
+
 struct ManagedChromiumSession {
     id: String,
     display: u32,
     upstream_ws_url: String,
-    // Field order matters for drop: kill Chromium before Xvfb, then remove the dir.
+    // Field order matters for drop: stop x11vnc before Chromium, then Xvfb, then temp dirs.
+    vnc: Option<ManagedVnc>,
     chromium: ProcessGroupGuard,
     xvfb: ProcessGroupGuard,
     #[allow(dead_code)] // held only for its Drop (removes the dir)
     user_data_dir: TempDirGuard,
+    download_dir: TempDirGuard,
     last_activity: Arc<Mutex<Instant>>,
     idle_timeout: Duration,
     created: Instant,
@@ -403,7 +451,19 @@ struct ManagedChromiumSession {
 }
 
 impl ManagedChromiumSession {
+    async fn stop_vnc(&mut self) {
+        if let Some(mut vnc) = self.vnc.take() {
+            vnc.x11vnc.shutdown().await;
+            tracing::info!(
+                session_id = %self.id,
+                xvfb_display = self.display,
+                "stopped on-demand x11vnc"
+            );
+        }
+    }
+
     async fn shutdown(mut self) {
+        self.stop_vnc().await;
         self.chromium.shutdown().await;
         self.xvfb.shutdown().await;
         tracing::info!(
@@ -411,7 +471,7 @@ impl ManagedChromiumSession {
             xvfb_display = self.display,
             "destroyed Chromium + Xvfb session"
         );
-        // TempDirGuard removes the user-data-dir on drop.
+        // TempDirGuard removes user-data-dir and download_dir on drop.
     }
 }
 
@@ -429,6 +489,11 @@ struct LauncherState {
     unclaimed_timeout: Duration,
     chromium_bin: String,
     xvfb_bin: String,
+    x11vnc_bin: String,
+    vnc_idle_timeout: Duration,
+    vnc_max_ttl: Duration,
+    novnc_dir: PathBuf,
+    downloads_dir: PathBuf,
     default_viewport_width: u32,
     default_viewport_height: u32,
     default_user_agent: Option<String>,
@@ -458,6 +523,10 @@ impl LauncherState {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let temp_dir = cli.temp_dir.clone().unwrap_or_else(std::env::temp_dir);
+        let downloads_dir = cli
+            .downloads_dir
+            .clone()
+            .unwrap_or_else(|| temp_dir.join("downloads"));
         Self {
             inner: Arc::new(Mutex::new(LauncherInner {
                 sessions: HashMap::new(),
@@ -469,6 +538,11 @@ impl LauncherState {
             unclaimed_timeout: Duration::from_secs(cli.unclaimed_timeout_secs),
             chromium_bin: cli.chromium_bin.clone(),
             xvfb_bin: cli.xvfb_bin.clone(),
+            x11vnc_bin: cli.x11vnc_bin.clone(),
+            vnc_idle_timeout: Duration::from_secs(cli.vnc_idle_timeout_secs.clamp(10, 86_400)),
+            vnc_max_ttl: Duration::from_secs(cli.vnc_max_ttl_secs.clamp(10, 86_400)),
+            novnc_dir: cli.novnc_dir.clone(),
+            downloads_dir,
             default_viewport_width: cli.viewport_width,
             default_viewport_height: cli.viewport_height,
             default_user_agent,
@@ -504,12 +578,25 @@ impl LauncherState {
     }
 
     /// Reap sessions that are idle, never claimed by a client, or whose Chromium/Xvfb died.
+    /// Also stops expired/dead per-session `x11vnc` processes without tearing down Chromium.
     async fn reap_idle_sessions(&self) -> usize {
         let mut to_reap = Vec::new();
+        let mut vnc_to_stop = Vec::new();
         {
             let mut inner = self.inner.lock().await;
             let mut expired_ids = Vec::new();
             for (id, sess) in inner.sessions.iter_mut() {
+                if let Some(ref mut vnc) = sess.vnc {
+                    let vnc_idle = vnc.last_activity.lock().await.elapsed();
+                    if vnc.is_expired_or_dead(vnc_idle) {
+                        if let Some(dead) = sess.vnc.take() {
+                            vnc_to_stop.push((id.clone(), dead));
+                        }
+                    } else {
+                        // Keep the Chromium session alive while a human takeover is active.
+                        *sess.last_activity.lock().await = Instant::now();
+                    }
+                }
                 let elapsed = sess.last_activity.lock().await.elapsed();
                 let crashed = sess.chromium.has_exited() || sess.xvfb.has_exited();
                 let unclaimed = !sess.claimed.load(Ordering::SeqCst)
@@ -529,6 +616,10 @@ impl LauncherState {
                     to_reap.push(sess);
                 }
             }
+        }
+        for (id, mut vnc) in vnc_to_stop {
+            vnc.x11vnc.shutdown().await;
+            tracing::info!(session_id = %id, "reaped expired/exited x11vnc");
         }
         let count = to_reap.len();
         for sess in to_reap {
@@ -551,14 +642,14 @@ impl LauncherState {
 
 /// Delete leftover per-session user-data-dirs (they hold Chromium's cookie DB) from a
 /// previous crash/SIGKILL of the launcher.
-fn sweep_stale_user_data_dirs(temp_dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+fn sweep_stale_dirs_with_prefix(root: &Path, prefix: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
     };
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with(USER_DATA_DIR_PREFIX)
+        if name.to_string_lossy().starts_with(prefix)
             && entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
             && std::fs::remove_dir_all(entry.path()).is_ok()
         {
@@ -566,6 +657,10 @@ fn sweep_stale_user_data_dirs(temp_dir: &Path) -> usize {
         }
     }
     removed
+}
+
+fn sweep_stale_user_data_dirs(temp_dir: &Path) -> usize {
+    sweep_stale_dirs_with_prefix(temp_dir, USER_DATA_DIR_PREFIX)
 }
 
 fn build_router(state: LauncherState) -> Router {
@@ -576,7 +671,18 @@ fn build_router(state: LauncherState) -> Router {
             post(create_session_handler).get(list_sessions_handler),
         )
         .route("/sessions/{id}", delete(delete_session_handler))
+        .route(
+            "/sessions/{id}/vnc",
+            post(start_vnc_handler).delete(stop_vnc_handler),
+        )
+        .route("/sessions/{id}/downloads", get(list_downloads_handler))
+        .route(
+            "/sessions/{id}/downloads/{filename}",
+            get(get_download_handler).delete(delete_download_handler),
+        )
         .route("/cdp/{id}", get(cdp_proxy_handler))
+        .route("/vnc/{id}", get(vnc_proxy_handler))
+        .route("/novnc/{*path}", get(novnc_asset_handler))
         .with_state(state)
 }
 
@@ -712,6 +818,9 @@ async fn create_session_handler(
 
     match task.await {
         Ok(Ok(())) => {
+            let download_dir = state
+                .downloads_dir
+                .join(format!("{DOWNLOAD_DIR_PREFIX}{session_id}"));
             tracing::info!(
                 session_id = %session_id,
                 xvfb_display = display_num,
@@ -724,6 +833,7 @@ async fn create_session_handler(
                 Json(json!({
                     "id": session_id,
                     "ws_path": format!("/cdp/{session_id}"),
+                    "download_dir": download_dir.to_string_lossy(),
                 })),
             )
                 .into_response()
@@ -775,6 +885,533 @@ async fn delete_session_handler(
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("session not found: {id}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn start_vnc_handler(
+    State(state): State<LauncherState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = state.verify_auth(&headers) {
+        return resp;
+    }
+
+    let (display, already_running, idle_secs, max_ttl_secs) = {
+        let mut inner = state.inner.lock().await;
+        let Some(sess) = inner.sessions.get_mut(&id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("session not found: {id}") })),
+            )
+                .into_response();
+        };
+        if let Some(ref mut vnc) = sess.vnc {
+            let vnc_idle = vnc.last_activity.lock().await.elapsed();
+            if !vnc.is_expired_or_dead(vnc_idle) {
+                *vnc.last_activity.lock().await = Instant::now();
+                *sess.last_activity.lock().await = Instant::now();
+                (
+                    sess.display,
+                    true,
+                    vnc.idle_timeout.as_secs(),
+                    vnc.max_ttl.as_secs(),
+                )
+            } else {
+                let mut dead = sess.vnc.take().unwrap();
+                drop(inner);
+                dead.x11vnc.shutdown().await;
+                return start_vnc_fresh(state, id).await;
+            }
+        } else {
+            (
+                sess.display,
+                false,
+                state.vnc_idle_timeout.as_secs(),
+                state.vnc_max_ttl.as_secs(),
+            )
+        }
+    };
+
+    if already_running {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "ws_path": format!("/vnc/{id}"),
+                "display": display,
+                "idle_timeout_secs": idle_secs,
+                "max_ttl_secs": max_ttl_secs,
+            })),
+        )
+            .into_response();
+    }
+
+    start_vnc_fresh(state, id).await
+}
+
+async fn start_vnc_fresh(state: LauncherState, id: String) -> Response {
+    let display_num = {
+        let inner = state.inner.lock().await;
+        let Some(sess) = inner.sessions.get(&id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("session not found: {id}") })),
+            )
+                .into_response();
+        };
+        sess.display
+    };
+
+    // Bind an ephemeral loopback port to pick a free port for x11vnc (never exposed off-host).
+    let rfb_port = match std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr().map(|a| a.port()))
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": format!("failed to allocate loopback RFB port: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let rfb_addr = format!("127.0.0.1:{rfb_port}");
+
+    let mut cmd = Command::new(&state.x11vnc_bin);
+    cmd.args([
+        "-display",
+        &format!(":{display_num}"),
+        "-localhost",
+        "-listen",
+        "127.0.0.1",
+        "-rfbport",
+        &rfb_port.to_string(),
+        "-nopw",
+        "-shared",
+        "-noxdamage",
+        "-forever",
+        "-quiet",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut x11vnc = match cmd.spawn() {
+        Ok(c) => ProcessGroupGuard::new(c),
+        Err(e) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": format!("failed to spawn x11vnc ('{}'): {e}", state.x11vnc_bin) })),
+            )
+                .into_response();
+        }
+    };
+
+    let deadline = Instant::now() + X11VNC_READY_TIMEOUT;
+    loop {
+        if x11vnc.has_exited() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "x11vnc exited immediately" })),
+            )
+                .into_response();
+        }
+        if TcpStream::connect(&rfb_addr).await.is_ok() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            x11vnc.shutdown().await;
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "x11vnc did not become ready on loopback" })),
+            )
+                .into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let now = Instant::now();
+    let vnc = ManagedVnc {
+        x11vnc,
+        rfb_addr,
+        started_at: now,
+        last_activity: Arc::new(Mutex::new(now)),
+        idle_timeout: state.vnc_idle_timeout,
+        max_ttl: state.vnc_max_ttl,
+    };
+
+    let previous = {
+        let mut inner = state.inner.lock().await;
+        let Some(sess) = inner.sessions.get_mut(&id) else {
+            drop(inner);
+            let mut v = vnc;
+            v.x11vnc.shutdown().await;
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("session not found: {id}") })),
+            )
+                .into_response();
+        };
+        *sess.last_activity.lock().await = Instant::now();
+        sess.vnc.replace(vnc)
+    };
+    if let Some(mut old) = previous {
+        old.x11vnc.shutdown().await;
+    }
+
+    tracing::info!(
+        session_id = %id,
+        xvfb_display = display_num,
+        "started on-demand loopback x11vnc"
+    );
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "ws_path": format!("/vnc/{id}"),
+            "display": display_num,
+            "idle_timeout_secs": state.vnc_idle_timeout.as_secs(),
+            "max_ttl_secs": state.vnc_max_ttl.as_secs(),
+        })),
+    )
+        .into_response()
+}
+
+async fn stop_vnc_handler(
+    State(state): State<LauncherState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = state.verify_auth(&headers) {
+        return resp;
+    }
+
+    let vnc = {
+        let mut inner = state.inner.lock().await;
+        let Some(sess) = inner.sessions.get_mut(&id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("session not found: {id}") })),
+            )
+                .into_response();
+        };
+        sess.vnc.take()
+    };
+
+    if let Some(mut v) = vnc {
+        v.x11vnc.shutdown().await;
+        tracing::info!(session_id = %id, "stopped on-demand x11vnc");
+    }
+
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn vnc_proxy_handler(
+    State(state): State<LauncherState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(resp) = state.verify_auth(&headers) {
+        return resp;
+    }
+
+    let lookup = {
+        let inner = state.inner.lock().await;
+        inner.sessions.get(&id).and_then(|s| {
+            let vnc = s.vnc.as_ref()?;
+            Some((
+                vnc.rfb_addr.clone(),
+                Arc::clone(&vnc.last_activity),
+                Arc::clone(&s.last_activity),
+            ))
+        })
+    };
+
+    let Some((rfb_addr, vnc_activity, sess_activity)) = lookup else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no active x11vnc for session" })),
+        )
+            .into_response();
+    };
+
+    *vnc_activity.lock().await = Instant::now();
+    *sess_activity.lock().await = Instant::now();
+    ws.protocols(["binary"]).on_upgrade(move |client_ws| {
+        proxy_vnc_ws(client_ws, rfb_addr, vnc_activity, sess_activity, id)
+    })
+}
+
+async fn proxy_vnc_ws(
+    client_ws: WebSocket,
+    rfb_addr: String,
+    vnc_activity: Arc<Mutex<Instant>>,
+    sess_activity: Arc<Mutex<Instant>>,
+    session_id: String,
+) {
+    let tcp = match TcpStream::connect(&rfb_addr).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(session_id = %session_id, "failed to connect loopback x11vnc RFB: {e}");
+            return;
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+    let (mut tcp_rx, mut tcp_tx) = tcp.into_split();
+    let (mut ws_tx, mut ws_rx) = client_ws.split();
+
+    let v_act = Arc::clone(&vnc_activity);
+    let s_act = Arc::clone(&sess_activity);
+    let ws_to_tcp = async move {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            match msg {
+                AxumWsMsg::Binary(data) => {
+                    let now = Instant::now();
+                    *v_act.lock().await = now;
+                    *s_act.lock().await = now;
+                    if tcp_tx.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                AxumWsMsg::Close(_) => break,
+                AxumWsMsg::Ping(_) | AxumWsMsg::Pong(_) | AxumWsMsg::Text(_) => {}
+            }
+        }
+        let _ = tcp_tx.shutdown().await;
+    };
+
+    let tcp_to_ws = async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match tcp_rx.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    let _ = ws_tx.close().await;
+                    break;
+                }
+                Ok(n) => {
+                    if ws_tx
+                        .send(AxumWsMsg::Binary(buf[..n].to_vec().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = ws_to_tcp => {},
+        _ = tcp_to_ws => {},
+    }
+}
+
+fn is_safe_novnc_relpath(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    rel.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !seg.starts_with('.'))
+}
+
+fn novnc_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn novnc_asset_handler(
+    State(state): State<LauncherState>,
+    headers: HeaderMap,
+    AxumPath(rel): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = state.verify_auth(&headers) {
+        return resp;
+    }
+    if !is_safe_novnc_relpath(&rel) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid asset path" })),
+        )
+            .into_response();
+    }
+    let root = match std::fs::canonicalize(&state.novnc_dir) {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "noVNC assets unavailable" })),
+            )
+                .into_response();
+        }
+    };
+    let candidate = root.join(&rel);
+    let canon = match std::fs::canonicalize(&candidate) {
+        Ok(c) if c.starts_with(&root) && c.is_file() => c,
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "asset not found" })),
+            )
+                .into_response();
+        }
+    };
+    match tokio::fs::read(&canon).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, novnc_content_type(&canon)),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "asset not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn session_download_dir(state: &LauncherState, id: &str) -> Option<PathBuf> {
+    let inner = state.inner.lock().await;
+    inner
+        .sessions
+        .get(id)
+        .map(|s| s.download_dir.path().to_path_buf())
+}
+
+async fn list_downloads_handler(
+    State(state): State<LauncherState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = state.verify_auth(&headers) {
+        return resp;
+    }
+    let Some(dir) = session_download_dir(&state, &id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("session not found: {id}") })),
+        )
+            .into_response();
+    };
+    match list_downloads_in_dir(&dir) {
+        Ok(downloads) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "downloads": downloads })),
+        )
+            .into_response(),
+        Err(e) => (e.status_code(), Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn get_download_handler(
+    State(state): State<LauncherState>,
+    headers: HeaderMap,
+    AxumPath((id, filename)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = state.verify_auth(&headers) {
+        return resp;
+    }
+    if let Err(e) = validate_download_filename(&filename) {
+        return (e.status_code(), Json(json!({ "error": e.to_string() }))).into_response();
+    }
+    let Some(dir) = session_download_dir(&state, &id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("session not found: {id}") })),
+        )
+            .into_response();
+    };
+    match read_download_file(&dir, &filename) {
+        Ok(bytes) => {
+            let disposition = format!("attachment; filename=\"{filename}\"");
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::CONTENT_DISPOSITION, disposition),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => (
+            e.status_code(),
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_download_handler(
+    State(state): State<LauncherState>,
+    headers: HeaderMap,
+    AxumPath((id, filename)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = state.verify_auth(&headers) {
+        return resp;
+    }
+    if let Err(e) = validate_download_filename(&filename) {
+        return (e.status_code(), Json(json!({ "error": e.to_string() }))).into_response();
+    }
+    let Some(dir) = session_download_dir(&state, &id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("session not found: {id}") })),
+        )
+            .into_response();
+    };
+    match delete_download_file(&dir, &filename) {
+        Ok(deleted) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "deleted": deleted })),
+        )
+            .into_response(),
+        Err(BrowserError::InvalidArgument(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(e) => (
+            e.status_code(),
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
     }
@@ -906,6 +1543,23 @@ async fn spawn_xvfb_and_chromium(
         .await
         .map_err(|e| format!("failed to create temp user-data-dir: {e}"))?;
 
+    let download_dir = TempDirGuard {
+        path: Some(
+            state
+                .downloads_dir
+                .join(format!("{DOWNLOAD_DIR_PREFIX}{}", p.session_id)),
+        ),
+    };
+    tokio::fs::create_dir_all(download_dir.path())
+        .await
+        .map_err(|e| format!("failed to create temp download_dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ =
+            std::fs::set_permissions(download_dir.path(), std::fs::Permissions::from_mode(0o700));
+    }
+
     let display = p.display;
     let display_arg = format!(":{display}");
     let screen_spec = format!("{}x{}x24", p.width, p.height);
@@ -1025,9 +1679,11 @@ async fn spawn_xvfb_and_chromium(
         id: p.session_id.clone(),
         display,
         upstream_ws_url,
+        vnc: None,
         chromium,
         xvfb,
         user_data_dir,
+        download_dir,
         last_activity: Arc::new(Mutex::new(Instant::now())),
         idle_timeout: p.idle_timeout,
         created: Instant::now(),
@@ -1076,11 +1732,19 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("LAUNCHER_TOKEN is unset: /sessions and /cdp/* are unauthenticated");
     }
     std::fs::create_dir_all(&state.temp_dir)?;
+    std::fs::create_dir_all(&state.downloads_dir)?;
     let swept = sweep_stale_user_data_dirs(&state.temp_dir);
     if swept > 0 {
         tracing::warn!(
             count = swept,
             "removed stale Chromium user-data-dirs from a previous run"
+        );
+    }
+    let swept_dl = sweep_stale_dirs_with_prefix(&state.downloads_dir, DOWNLOAD_DIR_PREFIX);
+    if swept_dl > 0 {
+        tracing::warn!(
+            count = swept_dl,
+            "removed stale per-session download dirs from a previous run"
         );
     }
     ensure_x11_socket_dir(&state.x_tmp_dir);
@@ -1154,6 +1818,11 @@ mod tests {
             unclaimed_timeout_secs: 60,
             chromium_bin: "nonexistent-chromium-bin".to_string(),
             xvfb_bin: "nonexistent-xvfb-bin".to_string(),
+            x11vnc_bin: "nonexistent-x11vnc-bin".to_string(),
+            vnc_idle_timeout_secs: 300,
+            vnc_max_ttl_secs: 900,
+            novnc_dir: PathBuf::from("/usr/share/novnc"),
+            downloads_dir: None,
             viewport_width: 1440,
             viewport_height: 900,
             user_agent: None,
@@ -1390,6 +2059,7 @@ exit 1
         let mut state = test_state(1, None);
         state.chromium_bin = chromium.display().to_string();
         state.xvfb_bin = xvfb.display().to_string();
+        state.downloads_dir = root.path().join("downloads");
         state.temp_dir = temp_dir;
         state.x_tmp_dir = x_tmp;
         state.startup_timeout_ms = startup_timeout_ms;

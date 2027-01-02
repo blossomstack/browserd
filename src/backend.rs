@@ -184,6 +184,16 @@ pub trait BrowserBackend: Send + Sync {
     async fn click_at(&mut self, _x: f64, _y: f64) -> Result<ClickAtResult> {
         Err(chromium_only("click_at"))
     }
+    /// Sidecar launcher session ID, when backed by Chromium.
+    fn launcher_session_id(&self) -> Option<&str> {
+        None
+    }
+    /// Ensure a live Chromium instance for human takeover and return its launcher session ID.
+    async fn ensure_chromium_for_takeover(&mut self) -> Result<String> {
+        Err(chromium_only("request_human_takeover"))
+    }
+    /// Sync cookies/storage back into the shared session jar after human takeover finishes.
+    async fn sync_cookies_after_takeover(&self) {}
 }
 
 /// Tier-0 Native Rust HTTP + DOM + Cookie Jar backend.
@@ -1136,6 +1146,30 @@ impl BrowserBackend for HybridBackend {
         };
         self.save_profile_if_enabled();
         Ok(res)
+    }
+
+    fn launcher_session_id(&self) -> Option<&str> {
+        match self.active_tier {
+            ActiveTier::Chromium => self.tier2.as_ref().and_then(|t| t.launcher_session_id()),
+            _ => None,
+        }
+    }
+
+    async fn ensure_chromium_for_takeover(&mut self) -> Result<String> {
+        if self.active_tier != ActiveTier::Chromium
+            && self.engine_override != Some(EngineMode::Chromium)
+        {
+            return Err(chromium_only("request_human_takeover"));
+        }
+        self.active_tier = ActiveTier::Chromium;
+        self.ensure_chromium().ensure_chromium_for_takeover().await
+    }
+
+    async fn sync_cookies_after_takeover(&self) {
+        if let Some(ref t2) = self.tier2 {
+            t2.sync_cookies_after_takeover().await;
+            self.save_profile_if_enabled();
+        }
     }
 }
 
