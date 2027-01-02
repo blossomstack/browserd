@@ -10,9 +10,9 @@ use crate::backend::{BrowserBackend, CookieInfo};
 use crate::cdp::{CdpClient, LightpandaProcessManager};
 use crate::cdp_page::{
     check_action_result, check_guard_violation, check_inject_result, click_js,
-    default_extra_headers_params, inject_value_js, install_guard_bootstrap, parse_ref_index,
+    default_extra_headers_params, inject_value_js, install_guard_bootstrap, interactive_els_js,
     resource_types_to_blocked_patterns, start_request_interceptor, submit_js, GuardWorld,
-    SecretFillGuard, GUARD_VIOLATION_JS, INTERACTIVE_SELECTOR,
+    RefTarget, SecretFillGuard, GUARD_VIOLATION_JS,
 };
 use crate::config::{Config, EffectiveDomainProfile};
 use crate::distiller::{distill_html, DomSnapshot};
@@ -321,7 +321,7 @@ impl LightpandaBackend {
         let mut values = self.filled_values.clone();
         let js = format!(
             r#"(function() {{
-                const els = document.querySelectorAll({selector:?});
+                {els}
                 const out = {{}};
                 for (let i = 0; i < els.length; i++) {{
                     const el = els[i];
@@ -334,7 +334,7 @@ impl LightpandaBackend {
                 }}
                 return JSON.stringify(out);
             }})()"#,
-            selector = INTERACTIVE_SELECTOR
+            els = interactive_els_js()
         );
         if let Ok(raw) = self.eval_string(&js).await {
             if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
@@ -395,7 +395,8 @@ impl LightpandaBackend {
         value: &str,
         guard: Option<&SecretFillGuard>,
     ) -> Result<()> {
-        let js = inject_value_js(parse_ref_index(ref_id)?, value, guard, GuardWorld::Main)?;
+        let target = RefTarget::resolve(self.current_snapshot.as_ref(), ref_id)?;
+        let js = inject_value_js(&target, value, guard, GuardWorld::Main)?;
         check_inject_result(ref_id, &self.eval_string(&js).await?)
     }
 
@@ -468,11 +469,13 @@ impl BrowserBackend for LightpandaBackend {
     async fn click(&mut self, ref_id: &str) -> Result<DomSnapshot> {
         self.ensure_connected().await?;
         self.report_guard_violation().await?;
-        let idx = parse_ref_index(ref_id)?;
+        let target = RefTarget::resolve(self.current_snapshot.as_ref(), ref_id)?;
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
-        let res = self.eval_string(&click_js(idx, GuardWorld::Main)).await?;
+        let res = self
+            .eval_string(&click_js(&target, GuardWorld::Main))
+            .await?;
         check_action_result(Some(ref_id), &res)?;
 
         Self::wait_for_load_event(&mut events, 1_500).await;
@@ -556,8 +559,12 @@ impl BrowserBackend for LightpandaBackend {
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
-        let idx = ref_id.map(parse_ref_index).transpose()?;
-        let res = self.eval_string(&submit_js(idx, GuardWorld::Main)).await?;
+        let target = ref_id
+            .map(|r| RefTarget::resolve(self.current_snapshot.as_ref(), r))
+            .transpose()?;
+        let res = self
+            .eval_string(&submit_js(target.as_ref(), GuardWorld::Main))
+            .await?;
         check_action_result(ref_id, &res)?;
 
         Self::wait_for_load_event(&mut events, 2_000).await;

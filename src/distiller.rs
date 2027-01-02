@@ -140,8 +140,15 @@ pub fn distill_html(
         }
     }
 
+    let mut elements_by_id: HashMap<&str, ElementRef<'_>> = HashMap::new();
+    for e in doc.tree.nodes().filter_map(ElementRef::wrap) {
+        if let Some(id) = e.value().id() {
+            elements_by_id.entry(id).or_insert(e);
+        }
+    }
+
     let mut ctx = WalkContext {
-        doc: &doc,
+        elements_by_id,
         elements: Vec::new(),
         forms: Vec::new(),
         html_default_values: HashMap::new(),
@@ -177,7 +184,8 @@ pub fn distill_html(
 }
 
 struct WalkContext<'a> {
-    doc: &'a Html,
+    /// First element with each `id` (like `getElementById`), for `aria-labelledby`.
+    elements_by_id: HashMap<&'a str, ElementRef<'a>>,
     elements: Vec<InteractiveElement>,
     forms: Vec<FormInfo>,
     html_default_values: HashMap<String, String>,
@@ -542,7 +550,13 @@ fn matches_interactive(el: &ElementRef<'_>) -> bool {
 /// page's `querySelectorAll(INTERACTIVE_SELECTOR)`.
 fn push_nested_interactive(el: &ElementRef<'_>, form: Option<usize>, ctx: &mut WalkContext<'_>) {
     for d in el.descendants().skip(1).filter_map(ElementRef::wrap) {
-        if !matches_interactive(&d) {
+        // Like the walk (and the page's `closest("svg")` filter): nothing in a skipped
+        // subtree (e.g. `<svg>`) gets a ref.
+        let skipped = std::iter::once(d)
+            .chain(d.ancestors().filter_map(ElementRef::wrap))
+            .take_while(|a| a.id() != el.id())
+            .any(|a| is_skipped_tag(&a.value().name().to_ascii_lowercase()));
+        if skipped || !matches_interactive(&d) {
             continue;
         }
         let kind = widget_kind(&d).unwrap_or(match d.value().name() {
@@ -566,10 +580,12 @@ fn push_widget(
     ctx: &mut WalkContext<'_>,
 ) {
     let ref_id = ctx.alloc_ref();
+    let secret_filled = ctx.secret_filled_refs.contains(&ref_id);
     let v = el.value();
     let text = collapse_ws(&el.text().collect::<Vec<_>>().join(" "));
     let label = widget_label(el, ctx);
     let value = match kind {
+        _ if secret_filled => None,
         ElementKind::Combobox | ElementKind::Listbox if v.name() != "input" => {
             Some(text).filter(|t| !t.is_empty() && Some(t) != label.as_ref())
         }
@@ -607,7 +623,7 @@ fn push_widget(
         href: v.attr("href").map(|h| h.trim().to_string()),
         form_index: form,
         value,
-        secret_filled: false,
+        secret_filled,
         options: Vec::new(),
         state: state.map(str::to_string),
     });
@@ -625,13 +641,7 @@ fn widget_label(el: &ElementRef<'_>, ctx: &WalkContext<'_>) -> Option<String> {
     if let Some(ids) = el.value().attr("aria-labelledby") {
         let mut parts = Vec::new();
         for id in ids.split_whitespace().take(8) {
-            if let Some(t) = ctx
-                .doc
-                .tree
-                .nodes()
-                .filter_map(ElementRef::wrap)
-                .find(|e| e.value().id() == Some(id))
-            {
+            if let Some(t) = ctx.elements_by_id.get(id) {
                 let s = collapse_ws(&t.text().collect::<Vec<_>>().join(" "));
                 if !s.is_empty() {
                     parts.push(s);
@@ -956,6 +966,40 @@ mod tests {
         assert!(tree.contains("[option selected] Web application"));
     }
 
+    /// A chart with a menu button and an option inside `<svg>` before the real buttons.
+    const SVG_PAGE: &str = r##"<html><body>
+        <svg><g role="button" aria-haspopup="true"><text>Export</text></g>
+          <g role="option" aria-selected="true"></g><a href="#point">p</a>
+          <foreignObject><button name="in-svg">x</button></foreignObject></svg>
+        <button name="delete">Delete</button><button name="keep">Keep</button>
+        </body></html>"##;
+
+    /// SVG content gets no refs, so `@1` is the first button after the chart.
+    #[test]
+    fn svg_widgets_do_not_shift_refs() {
+        let url = Url::parse("https://example.test/").unwrap();
+        let out = distill_html(&url, SVG_PAGE, &HashMap::new(), &HashSet::new());
+        let els: Vec<(&str, Option<&str>)> = out
+            .snapshot
+            .elements
+            .iter()
+            .map(|e| (e.ref_id.as_str(), e.name.as_deref()))
+            .collect();
+        assert_eq!(els, [("@1", Some("delete")), ("@2", Some("keep"))]);
+    }
+
+    /// Inputs nested in a `<button>` get refs; a secret fill into one is reported.
+    #[test]
+    fn nested_input_reports_secret_filled() {
+        let url = Url::parse("https://example.test/").unwrap();
+        let html = r#"<button>b<input name="code" value="v"></button>"#;
+        let filled = HashSet::from(["@2".to_string()]);
+        let out = distill_html(&url, html, &HashMap::new(), &filled);
+        let el = &out.snapshot.elements[1];
+        assert_eq!(el.name.as_deref(), Some("code"));
+        assert!(el.secret_filled && el.value.is_none());
+    }
+
     /// Refs are indexes into the page's `querySelectorAll(INTERACTIVE_SELECTOR)`: the
     /// distiller must give one ref to exactly those elements, in the same order.
     #[test]
@@ -969,14 +1013,24 @@ mod tests {
                <button><span role="option">in button</span><input name="in-btn"></button>
                <div aria-haspopup="dialog"><span aria-haspopup="true">inner</span></div>
                </body></html>"#,
+            SVG_PAGE,
+            r#"<html><body><button><svg role="option"><g aria-haspopup="true"></g></svg>
+               <span role="option">x</span></button><select><option>a</option></select>
+               </body></html>"#,
         ];
         for html in pages {
             let url = Url::parse("https://example.test/").unwrap();
             let out = distill_html(&url, html, &HashMap::new(), &HashSet::new());
             let doc = Html::parse_document(html);
             let sel = Selector::parse(INTERACTIVE_SELECTOR).unwrap();
+            // The page side drops matches with `el.closest("svg")`.
             let page: Vec<String> = doc
                 .select(&sel)
+                .filter(|e| {
+                    !std::iter::once(*e)
+                        .chain(e.ancestors().filter_map(ElementRef::wrap))
+                        .any(|a| a.value().name() == "svg")
+                })
                 .map(|e| e.value().name().to_string())
                 .collect();
             let refs: Vec<String> = out

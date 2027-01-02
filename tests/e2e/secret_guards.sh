@@ -236,6 +236,19 @@ click 200 "$opt"
 jq -e --arg r "$combo" '.elements[] | select(.ref_id == $r) | .value == "Web application"' "$body" >/dev/null ||
   { echo "FAIL: option not picked:"; jq -r .tree "$body"; exit 1; }
 
+echo "== [$ENGINE] interactive elements inside <svg> don't shift refs; a shifted ref is refused"
+nav "$A/svg-refs.html"
+keep=$(ref keep)
+click 200 "$keep"
+jq -e '.title == "Clicked keep"' "$body" >/dev/null ||
+  { echo "FAIL: click $keep hit another element:"; jq '{title, tree}' "$body"; exit 1; }
+click 200 "$(ref arm)"
+keep=$(ref keep)
+sleep 5
+click 400 "$keep"
+because "stale ref"
+still_on "Clicked keep"
+
 for how in push isproto target getters symbol; do
   echo "== [$ENGINE] page script patches natives ($how), then submits the secret -> still blocked"
   nav "$A/tamper.html?how=$how"

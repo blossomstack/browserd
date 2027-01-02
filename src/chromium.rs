@@ -15,11 +15,11 @@ use crate::cdp::CdpClient;
 use crate::cdp_page::{
     check_action_result, check_guard_violation, check_inject_result, check_mask_result,
     check_verify_result, click_at_check_js, click_js, default_extra_headers_params,
-    enable_request_interception, inject_value_js, install_guard_bootstrap, parse_ref_index,
-    resource_types_to_blocked_patterns, screenshot_mask_js, start_request_interceptor, submit_js,
-    GuardWorld, SecretFillGuard, DOM_SETTLE_JS, FRAMES_GUARD_VIOLATION_JS, GUARD_KEY, GUARD_WORLD,
-    INTERACTIVE_SELECTOR, MAX_CAPTURE_PIXELS, PAGE_METRICS_JS, SCREENSHOT_UNMASK_JS,
-    SCREENSHOT_VERIFY_JS,
+    enable_request_interception, inject_value_js, install_guard_bootstrap, interactive_els_js,
+    parse_ref_index, resource_types_to_blocked_patterns, screenshot_mask_js,
+    start_request_interceptor, submit_js, GuardWorld, RefTarget, SecretFillGuard, DOM_SETTLE_JS,
+    FRAMES_GUARD_VIOLATION_JS, GUARD_KEY, GUARD_WORLD, MAX_CAPTURE_PIXELS, PAGE_METRICS_JS,
+    SCREENSHOT_UNMASK_JS, SCREENSHOT_VERIFY_JS,
 };
 use crate::config::{ChromiumConfig, Config, EffectiveDomainProfile};
 use crate::distiller::{distill_html, DomSnapshot};
@@ -1419,7 +1419,7 @@ impl ChromiumBackend {
         let mut values = self.filled_values.clone();
         let js = format!(
             r#"(function() {{
-                const els = document.querySelectorAll({selector:?});
+                {els}
                 const out = {{}};
                 for (let i = 0; i < els.length; i++) {{
                     const el = els[i];
@@ -1432,7 +1432,7 @@ impl ChromiumBackend {
                 }}
                 return JSON.stringify(out);
             }})()"#,
-            selector = INTERACTIVE_SELECTOR
+            els = interactive_els_js()
         );
         if let Ok(raw) = self.eval_string(&js).await {
             if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
@@ -1521,7 +1521,8 @@ impl ChromiumBackend {
         value: &str,
         guard: Option<&SecretFillGuard>,
     ) -> Result<()> {
-        let js = inject_value_js(parse_ref_index(ref_id)?, value, guard, GuardWorld::Isolated)?;
+        let target = RefTarget::resolve(self.current_snapshot.as_ref(), ref_id)?;
+        let js = inject_value_js(&target, value, guard, GuardWorld::Isolated)?;
         check_inject_result(ref_id, &self.eval_guard(&js).await?)
     }
 
@@ -2103,12 +2104,12 @@ impl BrowserBackend for ChromiumBackend {
     async fn click(&mut self, ref_id: &str) -> Result<DomSnapshot> {
         self.ensure_live_page().await?;
         self.report_guard_violation().await?;
-        let idx = parse_ref_index(ref_id)?;
+        let target = RefTarget::resolve(self.current_snapshot.as_ref(), ref_id)?;
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
         let res = self
-            .eval_guard(&click_js(idx, GuardWorld::Isolated))
+            .eval_guard(&click_js(&target, GuardWorld::Isolated))
             .await?;
         check_action_result(Some(ref_id), &res)?;
 
@@ -2200,9 +2201,11 @@ impl BrowserBackend for ChromiumBackend {
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
-        let idx = ref_id.map(parse_ref_index).transpose()?;
+        let target = ref_id
+            .map(|r| RefTarget::resolve(self.current_snapshot.as_ref(), r))
+            .transpose()?;
         let res = self
-            .eval_guard(&submit_js(idx, GuardWorld::Isolated))
+            .eval_guard(&submit_js(target.as_ref(), GuardWorld::Isolated))
             .await?;
         check_action_result(ref_id, &res)?;
 
