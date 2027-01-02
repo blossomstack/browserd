@@ -7,7 +7,7 @@ use axum::extract::ConnectInfo;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use futures_util::{SinkExt, StreamExt};
@@ -200,9 +200,10 @@ impl AppState {
         profile: Option<String>,
         engine: Option<EngineMode>,
         owner_client: Option<String>,
-        engine_policy: SessionEnginePolicy,
+        mut engine_policy: SessionEnginePolicy,
         grant: Option<SessionGrant>,
     ) -> Result<String> {
+        engine_policy.profile = profile.clone();
         if engine == Some(EngineMode::Chromium) && !self.chromium_launcher.is_configured() {
             return Err(BrowserError::ServiceUnavailable(
                 "chromium engine is not configured (set [chromium].launcher_url or BROWSERD_CHROMIUM_URL)".to_string(),
@@ -848,7 +849,10 @@ pub fn build_router(state: AppState) -> Router {
             "/admin/passkeys",
             get(admin_list_passkeys_handler).post(admin_passkeys_handler),
         )
-        .route("/admin/passkeys/{id}", delete(admin_delete_passkey_handler))
+        .route(
+            "/admin/passkeys/{id}",
+            patch(admin_update_passkey_handler).delete(admin_delete_passkey_handler),
+        )
         .route("/admin/cookies", post(admin_cookies_handler))
         .route(
             "/admin/sessions",
@@ -2128,11 +2132,27 @@ enum AdminPasskeyReq {
         #[serde(default)]
         sign_count: u32,
         #[serde(default)]
+        backup_eligibility: Option<bool>,
+        #[serde(default)]
+        backup_state: Option<bool>,
+        #[serde(default)]
+        profile: Option<String>,
+    },
+    #[serde(rename = "set_profile")]
+    SetProfile {
+        id: String,
+        #[serde(default)]
         profile: Option<String>,
     },
     Delete {
         id: String,
     },
+}
+
+#[derive(Deserialize)]
+struct UpdatePasskeyReq {
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 async fn admin_list_passkeys_handler(
@@ -2167,6 +2187,8 @@ async fn admin_passkeys_handler(
             user_name,
             label,
             sign_count,
+            backup_eligibility,
+            backup_state,
             profile,
         } => {
             let input = NewPasskey {
@@ -2177,6 +2199,8 @@ async fn admin_passkeys_handler(
                 user_name,
                 label,
                 sign_count,
+                backup_eligibility,
+                backup_state,
                 profile,
             };
             match state.secrets.put_passkey(input) {
@@ -2184,10 +2208,44 @@ async fn admin_passkeys_handler(
                 Err(e) => scrubbed_error(&state, e),
             }
         }
+        AdminPasskeyReq::SetProfile { id, profile } => {
+            match state.secrets.set_passkey_profile(&id, profile) {
+                Ok(Some(meta)) => {
+                    scrubbed_json(&state, StatusCode::OK, &json!({ "passkey": meta }))
+                }
+                Ok(None) => scrubbed_json(
+                    &state,
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": format!("passkey '{id}' not found") }),
+                ),
+                Err(e) => scrubbed_error(&state, e),
+            }
+        }
         AdminPasskeyReq::Delete { id } => match state.secrets.delete_passkey(&id) {
             Ok(deleted) => scrubbed_json(&state, StatusCode::OK, &json!({ "deleted": deleted })),
             Err(e) => scrubbed_error(&state, e),
         },
+    };
+    no_store_response(resp)
+}
+
+async fn admin_update_passkey_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdatePasskeyReq>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return no_store_response(scrubbed_error(&state, e));
+    }
+    let resp = match state.secrets.set_passkey_profile(&id, req.profile) {
+        Ok(Some(meta)) => scrubbed_json(&state, StatusCode::OK, &json!({ "passkey": meta })),
+        Ok(None) => scrubbed_json(
+            &state,
+            StatusCode::NOT_FOUND,
+            &json!({ "error": format!("passkey '{id}' not found") }),
+        ),
+        Err(e) => scrubbed_error(&state, e),
     };
     no_store_response(resp)
 }
@@ -3425,7 +3483,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "list_passkeys",
-            "description": "List configured WebAuthn passkey metadata (id, rp_id, user_name, label, sign_count, created_at, last_used_at, profile). Never returns private keys or raw credential IDs.",
+            "description": "List configured WebAuthn passkey metadata (id, rp_id, user_name, label, sign_count, backup_eligibility, backup_state, created_at, last_used_at, profile). Passkeys are strictly isolated by (profile, rp_id): only passkeys matching the active session's profile are injected; unscoped passkeys (no profile) are never injected. Never returns private keys or raw credential IDs.",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
         },
         {

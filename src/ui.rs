@@ -251,7 +251,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
   <section class="card" id="passkeys">
     <h2>Passkeys (WebAuthn / CTAP2 — Encrypted Vault, Metadata Only)</h2>
     <p style="margin:0 0 12px 0;font-size:0.84rem;color:var(--muted)">
-      Passkeys registered during Chromium human takeover are automatically persisted encrypted in <span class="mono">secrets.vault.json</span> and injected strictly for their matching <span class="mono">rp_id</span>. Private keys are never returned or displayed.
+      Passkeys registered during Chromium human takeover are automatically persisted encrypted in <span class="mono">secrets.vault.json</span> and injected strictly when both <span class="mono">profile</span> and <span class="mono">rp_id</span> match the session. Unscoped passkeys (no profile) and ephemeral sessions are never injected. Private keys are never returned or displayed.
     </p>
     <table style="margin-bottom:14px">
       <thead>
@@ -285,7 +285,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       </div>
       <div class="row" style="margin-bottom:10px">
         <div>
-          <label for="pkProfile">Profile (optional — required in enforce mode)</label>
+          <label for="pkProfile">Profile (required for injection)</label>
           <input id="pkProfile" class="mono" placeholder="default" />
         </div>
         <div>
@@ -433,18 +433,53 @@ async function refreshPasskeys() {
         <td></td>
         <td class="mono"></td>
         <td></td>
-        <td class="mono"></td>
+        <td></td>
         <td><button type="button" class="danger">Delete</button></td>
       `;
       tr.children[0].textContent = p.rp_id;
       tr.children[1].textContent = display;
       tr.children[2].textContent = String(p.sign_count ?? 0);
       tr.children[3].textContent = lastUsed;
-      tr.children[4].textContent = p.profile || "*";
+      const profCell = tr.children[4];
+      const profWrap = document.createElement("div");
+      profWrap.style.cssText = "display:flex;gap:6px;align-items:center";
+      const profInput = document.createElement("input");
+      profInput.className = "mono";
+      profInput.style.cssText = "min-width:120px;padding:4px 6px;font-size:0.8rem";
+      profInput.placeholder = "(unscoped)";
+      profInput.value = p.profile || "";
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.textContent = "Save";
+      saveBtn.style.cssText = "padding:4px 8px;font-size:0.78rem";
+      saveBtn.addEventListener("click", () => updatePasskeyProfile(p.id, profInput.value.trim() || null));
+      profWrap.appendChild(profInput);
+      profWrap.appendChild(saveBtn);
+      profCell.appendChild(profWrap);
+      if (!p.profile) {
+        const warn = document.createElement("div");
+        warn.style.cssText = "font-size:0.72rem;color:var(--warn);margin-top:2px";
+        warn.textContent = "unscoped — never injected";
+        profCell.appendChild(warn);
+      }
       tr.children[5].firstChild.addEventListener("click", () => deletePasskey(p.id, p.rp_id));
       tbody.appendChild(tr);
     }
   } catch (_) {}
+}
+
+async function updatePasskeyProfile(id, profile) {
+  const tok = getToken();
+  if (!tok) { flash("Unlock with admin token first.", true); return; }
+  const resp = await fetch("/admin/passkeys/" + encodeURIComponent(id), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + tok },
+    body: JSON.stringify({ profile })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) { flash(data.error || "Update passkey profile failed", true); return; }
+  flash("Updated passkey profile to '" + (data.passkey?.profile || "(unscoped)") + "'.", false);
+  refreshPasskeys();
 }
 
 async function deletePasskey(id, rpId) {

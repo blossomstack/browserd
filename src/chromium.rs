@@ -1047,7 +1047,7 @@ impl ChromiumBackend {
                             continue;
                         }
                         if let Some(cred) = ev.params.get("credential") {
-                            persist_cdp_credential_asserted(&secrets, cred);
+                            persist_cdp_credential_asserted(&secrets, cred, passkey_profile.as_deref());
                         }
                     }
                 }
@@ -1114,10 +1114,24 @@ impl ChromiumBackend {
             }
         }
 
-        // 3. Inject vault passkeys whose rp_id strictly matches `host` and pass profile policy.
-        let matching = self.secrets.passkeys_for_host(host);
+        // 3. Inject vault passkeys strictly scoped to `(profile, rp_id)`.
+        // Fails closed: ephemeral sessions (`passkey_profile == None`) receive ZERO passkeys.
+        let Some(active_profile) = self
+            .passkey_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return;
+        };
+        if !self.allows_passkey_profile(Some(active_profile)) {
+            return;
+        }
+        let matching = self.secrets.passkeys_for_host(Some(active_profile), host);
         for cred in matching {
-            if !self.allows_passkey_profile(cred.profile.as_deref()) {
+            if cred.profile.as_deref() != Some(active_profile)
+                || !self.allows_passkey_profile(cred.profile.as_deref())
+            {
                 continue;
             }
             let key = (cred.rp_id.clone(), cred.credential_id_key.clone());
@@ -1137,7 +1151,12 @@ impl ChromiumBackend {
                 "signCount": cred.sign_count,
                 "userHandle": cred.user_handle_b64.clone().unwrap_or_default(),
             });
-            // Keep backup flags unset unless needed; Chromium defaults handle CTAP2 properly.
+            if let Some(be) = cred.backup_eligibility {
+                cred_obj["backupEligibility"] = json!(be);
+            }
+            if let Some(bs) = cred.backup_state {
+                cred_obj["backupState"] = json!(bs);
+            }
             if cred_obj["userHandle"].as_str() == Some("") {
                 // Some Chromium versions require a non-empty userHandle for resident credentials.
                 cred_obj.as_object_mut().unwrap().remove("userHandle");
@@ -1158,6 +1177,7 @@ impl ChromiumBackend {
                     }
                     tracing::info!(
                         rp_id = %cred.rp_id,
+                        profile = %active_profile,
                         sign_count = cred.sign_count,
                         "injected passkey into virtual authenticator"
                     );
@@ -1166,6 +1186,7 @@ impl ChromiumBackend {
                     // Never log credential material or private key.
                     tracing::warn!(
                         rp_id = %cred.rp_id,
+                        profile = %active_profile,
                         "WebAuthn.addCredential failed: {e}"
                     );
                 }
@@ -1175,7 +1196,16 @@ impl ChromiumBackend {
 
     /// Poll `WebAuthn.getCredentials` and persist any newly registered passkeys or
     /// incremented `signCount` values back to the encrypted vault.
+    /// Ephemeral sessions (`passkey_profile == None`) never persist passkeys.
     async fn sync_passkeys_from_cdp(&self) {
+        let Some(active_profile) = self
+            .passkey_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return;
+        };
         if self.live_client().is_none() {
             return;
         }
@@ -1205,7 +1235,7 @@ impl ChromiumBackend {
                 &self.secrets,
                 &self.virtual_auth,
                 cred,
-                self.passkey_profile.as_deref(),
+                Some(active_profile),
             );
         }
     }
@@ -2235,6 +2265,7 @@ impl BrowserBackend for ChromiumBackend {
 }
 
 /// Persist a credential reported by `WebAuthn.credentialAdded` or `WebAuthn.getCredentials`.
+/// Ephemeral sessions (`profile == None` or empty) never persist passkeys to the vault.
 /// Never logs private key material or raw credential IDs.
 fn persist_cdp_credential_added(
     secrets: &SecretBroker,
@@ -2242,6 +2273,10 @@ fn persist_cdp_credential_added(
     cred: &Value,
     profile: Option<&str>,
 ) {
+    let Some(active_profile) = profile.map(str::trim).filter(|p| !p.is_empty()) else {
+        tracing::debug!("skipping passkey persistence for ephemeral session");
+        return;
+    };
     let Some(rp_id_raw) = cred.get("rpId").and_then(Value::as_str) else {
         return;
     };
@@ -2260,6 +2295,8 @@ fn persist_cdp_credential_added(
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .min(u32::MAX as u64) as u32;
+    let backup_eligibility = cred.get("backupEligibility").and_then(Value::as_bool);
+    let backup_state = cred.get("backupState").and_then(Value::as_bool);
 
     if let Some(pk_raw) = cred.get("privateKey").and_then(Value::as_str) {
         let user_handle = cred
@@ -2282,7 +2319,9 @@ fn persist_cdp_credential_added(
             user_name,
             label: None,
             sign_count,
-            profile: profile.map(str::to_string),
+            backup_eligibility,
+            backup_state,
+            profile: Some(active_profile.to_string()),
         }) {
             Ok(meta) => {
                 if let Ok(mut va) = virtual_auth.lock() {
@@ -2291,6 +2330,7 @@ fn persist_cdp_credential_added(
                 tracing::info!(
                     passkey_id = %meta.id,
                     rp_id = %meta.rp_id,
+                    profile = %active_profile,
                     sign_count = meta.sign_count,
                     "persisted WebAuthn passkey in encrypted vault"
                 );
@@ -2305,8 +2345,12 @@ fn persist_cdp_credential_added(
 }
 
 /// Persist an updated `signCount` from `WebAuthn.credentialAsserted`.
+/// Ephemeral sessions (`profile == None` or empty) never mutate vault state.
 /// Never logs private key material or raw credential IDs.
-fn persist_cdp_credential_asserted(secrets: &SecretBroker, cred: &Value) {
+fn persist_cdp_credential_asserted(secrets: &SecretBroker, cred: &Value, profile: Option<&str>) {
+    if profile.map(str::trim).filter(|p| !p.is_empty()).is_none() {
+        return;
+    }
     let Some(rp_id_raw) = cred.get("rpId").and_then(Value::as_str) else {
         return;
     };
