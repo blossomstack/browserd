@@ -865,11 +865,11 @@ async fn passkey_profile_writes_reject_invalid_profile_names() {
             StatusCode::BAD_REQUEST,
             "put with profile {bad:?}"
         );
-        let set = json!({ "action": "setprofile", "id": meta.id, "profile": bad });
+        let set = json!({ "action": "set_profile", "id": meta.id, "profile": bad });
         assert_eq!(
             send(&app, "POST", "/admin/passkeys".into(), set).await,
             StatusCode::BAD_REQUEST,
-            "setprofile with profile {bad:?}"
+            "set_profile with profile {bad:?}"
         );
         assert_eq!(
             send(
@@ -914,7 +914,7 @@ async fn passkey_profile_writes_reject_invalid_profile_names() {
             &app,
             "POST",
             "/admin/passkeys".into(),
-            json!({ "action": "setprofile", "id": meta.id, "profile": "new_prof-1" })
+            json!({ "action": "set_profile", "id": meta.id, "profile": "new_prof-1" })
         )
         .await,
         StatusCode::OK
