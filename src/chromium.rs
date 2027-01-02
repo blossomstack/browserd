@@ -1584,6 +1584,9 @@ impl BrowserBackend for ChromiumBackend {
 
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
+        // A popup opened by page script (window.open) takes focus in headed Chromium;
+        // Input.dispatchMouseEvent on a backgrounded tab can stall and drop the click.
+        let _ = self.cdp_call("Page.bringToFront", json!({})).await;
         for (kind, button, buttons) in [
             ("mouseMoved", "none", 0),
             ("mousePressed", "left", 1),
