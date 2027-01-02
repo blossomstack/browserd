@@ -312,6 +312,22 @@ async fn takeover_lifecycle_single_use_mobile_ui_and_blocks_agent() {
             .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
+    assert_eq!(
+        page_resp
+            .headers()
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let csp = page_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        csp.contains("frame-ancestors 'none'"),
+        "unexpected CSP: {csp}"
+    );
     let set_cookie = page_resp
         .headers()
         .get(header::SET_COOKIE)
@@ -352,6 +368,26 @@ async fn takeover_lifecycle_single_use_mobile_ui_and_blocks_agent() {
             .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
+
+    // Cross-origin WebSocket upgrade is rejected with 403 (CSWSH protection).
+    let bad_ws = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("{rel}ws"))
+                .header(header::HOST, "browserd.lan.tthh.ca")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::COOKIE, &cookie_kv)
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ws.status(), StatusCode::FORBIDDEN);
 
     // /done without claim cookie is rejected.
     let done_bad = app

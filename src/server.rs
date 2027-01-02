@@ -1389,6 +1389,32 @@ async fn takeover_redirect_handler(Path(token): Path<String>) -> Response {
         .into_response()
 }
 
+fn verify_ws_origin(headers: &HeaderMap) -> bool {
+    let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Ok(origin_url) = url::Url::parse(origin_raw.trim()) else {
+        return false;
+    };
+    if !matches!(origin_url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(origin_host) = origin_url.host_str() else {
+        return false;
+    };
+    let origin_authority = match origin_url.port() {
+        Some(p) => format!("{origin_host}:{p}"),
+        None => origin_host.to_string(),
+    };
+    let req_host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    !req_host.is_empty() && origin_authority.eq_ignore_ascii_case(req_host)
+}
+
 async fn takeover_page_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1408,6 +1434,10 @@ async fn takeover_page_handler(
         "{TAKEOVER_CLAIM_COOKIE}={nonce}; Path=/takeover/{token}/; HttpOnly; SameSite=Strict{secure_attr}"
     );
 
+    const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+                       style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; \
+                       img-src 'self' data: blob:; frame-ancestors 'none'";
+
     (
         StatusCode::OK,
         [
@@ -1415,6 +1445,7 @@ async fn takeover_page_handler(
             (header::CACHE_CONTROL, "no-store".to_string()),
             (header::REFERRER_POLICY, "no-referrer".to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_SECURITY_POLICY, CSP.to_string()),
             (header::SET_COOKIE, cookie),
         ],
         takeover_page_html(),
@@ -1452,10 +1483,30 @@ async fn takeover_novnc_asset_handler(
 
 async fn takeover_ws_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(token): Path<String>,
-    ws: WebSocketUpgrade,
+    req: axum::extract::Request,
 ) -> Response {
+    use axum::extract::FromRequestParts;
+    if !verify_ws_origin(req.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::REFERRER_POLICY, "no-referrer"),
+            ],
+            Json(json!({ "error": "cross-origin WebSocket upgrade rejected" })),
+        )
+            .into_response();
+    }
+    let (mut parts, _body) = req.into_parts();
+    let Path(token) = match Path::<String>::from_request_parts(&mut parts, &state).await {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        Ok(w) => w,
+        Err(e) => return e.into_response(),
+    };
+    let headers = &parts.headers;
     let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
     let handle = match state.takeover.claim_ws(&token, claim.as_deref()).await {
         Ok(h) => h,
