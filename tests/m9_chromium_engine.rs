@@ -745,6 +745,7 @@ async fn chromium_full_lifecycle_cookies_secrets_scrubbing_and_teardown() {
         viewport_height: 900,
         user_agent: None,
         startup_timeout_ms: 5000,
+        ..ChromiumConfig::default()
     };
 
     let broker = SecretBroker::new_in_memory();

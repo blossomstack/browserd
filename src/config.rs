@@ -181,6 +181,10 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Idle session timeout in seconds before automatic reaping (default 300s).
     pub idle_timeout_secs: u64,
+    /// Optional public base URL (e.g. "https://browserd.lan.tthh.ca") used to construct
+    /// directly clickable takeover URLs returned by `request_human_takeover`.
+    #[serde(default)]
+    pub public_url: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -192,6 +196,7 @@ impl Default for ServerConfig {
             vault_passphrase: None,
             data_dir: PathBuf::from("./data"),
             idle_timeout_secs: 300,
+            public_url: None,
         }
     }
 }
@@ -244,6 +249,14 @@ fn default_chromium_startup_timeout_ms() -> u64 {
     15_000
 }
 
+fn default_takeover_idle_timeout_secs() -> u64 {
+    300
+}
+
+fn default_takeover_max_ttl_secs() -> u64 {
+    900
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChromiumConfig {
@@ -271,6 +284,12 @@ pub struct ChromiumConfig {
     /// Startup timeout in milliseconds when spawning a sidecar Chromium session (default: 15000).
     #[serde(default = "default_chromium_startup_timeout_ms")]
     pub startup_timeout_ms: u64,
+    /// Idle timeout in seconds before an active human takeover VNC session auto-stops (default: 300).
+    #[serde(default = "default_takeover_idle_timeout_secs")]
+    pub takeover_idle_timeout_secs: u64,
+    /// Hard maximum TTL in seconds for a human takeover VNC session (default: 900).
+    #[serde(default = "default_takeover_max_ttl_secs")]
+    pub takeover_max_ttl_secs: u64,
 }
 
 impl ChromiumConfig {
@@ -293,6 +312,8 @@ impl Default for ChromiumConfig {
             viewport_height: default_chromium_viewport_height(),
             user_agent: None,
             startup_timeout_ms: default_chromium_startup_timeout_ms(),
+            takeover_idle_timeout_secs: default_takeover_idle_timeout_secs(),
+            takeover_max_ttl_secs: default_takeover_max_ttl_secs(),
         }
     }
 }

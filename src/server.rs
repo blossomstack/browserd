@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::ConnectInfo;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -9,11 +10,14 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Duration, Utc};
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as TungMsg;
 use uuid::Uuid;
 
 use crate::auth::{constant_time_eq, McpAuthorizer, McpClientIdentity};
@@ -23,12 +27,17 @@ use crate::backend::{
 use crate::cdp::LightpandaProcessManager;
 use crate::chromium::ChromiumLauncherManager;
 use crate::config::{Config, EngineMode, McpAuthMode, SecretBrokerMode};
+use crate::downloads::validate_download_filename;
 use crate::error::{BrowserError, Result};
 use crate::grant::{
     GrantValidator, IntrospectOutcome, SessionGrant, MAX_CONSECUTIVE_RECHECK_FAILURES,
 };
 use crate::secrets::{canonical_origin_str, SecretBroker, SecretKind};
 use crate::session_jar::{list_profiles, parse_cookies_input, SessionJar};
+use crate::takeover::{
+    extract_claim_cookie, takeover_page_html, TakeoverHandle, TakeoverLookupError, TakeoverManager,
+    TAKEOVER_CLAIM_COOKIE,
+};
 use crate::ui;
 
 pub type SharedBackend = Arc<Mutex<Box<dyn BrowserBackend>>>;
@@ -67,6 +76,7 @@ pub struct AppState {
     pub chromium_launcher: Arc<ChromiumLauncherManager>,
     pub mcp_auth: Arc<McpAuthorizer>,
     pub grant_validator: Arc<GrantValidator>,
+    pub takeover: Arc<TakeoverManager>,
     sessions: Arc<RwLock<HashMap<String, SessionRecord>>>,
     handoffs: Arc<RwLock<HashMap<String, HandoffRecord>>>,
     pub admin_token: Option<String>,
@@ -86,6 +96,10 @@ impl AppState {
                 .expect("invalid [mcp] client token_sha256 configuration"),
         );
         let grant_validator = Arc::new(GrantValidator::from_config(&config.secret_broker));
+        let takeover = Arc::new(TakeoverManager::new(
+            StdDuration::from_secs(config.chromium.takeover_idle_timeout_secs.clamp(10, 86_400)),
+            StdDuration::from_secs(config.chromium.takeover_max_ttl_secs.clamp(10, 86_400)),
+        ));
         let profile_passphrase = secrets
             .encryption_passphrase()
             .map(str::to_string)
@@ -98,6 +112,7 @@ impl AppState {
             chromium_launcher,
             mcp_auth,
             grant_validator,
+            takeover,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             handoffs: Arc::new(RwLock::new(loaded_handoffs)),
             admin_token,
@@ -461,6 +476,11 @@ impl AppState {
     }
 
     pub async fn close_session(&self, id: &str) -> Result<()> {
+        if let Some(handle) = self.takeover.cancel_for_session(id).await {
+            self.chromium_launcher
+                .stop_vnc(&handle.launcher_session_id)
+                .await;
+        }
         let removed = {
             let mut sessions = self.sessions.write().await;
             sessions.remove(id)
@@ -471,6 +491,85 @@ impl AppState {
         let mut guard = rec.backend.lock().await;
         guard.close().await?;
         Ok(())
+    }
+
+    /// Finish a takeover handle: stop `x11vnc` on the launcher and sync cookies back
+    /// into the session jar (and encrypted profile if named).
+    pub async fn finish_takeover_handle(&self, handle: &TakeoverHandle) {
+        self.chromium_launcher
+            .stop_vnc(&handle.launcher_session_id)
+            .await;
+        let backend = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .get(&handle.session_id)
+                .map(|r| Arc::clone(&r.backend))
+        };
+        if let Some(b) = backend {
+            let guard = b.lock().await;
+            guard.sync_cookies_after_takeover().await;
+        }
+        tracing::info!(
+            session_id = %handle.session_id,
+            "human takeover ended; control returned to agent"
+        );
+    }
+
+    /// Start human takeover for `session_id`: ensure a live Chromium backend, start
+    /// per-session loopback `x11vnc`, issue a single-use 256-bit token, and build a
+    /// directly clickable URL (without ever logging the token!).
+    pub async fn start_human_takeover(
+        &self,
+        session_id: &str,
+        req_headers: Option<&HeaderMap>,
+    ) -> Result<Value> {
+        let backend = {
+            let sessions = self.sessions.read().await;
+            let rec = sessions
+                .get(session_id)
+                .ok_or_else(|| BrowserError::SessionNotFound(session_id.to_string()))?;
+            *rec.last_activity.lock().await = Instant::now();
+            Arc::clone(&rec.backend)
+        };
+
+        let launcher_session_id = {
+            let mut guard = backend.lock().await;
+            guard.ensure_chromium_for_takeover().await?
+        };
+
+        self.chromium_launcher
+            .start_vnc(&launcher_session_id)
+            .await?;
+
+        let (issued, replaced) = self
+            .takeover
+            .issue(session_id.to_string(), launcher_session_id)
+            .await;
+        if let Some(old) = replaced {
+            if old.launcher_session_id != issued.launcher_session_id {
+                self.chromium_launcher
+                    .stop_vnc(&old.launcher_session_id)
+                    .await;
+            }
+        }
+
+        let relative_url = format!("/takeover/{}/", issued.token);
+        let takeover_url = build_takeover_url(&self.config, req_headers, &relative_url);
+        tracing::info!(
+            session_id = %session_id,
+            idle_timeout_secs = issued.idle_timeout_secs,
+            max_ttl_secs = issued.max_ttl_secs,
+            "issued single-use human takeover token"
+        );
+
+        Ok(json!({
+            "session_id": session_id,
+            "takeover_url": takeover_url,
+            "relative_url": relative_url,
+            "idle_timeout_secs": issued.idle_timeout_secs,
+            "max_ttl_secs": issued.max_ttl_secs,
+            "message": "Open takeover_url in a browser to take manual control. Agent actions on this session are paused until you click 'Done — Resume Agent' or the token expires."
+        }))
     }
 
     pub async fn session_count(&self) -> usize {
@@ -499,6 +598,9 @@ impl AppState {
             }
         }
         reaped += self.recheck_grants().await;
+        for handle in self.takeover.reap_expired().await {
+            self.finish_takeover_handle(&handle).await;
+        }
         self.lp_manager.reap_if_idle().await;
         reaped
     }
@@ -648,9 +750,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/screenshot", post(screenshot_handler))
         .route("/sessions/{id}/click_at", post(click_at_handler))
         .route("/sessions/{id}/cookies", get(cookies_handler))
+        .route(
+            "/v1/sessions/{id}/downloads/{filename}",
+            get(admin_get_download_handler).delete(admin_delete_download_handler),
+        )
+        .route("/takeover/{token}", get(takeover_redirect_handler))
+        .route("/takeover/{token}/", get(takeover_page_handler))
+        .route("/takeover/{token}/ws", get(takeover_ws_handler))
+        .route("/takeover/{token}/done", post(takeover_done_handler))
+        .route(
+            "/takeover/{token}/novnc/{*path}",
+            get(takeover_novnc_asset_handler),
+        )
         .route("/secrets", get(list_secrets_handler))
         .route("/admin/secrets", post(admin_secrets_handler))
         .route("/admin/cookies", post(admin_cookies_handler))
+        .route(
+            "/admin/sessions/{id}/takeover",
+            post(admin_start_takeover_handler),
+        )
         .route("/admin/handoffs", get(admin_handoffs_list_handler))
         .route(
             "/admin/handoffs/{id}",
@@ -851,6 +969,9 @@ async fn navigate_handler(
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
+    if let Err(e) = state.takeover.ensure_not_active(&id).await {
+        return scrubbed_error(&state, e);
+    }
     let mut guard = sess.lock().await;
     match guard.navigate(&req.url).await {
         Ok(snap) => scrubbed_json(&state, StatusCode::OK, &snap),
@@ -872,6 +993,9 @@ async fn snapshot_handler(
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
+    if let Err(e) = state.takeover.ensure_not_active(&id).await {
+        return scrubbed_error(&state, e);
+    }
     let guard = sess.lock().await;
     match guard.snapshot().await {
         Ok(snap) => scrubbed_json(&state, StatusCode::OK, &snap),
@@ -900,6 +1024,9 @@ async fn click_handler(
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
+    if let Err(e) = state.takeover.ensure_not_active(&id).await {
+        return scrubbed_error(&state, e);
+    }
     let mut guard = sess.lock().await;
     match guard.click(&req.ref_id).await {
         Ok(snap) => scrubbed_json(&state, StatusCode::OK, &snap),
@@ -929,6 +1056,9 @@ async fn fill_handler(
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
+    if let Err(e) = state.takeover.ensure_not_active(&id).await {
+        return scrubbed_error(&state, e);
+    }
     let mut guard = sess.lock().await;
     match guard.fill(&req.ref_id, &req.value).await {
         Ok(()) => scrubbed_json(&state, StatusCode::OK, &json!({ "ok": true })),
@@ -958,6 +1088,9 @@ async fn fill_secret_handler(
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
+    if let Err(e) = state.takeover.ensure_not_active(&id).await {
+        return scrubbed_error(&state, e);
+    }
     if let Some(meta) = state.secrets.get_metadata(&req.secret_handle) {
         if let Err(e) = state.mcp_auth.enforce_or_log(
             &client,
@@ -999,6 +1132,9 @@ async fn submit_handler(
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
+    if let Err(e) = state.takeover.ensure_not_active(&id).await {
+        return scrubbed_error(&state, e);
+    }
     let ref_id = req.and_then(|Json(r)| r.ref_id);
     let mut guard = sess.lock().await;
     match guard.submit(ref_id.as_deref()).await {
@@ -1022,6 +1158,9 @@ async fn screenshot_handler(
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
+    if let Err(e) = state.takeover.ensure_not_active(&id).await {
+        return scrubbed_error(&state, e);
+    }
     let opts = req.map(|Json(o)| o).unwrap_or_default();
     let mut guard = sess.lock().await;
     match guard.screenshot(opts).await {
@@ -1055,6 +1194,9 @@ async fn click_at_handler(
         Ok(s) => s,
         Err(e) => return scrubbed_error(&state, e),
     };
+    if let Err(e) = state.takeover.ensure_not_active(&id).await {
+        return scrubbed_error(&state, e);
+    }
     let mut guard = sess.lock().await;
     match guard.click_at(req.x, req.y).await {
         Ok(res) => scrubbed_json(&state, StatusCode::OK, &res),
@@ -1133,10 +1275,436 @@ async fn cookies_handler(
     {
         return scrubbed_error(&state, e);
     }
+    if let Err(e) = state.takeover.ensure_not_active(&id).await {
+        return scrubbed_error(&state, e);
+    }
     let guard = sess.lock().await;
     match guard.cookies().await {
         Ok(cookies) => scrubbed_json(&state, StatusCode::OK, &json!({ "cookies": cookies })),
         Err(e) => scrubbed_error(&state, e),
+    }
+}
+
+// ============================================================================
+// Human Takeover (noVNC over :8420) & Admin-Only File Downloads
+// ============================================================================
+
+fn build_takeover_url(
+    config: &Config,
+    req_headers: Option<&HeaderMap>,
+    relative_path: &str,
+) -> String {
+    if let Some(ref public_url) = config.server.public_url {
+        let base = public_url.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            return format!("{base}{relative_path}");
+        }
+    }
+    if let Some(headers) = req_headers {
+        let host = headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(header::HOST))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|h| {
+                !h.is_empty()
+                    && !h.contains('/')
+                    && !h.contains('@')
+                    && !h.chars().any(|c| c.is_whitespace() || c.is_control())
+            });
+        if let Some(host) = host {
+            let proto = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| p == "https" || p == "http")
+                .unwrap_or_else(|| "http".to_string());
+            return format!("{proto}://{host}{relative_path}");
+        }
+    }
+    relative_path.to_string()
+}
+
+fn is_https_request(config: &Config, headers: &HeaderMap) -> bool {
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|p| p.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    config
+        .server
+        .public_url
+        .as_deref()
+        .map(|u| u.trim().to_ascii_lowercase().starts_with("https://"))
+        .unwrap_or(false)
+}
+
+fn takeover_err_response(err: TakeoverLookupError) -> Response {
+    let (status, msg) = match err {
+        TakeoverLookupError::NotFound => (StatusCode::NOT_FOUND, "takeover link not found"),
+        TakeoverLookupError::Gone(m) => (StatusCode::GONE, m),
+    };
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Json(json!({ "error": msg })),
+    )
+        .into_response()
+}
+
+async fn admin_start_takeover_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+    match state.start_human_takeover(&id, Some(&headers)).await {
+        Ok(val) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(val),
+        )
+            .into_response(),
+        Err(e) => scrubbed_error(&state, e),
+    }
+}
+
+async fn takeover_redirect_handler(Path(token): Path<String>) -> Response {
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, format!("/takeover/{token}/")),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::REFERRER_POLICY, "no-referrer".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+async fn takeover_page_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Response {
+    let nonce = match state.takeover.claim_page(&token).await {
+        Ok(n) => n,
+        Err(e) => return takeover_err_response(e),
+    };
+
+    let secure_attr = if is_https_request(&state.config, &headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{TAKEOVER_CLAIM_COOKIE}={nonce}; Path=/takeover/{token}/; HttpOnly; SameSite=Strict{secure_attr}"
+    );
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::REFERRER_POLICY, "no-referrer".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::SET_COOKIE, cookie),
+        ],
+        takeover_page_html(),
+    )
+        .into_response()
+}
+
+async fn takeover_novnc_asset_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((token, rel_path)): Path<(String, String)>,
+) -> Response {
+    let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
+    if let Err(e) = state
+        .takeover
+        .verify_asset_access(&token, claim.as_deref())
+        .await
+    {
+        return takeover_err_response(e);
+    }
+    match state.chromium_launcher.fetch_novnc_asset(&rel_path).await {
+        Ok((content_type, bytes)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => scrubbed_error(&state, e),
+    }
+}
+
+async fn takeover_ws_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
+    let handle = match state.takeover.claim_ws(&token, claim.as_deref()).await {
+        Ok(h) => h,
+        Err(e) => return takeover_err_response(e),
+    };
+
+    let (upstream_url, launcher_token) = match state
+        .chromium_launcher
+        .vnc_ws_url(&handle.launcher_session_id)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
+                state.finish_takeover_handle(&done).await;
+            }
+            return scrubbed_error(&state, e);
+        }
+    };
+
+    ws.protocols(["binary"]).on_upgrade(move |client_ws| {
+        proxy_takeover_ws(state, handle, client_ws, upstream_url, launcher_token)
+    })
+}
+
+async fn proxy_takeover_ws(
+    state: AppState,
+    handle: TakeoverHandle,
+    client_ws: WebSocket,
+    upstream_url: String,
+    launcher_token: Option<String>,
+) {
+    let mut req = match upstream_url.as_str().into_client_request() {
+        Ok(r) => r,
+        Err(_) => {
+            if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
+                state.finish_takeover_handle(&done).await;
+            }
+            return;
+        }
+    };
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        axum::http::HeaderValue::from_static("binary"),
+    );
+    if let Some(tok) = launcher_token {
+        if let Ok(val) = axum::http::HeaderValue::from_str(&format!("Bearer {tok}")) {
+            req.headers_mut()
+                .insert(axum::http::header::AUTHORIZATION, val);
+        }
+    }
+
+    let upstream = match tokio_tungstenite::connect_async(req).await {
+        Ok((s, _)) => s,
+        Err(e) => {
+            tracing::warn!(session_id = %handle.session_id, "failed to connect launcher VNC WS: {e}");
+            if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
+                state.finish_takeover_handle(&done).await;
+            }
+            return;
+        }
+    };
+
+    let (mut client_tx, mut client_rx) = client_ws.split();
+    let (mut up_tx, mut up_rx) = upstream.split();
+
+    let takeover = Arc::clone(&state.takeover);
+    let token_hash = handle.token_hash;
+    let c2u = async move {
+        while let Some(Ok(msg)) = client_rx.next().await {
+            takeover.touch(&token_hash).await;
+            let converted = match msg {
+                AxumWsMsg::Binary(b) => TungMsg::Binary(b),
+                AxumWsMsg::Text(t) => TungMsg::Text(t.as_str().into()),
+                AxumWsMsg::Ping(p) => TungMsg::Ping(p),
+                AxumWsMsg::Pong(p) => TungMsg::Pong(p),
+                AxumWsMsg::Close(_) => {
+                    let _ = up_tx.close().await;
+                    break;
+                }
+            };
+            if up_tx.send(converted).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    let u2c = async move {
+        while let Some(Ok(msg)) = up_rx.next().await {
+            let converted = match msg {
+                TungMsg::Binary(b) => AxumWsMsg::Binary(b),
+                TungMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()),
+                TungMsg::Ping(p) => AxumWsMsg::Ping(p),
+                TungMsg::Pong(p) => AxumWsMsg::Pong(p),
+                TungMsg::Close(_) => {
+                    let _ = client_tx.close().await;
+                    break;
+                }
+                TungMsg::Frame(_) => continue,
+            };
+            if client_tx.send(converted).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = c2u => {},
+        _ = u2c => {},
+    }
+
+    if let Some(done) = state.takeover.finish_by_hash(&handle.token_hash).await {
+        state.finish_takeover_handle(&done).await;
+    }
+}
+
+async fn takeover_done_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Response {
+    let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
+    let is_admin = state.admin_token.is_some() && verify_admin_auth(&state, &headers).is_ok();
+    match state
+        .takeover
+        .finish_by_token(&token, claim.as_deref(), is_admin)
+        .await
+    {
+        Ok(handle) => {
+            state.finish_takeover_handle(&handle).await;
+            (
+                StatusCode::OK,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::REFERRER_POLICY, "no-referrer"),
+                ],
+                Json(json!({ "ok": true })),
+            )
+                .into_response()
+        }
+        Err(e) => takeover_err_response(e),
+    }
+}
+
+async fn session_launcher_id(state: &AppState, session_id: &str) -> Result<String> {
+    let backend = {
+        let sessions = state.sessions.read().await;
+        let rec = sessions
+            .get(session_id)
+            .ok_or_else(|| BrowserError::SessionNotFound(session_id.to_string()))?;
+        Arc::clone(&rec.backend)
+    };
+    let guard = backend.lock().await;
+    guard
+        .launcher_session_id()
+        .map(str::to_string)
+        .ok_or_else(|| {
+            BrowserError::Unsupported(
+                "downloads are only supported on active chromium sessions".to_string(),
+            )
+        })
+}
+
+async fn admin_get_download_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, filename)): Path<(String, String)>,
+) -> Response {
+    // SECURITY: Admin-only (never accepts ordinary MCP client bearer tokens).
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+    if let Err(e) = validate_download_filename(&filename) {
+        return (
+            e.status_code(),
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    let launcher_id = match session_launcher_id(&state, &id).await {
+        Ok(l) => l,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    match state
+        .chromium_launcher
+        .get_download(&launcher_id, &filename)
+        .await
+    {
+        Ok(bytes) => {
+            let disposition = format!("attachment; filename=\"{filename}\"");
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::CONTENT_DISPOSITION, disposition),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => (
+            e.status_code(),
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": state.secrets.scrub_str(&e.to_string()) })),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_delete_download_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, filename)): Path<(String, String)>,
+) -> Response {
+    // SECURITY: Admin-only (never accepts ordinary MCP client bearer tokens).
+    if let Err(e) = verify_admin_auth(&state, &headers) {
+        return scrubbed_error(&state, e);
+    }
+    if let Err(e) = validate_download_filename(&filename) {
+        return (
+            e.status_code(),
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    let launcher_id = match session_launcher_id(&state, &id).await {
+        Ok(l) => l,
+        Err(e) => return scrubbed_error(&state, e),
+    };
+    match state
+        .chromium_launcher
+        .delete_download(&launcher_id, &filename)
+        .await
+    {
+        Ok(deleted) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "deleted": deleted })),
+        )
+            .into_response(),
+        Err(e) => (
+            e.status_code(),
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": state.secrets.scrub_str(&e.to_string()) })),
+        )
+            .into_response(),
     }
 }
 
@@ -1606,8 +2174,13 @@ async fn mcp_http_handler(
                 match serde_json::from_value::<JsonRpcRequest>(item) {
                     Ok(req) => {
                         tracing::info!(method = %req.method, client = %client.name, "mcp request");
-                        if let Some(resp) =
-                            handle_mcp_request_for_client(&state, &client, req).await
+                        if let Some(resp) = handle_mcp_request_for_client_with_headers(
+                            &state,
+                            &client,
+                            Some(&headers),
+                            req,
+                        )
+                        .await
                         {
                             if resp
                                 .error
@@ -1644,7 +2217,14 @@ async fn mcp_http_handler(
         other => match serde_json::from_value::<JsonRpcRequest>(other) {
             Ok(req) => {
                 tracing::info!(method = %req.method, client = %client.name, "mcp request");
-                match handle_mcp_request_for_client(&state, &client, req).await {
+                match handle_mcp_request_for_client_with_headers(
+                    &state,
+                    &client,
+                    Some(&headers),
+                    req,
+                )
+                .await
+                {
                     Some(resp) => {
                         let status = if resp
                             .error
@@ -1724,6 +2304,15 @@ pub async fn handle_mcp_request_for_client(
     client: &McpClientIdentity,
     req: JsonRpcRequest,
 ) -> Option<JsonRpcResponse> {
+    handle_mcp_request_for_client_with_headers(state, client, None, req).await
+}
+
+pub async fn handle_mcp_request_for_client_with_headers(
+    state: &AppState,
+    client: &McpClientIdentity,
+    req_headers: Option<&HeaderMap>,
+    req: JsonRpcRequest,
+) -> Option<JsonRpcResponse> {
     // All JSON-RPC notifications have no id and MUST NOT receive a response body
     req.id.as_ref()?;
     let id = req.id.clone().unwrap_or(Value::Null);
@@ -1761,7 +2350,7 @@ pub async fn handle_mcp_request_for_client(
         }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
-        "tools/call" => handle_mcp_tool_call(state, client, &req.params).await,
+        "tools/call" => handle_mcp_tool_call(state, client, req_headers, &req.params).await,
         other => Err(JsonRpcError {
             code: -32601,
             message: format!("method not found: {other}"),
@@ -1800,6 +2389,7 @@ pub async fn handle_mcp_request_for_client(
 async fn handle_mcp_tool_call(
     state: &AppState,
     client: &McpClientIdentity,
+    req_headers: Option<&HeaderMap>,
     params: &Value,
 ) -> std::result::Result<Value, JsonRpcError> {
     let name = params
@@ -1829,6 +2419,8 @@ async fn handle_mcp_tool_call(
             | "secret_list"
             | "request_cookie_handoff"
             | "handoff_status"
+            | "request_human_takeover"
+            | "list_downloads"
     ) {
         return Err(JsonRpcError {
             code: -32602,
@@ -1836,7 +2428,7 @@ async fn handle_mcp_tool_call(
         });
     }
 
-    match dispatch_mcp_tool(state, client, name, &args).await {
+    match dispatch_mcp_tool(state, client, req_headers, name, &args).await {
         Ok(mut val) => {
             // A screenshot goes out as an MCP image block; the text / structured part
             // carries only its metadata.
@@ -1878,6 +2470,7 @@ async fn handle_mcp_tool_call(
 async fn dispatch_mcp_tool(
     state: &AppState,
     client: &McpClientIdentity,
+    req_headers: Option<&HeaderMap>,
     name: &str,
     args: &Value,
 ) -> Result<Value> {
@@ -1940,6 +2533,7 @@ async fn dispatch_mcp_tool(
             let sid = req_str(args, "session_id")?;
             let url = req_str(args, "url")?;
             let sess = state.get_session_for_client(sid, client).await?;
+            state.takeover.ensure_not_active(sid).await?;
             let mut guard = sess.lock().await;
             let snap = guard.navigate(url).await?;
             Ok(serde_json::to_value(snap).unwrap())
@@ -1947,6 +2541,7 @@ async fn dispatch_mcp_tool(
         "snapshot" => {
             let sid = req_str(args, "session_id")?;
             let sess = state.get_session_for_client(sid, client).await?;
+            state.takeover.ensure_not_active(sid).await?;
             let guard = sess.lock().await;
             let snap = guard.snapshot().await?;
             Ok(serde_json::to_value(snap).unwrap())
@@ -1955,6 +2550,7 @@ async fn dispatch_mcp_tool(
             let sid = req_str(args, "session_id")?;
             let ref_id = req_str(args, "ref")?;
             let sess = state.get_session_for_client(sid, client).await?;
+            state.takeover.ensure_not_active(sid).await?;
             let mut guard = sess.lock().await;
             let snap = guard.click(ref_id).await?;
             Ok(serde_json::to_value(snap).unwrap())
@@ -1964,6 +2560,7 @@ async fn dispatch_mcp_tool(
             let ref_id = req_str(args, "ref")?;
             let value = req_str(args, "value")?;
             let sess = state.get_session_for_client(sid, client).await?;
+            state.takeover.ensure_not_active(sid).await?;
             let mut guard = sess.lock().await;
             guard.fill(ref_id, value).await?;
             Ok(json!({ "ok": true }))
@@ -1973,6 +2570,7 @@ async fn dispatch_mcp_tool(
             let ref_id = req_str(args, "ref")?;
             let secret_handle = req_str(args, "secret_handle")?;
             let sess = state.get_session_for_client(sid, client).await?;
+            state.takeover.ensure_not_active(sid).await?;
             if let Some(meta) = state.secrets.get_metadata(secret_handle) {
                 state.mcp_auth.enforce_or_log(
                     client,
@@ -1991,6 +2589,7 @@ async fn dispatch_mcp_tool(
             let sid = req_str(args, "session_id")?;
             let ref_id = args.get("ref").and_then(|v| v.as_str());
             let sess = state.get_session_for_client(sid, client).await?;
+            state.takeover.ensure_not_active(sid).await?;
             let mut guard = sess.lock().await;
             let snap = guard.submit(ref_id).await?;
             Ok(serde_json::to_value(snap).unwrap())
@@ -2007,6 +2606,7 @@ async fn dispatch_mcp_tool(
                 )
             })?;
             let sess = state.get_session_for_client(sid, client).await?;
+            state.takeover.ensure_not_active(sid).await?;
             let mut guard = sess.lock().await;
             let shot = guard.screenshot(opts).await?;
             Ok(screenshot_json(&shot))
@@ -2022,6 +2622,7 @@ async fn dispatch_mcp_tool(
             };
             let (x, y) = (coord("x")?, coord("y")?);
             let sess = state.get_session_for_client(sid, client).await?;
+            state.takeover.ensure_not_active(sid).await?;
             let mut guard = sess.lock().await;
             let res = guard.click_at(x, y).await?;
             Ok(serde_json::to_value(res).unwrap())
@@ -2105,6 +2706,29 @@ async fn dispatch_mcp_tool(
                 "origin": rec.origin,
                 "imported_count": rec.imported_count,
                 "updated_at": rec.updated_at,
+            }))
+        }
+        "request_human_takeover" => {
+            let sid = req_str(args, "session_id")?;
+            let _ = state.get_session_for_client(sid, client).await?;
+            state.start_human_takeover(sid, req_headers).await
+        }
+        "list_downloads" => {
+            let sid = req_str(args, "session_id")?;
+            let sess = state.get_session_for_client(sid, client).await?;
+            let launcher_id = {
+                let guard = sess.lock().await;
+                guard.launcher_session_id().map(str::to_string)
+            };
+            let Some(launcher_id) = launcher_id else {
+                return Err(BrowserError::Unsupported(
+                    "downloads are only supported on active chromium sessions".to_string(),
+                ));
+            };
+            let downloads = state.chromium_launcher.list_downloads(&launcher_id).await?;
+            Ok(json!({
+                "session_id": sid,
+                "downloads": downloads,
             }))
         }
         _ => unreachable!(),
@@ -2278,6 +2902,29 @@ fn mcp_tool_definitions() -> Value {
                     "handoff_id": { "type": "string" }
                 },
                 "required": ["handoff_id"]
+            }
+        },
+        {
+            "name": "request_human_takeover",
+            "description": "Chromium engine only. Start an on-demand loopback noVNC takeover session and return a short-lived single-use URL so a human can solve a CAPTCHA or 2FA challenge directly in the session. All agent browser actions on this session are rejected with TAKEOVER_ACTIVE until the human clicks Done or the token expires.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "reason": { "type": "string", "description": "Optional short explanation for the human." }
+                },
+                "required": ["session_id"]
+            }
+        },
+        {
+            "name": "list_downloads",
+            "description": "Chromium engine only. List metadata (filename, size_bytes, modified_at, in_progress) for files downloaded in the session. Never returns file contents. Admin callers fetch/delete files via GET/DELETE /v1/sessions/{id}/downloads/{filename}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" }
+                },
+                "required": ["session_id"]
             }
         }
     ])
