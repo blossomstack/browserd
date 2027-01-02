@@ -631,4 +631,15 @@ impl BrowserBackend for LightpandaBackend {
             .as_ref()
             .and_then(|u| canonical_origin(u).ok())
     }
+
+    fn current_title(&self) -> Option<String> {
+        self.current_snapshot
+            .as_ref()
+            .map(|s| s.title.clone())
+            .filter(|t| !t.is_empty())
+    }
+
+    fn engine_name(&self) -> &'static str {
+        "lightpanda"
+    }
 }
