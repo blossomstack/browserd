@@ -235,6 +235,65 @@ for how in push isproto target getters symbol; do
   still_on "Tamper"
 done
 
+echo "== [$ENGINE] fake guard planted by the page before the fill -> ignored, submission still blocked"
+nav "$A/fake-guard.html"
+fill 200 "$(ref pw)"
+sleep 3
+snap 403
+blocked
+still_on "Fake guard"
+
+for how in requestSubmit submit; do
+  echo "== [$ENGINE] filled field moved into a same-origin iframe's form, $how() there -> blocked"
+  nav "$A/iframe-move.html?how=$how"
+  fill 200 "$(ref pw)"
+  sleep 3
+  if [ "$ENGINE" = chromium ]; then
+    snap 403
+    blocked
+  else
+    # Lightpanda reports only its main document's blocks; /steal is checked at the end.
+    got=$(req GET "/sessions/$sid/snapshot")
+    case "$got" in 200 | 403) ;; *) echo "FAIL: snapshot -> $got"; cat "$body"; exit 1 ;; esac
+  fi
+  still_on "Iframe move"
+done
+
+if [ "$ENGINE" = chromium ]; then
+  echo "== [$ENGINE] page script resets, replaces and deletes the guard, then submits -> still blocked"
+  nav "$A/guard-tamper.html?how=submit"
+  fill 200 "$(ref pw)"
+  sleep 3
+  snap 403
+  blocked
+  still_on "Guard tamper"
+
+  echo "== [$ENGINE] page script strips the mask and fakes the guard's capture check -> image discarded"
+  nav "$A/guard-tamper.html?how=shot"
+  fill 200 "$(ref pw)"
+  expect 403 POST "/sessions/$sid/screenshot" '{}'
+  because "screenshot discarded"
+  if jq -e 'has("data_base64")' "$body" >/dev/null; then echo "FAIL: image returned"; exit 1; fi
+  still_on "Guard tamper"
+
+  for how in native move; do
+    echo "== [$ENGINE] window.open(\"\") popup submits the re-pointed form ($how) -> blocked"
+    nav "$A/popup-submit.html?how=$how"
+    fill 200 "$(ref pw)"
+    # A real click (user activation), so the popup blocker lets window.open through.
+    got=$(req POST "/sessions/$sid/click_at" '{"x":50,"y":50}')
+    if [ "$got" = 200 ]; then
+      # The browser-level check may abort the popup's request after click_at returned.
+      sleep 2
+      snap 403
+    elif [ "$got" != 403 ]; then
+      echo "FAIL: click_at -> $got"; cat "$body"; exit 1
+    fi
+    blocked
+    still_on "Popup submit"
+  done
+fi
+
 if [ "$ENGINE" = chromium ]; then
   echo "== [$ENGINE] screenshot masks a filled secret even after page JS made it type=text; click_at works"
   nav "$A/typeswap.html"
