@@ -81,6 +81,18 @@ struct Cli {
     #[arg(long, env = "BROWSERD_CHROMIUM_IDLE_TIMEOUT_SECS")]
     chromium_idle_timeout_secs: Option<u64>,
 
+    /// How long an unopened human takeover link stays valid, in seconds (default 900)
+    #[arg(long, env = "BROWSERD_TAKEOVER_TOKEN_TTL_SECS")]
+    takeover_token_ttl_secs: Option<u64>,
+
+    /// Idle timeout in seconds for an opened human takeover (default 300)
+    #[arg(long, env = "BROWSERD_TAKEOVER_IDLE_TIMEOUT_SECS")]
+    takeover_idle_timeout_secs: Option<u64>,
+
+    /// Hard max duration in seconds of an opened human takeover (default 900)
+    #[arg(long, env = "BROWSERD_TAKEOVER_MAX_TTL_SECS")]
+    takeover_max_ttl_secs: Option<u64>,
+
     /// Optional public base URL (e.g. https://browserd.lan.tthh.ca) for takeover links
     #[arg(long, env = "BROWSERD_PUBLIC_URL")]
     public_url: Option<String>,
@@ -468,6 +480,15 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(secs) = cli.chromium_idle_timeout_secs {
         cfg.chromium.idle_timeout_secs = secs;
+    }
+    if let Some(secs) = cli.takeover_token_ttl_secs {
+        cfg.chromium.takeover_token_ttl_secs = secs;
+    }
+    if let Some(secs) = cli.takeover_idle_timeout_secs {
+        cfg.chromium.takeover_idle_timeout_secs = secs;
+    }
+    if let Some(secs) = cli.takeover_max_ttl_secs {
+        cfg.chromium.takeover_max_ttl_secs = secs;
     }
     if let Some(url) = cli.public_url {
         let trimmed = url.trim().trim_end_matches('/').to_string();

@@ -249,6 +249,10 @@ fn default_chromium_startup_timeout_ms() -> u64 {
     15_000
 }
 
+fn default_takeover_token_ttl_secs() -> u64 {
+    900
+}
+
 fn default_takeover_idle_timeout_secs() -> u64 {
     300
 }
@@ -284,10 +288,16 @@ pub struct ChromiumConfig {
     /// Startup timeout in milliseconds when spawning a sidecar Chromium session (default: 15000).
     #[serde(default = "default_chromium_startup_timeout_ms")]
     pub startup_timeout_ms: u64,
-    /// Idle timeout in seconds before an active human takeover VNC session auto-stops (default: 300).
+    /// How long an issued takeover link stays valid if nobody opens it (default: 900).
+    /// The session idle reaper never reaps a session while its link is pending, so the
+    /// session always outlives the link. Env: `BROWSERD_TAKEOVER_TOKEN_TTL_SECS`.
+    #[serde(default = "default_takeover_token_ttl_secs")]
+    pub takeover_token_ttl_secs: u64,
+    /// Idle timeout in seconds before an opened human takeover auto-stops (default: 300).
     #[serde(default = "default_takeover_idle_timeout_secs")]
     pub takeover_idle_timeout_secs: u64,
-    /// Hard maximum TTL in seconds for a human takeover VNC session (default: 900).
+    /// Hard maximum TTL in seconds for an opened human takeover, counted from when the link
+    /// was opened (default: 900).
     #[serde(default = "default_takeover_max_ttl_secs")]
     pub takeover_max_ttl_secs: u64,
 }
@@ -312,6 +322,7 @@ impl Default for ChromiumConfig {
             viewport_height: default_chromium_viewport_height(),
             user_agent: None,
             startup_timeout_ms: default_chromium_startup_timeout_ms(),
+            takeover_token_ttl_secs: default_takeover_token_ttl_secs(),
             takeover_idle_timeout_secs: default_takeover_idle_timeout_secs(),
             takeover_max_ttl_secs: default_takeover_max_ttl_secs(),
         }
@@ -331,6 +342,12 @@ impl fmt::Debug for ChromiumConfig {
             .field("viewport_width", &self.viewport_width)
             .field("viewport_height", &self.viewport_height)
             .field("user_agent", &self.user_agent)
+            .field("takeover_token_ttl_secs", &self.takeover_token_ttl_secs)
+            .field(
+                "takeover_idle_timeout_secs",
+                &self.takeover_idle_timeout_secs,
+            )
+            .field("takeover_max_ttl_secs", &self.takeover_max_ttl_secs)
             .field("startup_timeout_ms", &self.startup_timeout_ms)
             .finish()
     }
