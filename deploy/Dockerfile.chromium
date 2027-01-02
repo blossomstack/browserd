@@ -24,9 +24,9 @@ RUN apt-get update \
         xvfb \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --home-dir /home/browserd browserd \
-    && mkdir -p /tmp/chromium /tmp/chromium/downloads /tmp/.X11-unix \
+    && mkdir -p /tmp/chromium /tmp/chromium-downloads /tmp/.X11-unix \
     && chmod 1777 /tmp/.X11-unix \
-    && chown -R browserd:browserd /tmp/chromium /home/browserd
+    && chown -R browserd:browserd /tmp/chromium /tmp/chromium-downloads /home/browserd
 
 COPY --from=builder /src/target/release/browserd-chromium-launcher /usr/local/bin/browserd-chromium-launcher
 
@@ -41,7 +41,7 @@ ENV LAUNCHER_BIND=0.0.0.0:9223
 ENV LAUNCHER_MAX_SESSIONS=2
 ENV LAUNCHER_IDLE_TIMEOUT_SECS=300
 ENV LAUNCHER_TEMP_DIR=/tmp/chromium
-ENV LAUNCHER_DOWNLOADS_DIR=/tmp/chromium/downloads
+ENV LAUNCHER_DOWNLOADS_DIR=/tmp/chromium-downloads
 ENV LAUNCHER_NOVNC_DIR=/usr/share/novnc
 ENV CHROMIUM_BIN=/usr/bin/chromium
 ENV XVFB_BIN=/usr/bin/Xvfb

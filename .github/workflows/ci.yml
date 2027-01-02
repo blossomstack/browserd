@@ -163,6 +163,7 @@ jobs:
           fi
           curl -sf http://localhost:9223/health | jq -e '.active_sessions == 0'
           test -z "$(docker exec bwd-chromium ls /tmp/chromium)" || { echo "user-data-dir left behind"; exit 1; }
+          test -z "$(docker exec bwd-chromium ls /tmp/chromium-downloads)" || { echo "download dir left behind"; exit 1; }
       - name: Save image for the e2e jobs
         if: matrix.runner == 'ubuntu-latest'
         run: |
