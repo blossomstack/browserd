@@ -10,6 +10,7 @@ use crate::cdp::CdpClient;
 use crate::config::Config;
 use crate::distiller::{DomSnapshot, ElementKind};
 use crate::error::{BrowserError, Result};
+use crate::nav_guard::{self, NavGuard};
 use crate::secrets::canonical_origin;
 
 /// Selector matching interactive elements in the exact document order assigned by `distiller.rs`.
@@ -118,85 +119,131 @@ impl SecretFillGuard {
 }
 
 /// Name of the `window` property holding the in-page guard API (a string key, so
-/// looking it up doesn't depend on page-overridable `Symbol.for`).
+/// looking it up doesn't depend on page-overridable `Symbol.for`). On Chromium it lives
+/// in the guard's isolated world ([`GUARD_WORLD`]), where page script can't see it.
 pub const GUARD_KEY: &str = "__browserdGuard";
 
-/// In-page secret submission guard: a **best-effort** check that a form submission
-/// the page makes after a secret fill doesn't carry the secret to an origin it wasn't
-/// approved for. It targets markup the page renders after the fill (injected buttons,
-/// re-pointed forms, re-rendered or copied fields), not hostile script.
+/// Name of the CDP isolated world the Chromium guard runs in (see [`GuardWorld`]).
+pub const GUARD_WORLD: &str = "browserd-guard";
+
+/// Form-data entry the guard adds after emptying a submission it refused but couldn't
+/// cancel (`form.submit()` fires no `submit` event, only `formdata`). The browser-level
+/// request check ([`crate::nav_guard`]) aborts any navigation carrying it, so the
+/// emptied request doesn't navigate the page either. Page script can add it to its own
+/// requests too, which only aborts them.
+pub const BLOCK_MARKER: &str = "__browserd_blocked";
+
+/// [`BLOCK_MARKER`] variant for a guard whose blocked count browserd can't read (in a
+/// popup: the violation JS only walks the page's own frames), so the navigation check
+/// counts the block instead. Starts with [`BLOCK_MARKER`].
+pub const BLOCK_MARKER_REPORT: &str = "__browserd_blocked_report";
+
+/// Where the in-page guard runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardWorld {
+    /// The page's own JS world (Lightpanda): wraps `HTMLFormElement.prototype.submit`
+    /// and `attachShadow`, so page script shares the realm with it.
+    Main,
+    /// A CDP isolated world ([`GUARD_WORLD`], Chromium): same DOM, separate JS globals
+    /// and prototypes, invisible to page script, so the page can neither reach the guard
+    /// nor patch anything it uses. It can't wrap page-world functions, so it relies on
+    /// the `submit` / `formdata` listeners plus the browser-level request check
+    /// ([`crate::nav_guard`]).
+    Isolated,
+}
+
+/// In-page secret submission guard: a check that a form submission the page makes
+/// after a secret fill doesn't carry the secret to an origin it wasn't approved for.
+/// Built in two variants, [`GUARD_BOOTSTRAP_JS`] ([`GuardWorld::Main`]) and
+/// [`ISOLATED_GUARD_JS`] ([`GuardWorld::Isolated`]).
 ///
 /// Installed on every new document (child frames included) via
-/// `Page.addScriptToEvaluateOnNewDocument` (see [`install_guard_bootstrap`]) so it runs
-/// before any page script, and lazily by the fill / click / submit JS as a fallback.
-/// Idempotent. The API is a frozen object in a non-enumerable, non-writable,
-/// non-configurable `window[GUARD_KEY]`; state lives in a closure. The natives it uses
-/// at submission time (DOM getters and methods, `Reflect.apply`, `URL`, string
-/// helpers, `isPrototypeOf`) are captured at install time, and its lists have no
-/// prototype, so patching those prototypes later doesn't switch it off.
+/// `Page.addScriptToEvaluateOnNewDocument` (see [`install_guard_bootstrap`]) before any
+/// page script runs: at session start, before the first navigation, and (Chromium) in
+/// every popup the page opens, through auto-attach. Only the main-world variant is also
+/// installed lazily by the fill / click / submit JS, for engines without the init
+/// script; on Chromium a document without the guard fails closed (`GUARD_UNAVAILABLE`),
+/// so nothing planted by the page first can stand in for it. Idempotent. The API is a
+/// frozen object in a non-enumerable, non-writable, non-configurable `window[GUARD_KEY]`;
+/// state lives in a closure. The natives it uses at submission time (DOM getters and
+/// methods, `Reflect.apply`, `URL`, string helpers, `isPrototypeOf`) are captured at
+/// install time, and its lists have no prototype, so patching those prototypes later
+/// doesn't switch the main-world variant off (the isolated one doesn't share them).
+/// It reads `window.document` / `location` live: a window reused by the navigation
+/// out of its initial `about:blank` keeps the guard.
 ///
 /// - `record(el, origin, value)`: called by a guarded fill before the value is set.
 /// - `filled()` / `holdsSecret(el)` / `textHoldsSecret(text)` / `roots()`: the elements
 ///   filled with a secret; whether an element was filled with one or holds a filled
 ///   value (e.g. a re-rendered copy); whether text equals a filled value (or contains one
-///   of 8+ characters); and every shadow root (open or closed) created in the document.
-///   Used to mask secrets out of screenshots ([`screenshot_mask_js`]); `stash` /
-///   `stashed` keep the active mask between the mask, verify and unmask evaluations.
-///   Page script can call these too (including reaching closed shadow roots), which is
-///   within the trust model: script on an approved origin is trusted.
+///   of 8+ characters); and the shadow roots it knows of (main world: every one created
+///   with `attachShadow`; isolated world: the closed ones browserd hands it via `addRoot`
+///   before a screenshot). Used to mask secrets out of screenshots
+///   ([`screenshot_mask_js`]); `stash` / `stashed` keep the active mask between the
+///   mask, verify and unmask evaluations (out of page script's reach on Chromium).
 /// - A capturing `submit` listener on `window` (the first listener on the path, and not
-///   removable, since page JS has no reference to it) plus every shadow root created
-///   with `attachShadow` (open or closed), and a wrapped `HTMLFormElement.prototype.
-///   submit`. In every frame of the page the wrapper asks the guard of the form's own
-///   document, so calling another frame's `submit` on the form is checked too (popups
-///   aren't; see below). So submissions
-///   browserd doesn't start are checked as well: Enter-key implicit submission,
-///   `requestSubmit(btn)` / `btn.click()` / `form.submit()` from page JS, and
-///   auto-submit on the fill's own input events. A blocked submission is cancelled
-///   (`preventDefault` + `stopImmediatePropagation`, so page submit handlers don't see
-///   it either) and counted for [`GUARD_VIOLATION_JS`].
+///   removable, since page JS has no reference to it), a capturing `formdata` listener
+///   (fires for every submission, `form.submit()` from any realm included, after every
+///   `submit` listener), and in the main world also every shadow root created with
+///   `attachShadow` and a wrapped `HTMLFormElement.prototype.submit` that asks the guard
+///   of the form's own document. So submissions browserd doesn't start are checked as
+///   well: Enter-key implicit submission, `requestSubmit(btn)` / `btn.click()` /
+///   `form.submit()` from page JS, and auto-submit on the fill's own input events. A
+///   blocked submission is cancelled (`preventDefault` + `stopImmediatePropagation`, so
+///   page submit handlers don't see it either) or, at `formdata` (not cancellable),
+///   emptied and marked with [`BLOCK_MARKER`]; either way it is counted for
+///   [`GUARD_VIOLATION_JS`].
 /// - `check(form, submitter)`: the target origin a submission is refused for, or
 ///   `null`. The target is the submitter's `formaction` if it has the attribute, else
 ///   the form's `action`; an empty value means the document URL, and otherwise it's
-///   resolved against `document.baseURI`. Refused when, among the fields the form
+///   resolved against the document's base URL. Refused when, among the fields the form
 ///   submits (including hidden ones and ones joined via `form="id"`):
 ///   1. a field browserd filled is approved for a different origin; or (page-level
 ///      fallback for fields re-rendered as new nodes or copied elsewhere)
 ///   2. a field holds a value browserd filled (or contains it, for values of 8+
 ///      characters) approved for a different origin; or
-///   3. a non-empty password field goes to an origin that no secret filled in this
-///      document was approved for.
+///   3. a non-empty password field goes to an origin that no filled secret was
+///      approved for.
 ///
-///   If the engine doesn't expose `event.submitter`, every `formaction` owned by the
-///   form is checked too. Errors fail closed.
+///   The fills of same-origin ancestor frames and of the opener count too (their
+///   guards' `peer` API), so a filled field moved into a form in a same-origin iframe
+///   or popup is still recognised there. If the engine doesn't expose
+///   `event.submitter`, every `formaction` owned by the form is checked too. Errors
+///   fail closed.
 ///
-/// **Not covered** (page JS on an approved origin is trusted; the protection against
-/// hostile script is only filling secrets on origins you trust): script can read the
-/// field and send it by `fetch`, XHR, `sendBeacon`, WebSocket, navigation
-/// (`location`, `window.open`), or an image / script / other subresource URL, and it
-/// can still defeat this guard (e.g. by grabbing natives from a realm created before
-/// the guard, or by patching natives the guard doesn't capture). Also not covered:
-/// forms inside declarative shadow roots (`<template shadowrootmode>` /
-/// `setHTMLUnsafe`), which never call `attachShadow`. The wrapped `submit` /
-/// `attachShadow` keep the native property attributes, but their source is visible
-/// via `Function.prototype.toString`, so a site can tell browserd's guard is present.
+/// On Chromium this is the first of two layers: every navigation request of every
+/// target (popups included) is also checked outside the page, by browser-level request
+/// interception ([`crate::nav_guard`]), which the page can't reach. It catches what
+/// the in-page listeners can't see: forms in shadow roots (their `submit` / `formdata`
+/// events don't leave the root), a form moved into a popup whose `about:blank`
+/// document the page reached before the guard could be installed, and a page listener
+/// that re-points the form after the guard's check.
 ///
-/// Known script-driven gaps (follow-up `#Random/57`, with running the guard in an
-/// isolated world): a same-origin popup from `window.open("")` is a new CDP target that
-/// never gets the guard, so its native `submit` called on the form is unchecked; and a
-/// filled field moved into a form inside a same-origin iframe is unchecked when that
-/// form is submitted (the iframe's guard has no record of the fill; seen on Chromium).
+/// **Not covered** (the protection against hostile script is only filling secrets on
+/// origins you trust): script can read the field and send it by `fetch`, XHR,
+/// `sendBeacon`, WebSocket, or an image / script / other subresource URL, or encode it
+/// before navigating with it. On Lightpanda (main world) script can also defeat this
+/// guard, e.g. by grabbing natives from a realm created before it, or by patching
+/// natives it doesn't capture; forms inside declarative shadow roots
+/// (`<template shadowrootmode>` / `setHTMLUnsafe`) are not covered there, and the
+/// wrapped `submit` / `attachShadow` are visible via `Function.prototype.toString`.
 ///
 /// Blocked submissions are counted per document: one followed by a navigation is not
 /// reported, and the count is read by whichever action comes next.
 ///
 /// Filled values are kept only in this closure, which lives as long as the document
 /// (the same scope as the field holding them).
-pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
-    const W = window, D = document, L = location, O = Object, apply = Reflect.apply;
-    const K = "__browserdGuard", hasOwn = O.prototype.hasOwnProperty;
+macro_rules! guard_bootstrap_js {
+    ($isolated:literal) => {
+        concat!(
+            "(function () {\n    const ISOLATED = ",
+            $isolated,
+            ";",
+            r#"
+    const W = window, O = Object, apply = Reflect.apply;
+    const K = "__browserdGuard", MARKER = "__browserd_blocked", REPORT = "__browserd_blocked_report", hasOwn = O.prototype.hasOwnProperty;
     if (apply(hasOwn, W, [K])) return;
-    const getDesc = O.getOwnPropertyDescriptor, defProp = O.defineProperty, isProtoOf = O.prototype.isPrototypeOf;
+    const getDesc = O.getOwnPropertyDescriptor, defProp = O.defineProperty, isProtoOf = O.prototype.isPrototypeOf, freeze = O.freeze;
     const proto = (C) => C && C.prototype;
     const getter = (C, n) => { const d = proto(C) && getDesc(proto(C), n); return d && d.get; };
     const setProto = O.setPrototypeOf, list = () => setProto([], null);
@@ -211,9 +258,13 @@ pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
     const targetGet = getter(Event, "target"), SEP = proto(W.SubmitEvent), submitterGet = getter(W.SubmitEvent, "submitter");
     const tagGet = getter(Element, "tagName"), inVal = getter(W.HTMLInputElement, "value"), taVal = getter(W.HTMLTextAreaElement, "value");
     const elsGet = getter(W.HTMLFormElement, "elements"), baseGet = getter(Node, "baseURI"), originGet = getter(URL, "origin");
-    const docGet = getter(Node, "ownerDocument"), viewGet = getter(Document, "defaultView");
+    const docGet = getter(Node, "ownerDocument"), viewGet = getter(Document, "defaultView"), urlGet = getter(Document, "URL");
     const nlLen = getter(W.NodeList, "length"), nlItem = NLP && NLP.item;
     const hcLen = getter(W.HTMLCollection, "length"), hcItem = proto(W.HTMLCollection) && proto(W.HTMLCollection).item;
+    const fdGet = getter(W.FormDataEvent, "formData"), FDP = proto(W.FormData);
+    const fdKeys = FDP && FDP.keys, fdDelete = FDP && FDP.delete, fdAppend = FDP && FDP.append;
+    let iterNext = null;
+    try { iterNext = O.getPrototypeOf(apply(fdKeys, new W.FormData(), [])).next; } catch (e) {}
     const nativeSubmit = FP && FP.submit, nativeAttachShadow = E.attachShadow;
     const formGets = list();
     const formOwners = [W.HTMLInputElement, W.HTMLTextAreaElement, W.HTMLButtonElement, W.HTMLSelectElement, W.HTMLObjectElement, W.HTMLOutputElement, W.HTMLFieldSetElement];
@@ -223,7 +274,7 @@ pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
     }
     const wm = new WeakMap(), wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set;
     const recs = list(), filledEls = list(), shadowRoots = list();
-    let blocked = 0, stashed = null;
+    let blocked = 0, stashed = null, lastSubmit = null;
     const attr = (x, n) => apply(getAttr, x, [n]);
     const lower = (s) => apply(strLower, apply(strTrim, Str(s), []), []);
     const tagOf = (x) => { try { return apply(strUpper, Str(apply(tagGet, x, [])), []); } catch (e) { return ""; } };
@@ -231,19 +282,25 @@ pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
     const isNodeList = (a) => !!NLP && apply(isProtoOf, NLP, [a]);
     const len = (a) => { const g = isNodeList(a) ? nlLen : hcLen; return g ? apply(g, a, []) : a.length; };
     const at = (a, i) => { const f = isNodeList(a) ? nlItem : hcItem; return f ? apply(f, a, [i]) : a[i]; };
+    // The document a node belongs to (this window's for a detached or unknown node).
+    const docOf = (x) => { try { return (docGet && apply(docGet, x, [])) || W.document; } catch (e) { return W.document; } };
     const owner = (x) => {
         for (let i = 0; i < formGets.length; i++) {
             if (apply(isProtoOf, formGets[i].p, [x])) { const f = apply(formGets[i].g, x, []); if (f) return f; break; }
         }
         const id = attr(x, "form");
-        return (id ? apply(byId, D, [id]) : null) || apply(closest, x, ["form"]);
+        return (id ? apply(byId, docOf(x), [id]) : null) || apply(closest, x, ["form"]);
     };
     const target = (f, s) => {
         let raw = null;
         if (s && apply(hasAttr, s, ["formaction"])) raw = attr(s, "formaction");
         else if (f && apply(hasAttr, f, ["action"])) raw = attr(f, "action");
         raw = raw === null ? "" : apply(strTrim, Str(raw), []);
-        try { return apply(originGet, new OURL(raw === "" ? L.href : raw, (baseGet && apply(baseGet, D, [])) || L.href), []); } catch (e) { return "null"; }
+        try {
+            const d = docOf(f);
+            const here = d === W.document || !urlGet ? W.location.href : apply(urlGet, d, []);
+            return apply(originGet, new OURL(raw === "" ? here : raw, (baseGet && apply(baseGet, d, [])) || here), []);
+        } catch (e) { return "null"; }
     };
     const fields = (f) => {
         const out = list();
@@ -251,42 +308,70 @@ pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
             const own = elsGet ? apply(elsGet, f, []) : null;
             if (own) { const n = len(own); for (let i = 0; i < n; i++) add(out, at(own, i)); }
         } catch (e) {} // the document scan below still covers light-DOM fields
-        const xs = apply(qsa, D, ["input, textarea"]), n = len(xs);
+        const xs = apply(qsa, docOf(f), ["input, textarea"]), n = len(xs);
         for (let i = 0; i < n; i++) { const x = at(xs, i); if (owner(x) === f) add(out, x); }
         return out;
     };
-    const refused = (xs, to) => {
+    const matches = (v, r) => v === r.v || (r.v.length >= 8 && apply(strIndexOf, v, [r.v]) !== -1);
+    // This document's fills, for its own checks and the guards of same-origin frames and
+    // popups it is an ancestor / opener of.
+    const peer = freeze({
+        __proto__: null,
+        count: () => recs.length,
+        originOf: (x) => apply(wmGet, wm, [x]),
+        origins: (out) => { for (let j = 0; j < recs.length; j++) add(out, recs[j].o); },
+        valueOrigins: (v, out) => { for (let j = 0; j < recs.length; j++) if (matches(v, recs[j])) add(out, recs[j].o); },
+    });
+    // This guard plus those of same-origin ancestors and the opener: a filled field moved
+    // into another document is still recognised there.
+    const everyone = () => {
+        const out = list();
+        add(out, peer);
+        const visit = (w) => {
+            try { if (w && w !== W && apply(hasOwn, w, [K])) { const p = w[K].peer; if (p) add(out, p); } } catch (e) {}
+        };
+        try { let c = W, p = W.parent; for (let i = 0; i < 16 && p && p !== c; i++) { visit(p); c = p; p = p.parent; } } catch (e) {}
+        try { visit(W.opener); } catch (e) {}
+        return out;
+    };
+    const total = (ps) => { let n = 0; for (let i = 0; i < ps.length; i++) n += ps[i].count(); return n; };
+    const originIn = (ps, x) => { for (let i = 0; i < ps.length; i++) { const o = ps[i].originOf(x); if (o !== undefined) return o; } return undefined; };
+    const valueIn = (ps, v) => { const out = list(); for (let i = 0; i < ps.length; i++) ps[i].valueOrigins(v, out); return out; };
+    const refused = (xs, to, ps) => {
+        const all = list();
+        for (let i = 0; i < ps.length; i++) ps[i].origins(all);
         let approved = false;
-        for (let j = 0; j < recs.length; j++) if (recs[j].o === to) approved = true;
+        for (let j = 0; j < all.length; j++) if (all[j] === to) approved = true;
         for (let i = 0; i < xs.length; i++) {
             const x = xs[i];
-            const o = apply(wmGet, wm, [x]);
+            const o = originIn(ps, x);
             if (o !== undefined && o !== to) return true;
             const v = valueOf(x);
             if (typeof v !== "string" || v === "") continue;
             if (!approved && tagOf(x) === "INPUT" && lower(attr(x, "type") || "") === "password") return true;
-            for (let j = 0; j < recs.length; j++) {
-                const r = recs[j];
-                if (r.o !== to && (v === r.v || (r.v.length >= 8 && apply(strIndexOf, v, [r.v]) !== -1))) return true;
-            }
+            const vo = valueIn(ps, v);
+            for (let j = 0; j < vo.length; j++) if (vo[j] !== to) return true;
         }
         return false;
     };
     const check = (f, s, anySubmitter) => {
-        if (!f || recs.length === 0) return null;
+        if (!f) return null;
+        const ps = everyone();
+        if (total(ps) === 0) return null;
         const xs = fields(f);
         const tos = list();
         add(tos, target(f, s));
         if (anySubmitter) {
-            const fa = apply(qsa, D, ["[formaction]"]), n = len(fa);
+            const fa = apply(qsa, docOf(f), ["[formaction]"]), n = len(fa);
             for (let i = 0; i < n; i++) { const b = at(fa, i); if (owner(b) === f) add(tos, target(f, b)); }
         }
-        for (let i = 0; i < tos.length; i++) if (refused(xs, tos[i])) return tos[i];
+        for (let i = 0; i < tos.length; i++) if (refused(xs, tos[i], ps)) return tos[i];
         return null;
     };
+    const anyFills = () => { if (recs.length > 0) return true; try { return total(everyone()) > 0; } catch (e) { return true; } };
     const allowed = (f, s, anySubmitter) => {
         let bad;
-        try { bad = check(f, s, anySubmitter) !== null; } catch (e) { bad = recs.length > 0; }
+        try { bad = check(f, s, anySubmitter) !== null; } catch (e) { bad = anyFills(); }
         if (bad) blocked++;
         return !bad;
     };
@@ -296,37 +381,66 @@ pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
         const known = !!submitterGet && !!SEP && apply(isProtoOf, SEP, [e]);
         let s = null;
         try { if (known) s = apply(submitterGet, e, []); } catch (err) {}
-        if (!allowed(f, s, !known)) { apply(prevent, e, []); apply(stopNow, e, []); }
+        if (!allowed(f, s, !known)) { lastSubmit = null; apply(prevent, e, []); apply(stopNow, e, []); return; }
+        // Its `formdata` event comes next, in the same task: re-checked there with this submitter.
+        lastSubmit = { __proto__: null, f: f, s: s };
+    };
+    // Every submission builds its entry list after all `submit` listeners ran (and
+    // `form.submit()` fires no `submit` event at all), so the target is checked again
+    // here. Not cancellable: a refused one is emptied and marked instead.
+    const onFormData = (e) => {
+        let f;
+        try { f = apply(targetGet, e, []); if (!FP || !apply(isProtoOf, FP, [f])) return; } catch (err) { return; }
+        const s = lastSubmit && lastSubmit.f === f ? lastSubmit.s : null;
+        lastSubmit = null;
+        if (allowed(f, s, false)) return;
+        let fd = null;
+        try { fd = apply(fdGet, e, []); } catch (err) { return; }
+        try {
+            const names = list(), it = apply(fdKeys, fd, []);
+            for (let r = apply(iterNext, it, []); !r.done; r = apply(iterNext, it, [])) add(names, r.value);
+            for (let i = 0; i < names.length; i++) apply(fdDelete, fd, [names[i]]);
+        } catch (err) {}
+        // In a popup (its top window has an opener) browserd never reads this guard's
+        // count, so the navigation check is asked to count the block instead.
+        let popup = true;
+        try { popup = !!W.top.opener; } catch (err) {}
+        if (popup) blocked--;
+        try { apply(fdAppend, fd, [popup ? REPORT : MARKER, "1"]); } catch (err) {}
     };
     apply(addEL, W, ["submit", onSubmit, true]);
-    // The guard of the document a node belongs to, when that's another frame's.
-    const guardOf = (node) => {
-        try {
-            const v = apply(viewGet, apply(docGet, node, []), []);
-            if (v && v !== W && apply(hasOwn, v, [K])) return v[K];
-        } catch (e) {}
-        return null;
-    };
-    // Method shorthand: no inner name binding to the wrapper itself.
-    const wrappers = {
-        submit() {
-            const g = guardOf(this);
-            if (!(g ? g.submitAllowed(this) : allowed(this, null, false))) return;
-            return apply(nativeSubmit, this, arguments);
-        },
-        attachShadow() {
-            const root = apply(nativeAttachShadow, this, arguments);
-            apply(addEL, root, ["submit", onSubmit, true]);
-            add(shadowRoots, root);
-            return root;
-        },
-    };
-    const wrap = (obj, name) => defProp(obj, name, { value: wrappers[name], writable: true, enumerable: true, configurable: true });
-    if (nativeSubmit) wrap(FP, "submit");
-    if (nativeAttachShadow) wrap(E, "attachShadow");
+    if (fdGet) apply(addEL, W, ["formdata", onFormData, true]);
+    if (!ISOLATED) {
+        // The guard of the document a node belongs to, when that's another frame's.
+        const guardOf = (node) => {
+            try {
+                const v = apply(viewGet, apply(docGet, node, []), []);
+                if (v && v !== W && apply(hasOwn, v, [K])) return v[K];
+            } catch (e) {}
+            return null;
+        };
+        // Method shorthand: no inner name binding to the wrapper itself.
+        const wrappers = {
+            submit() {
+                const g = guardOf(this);
+                if (!(g ? g.submitAllowed(this) : allowed(this, null, false))) return;
+                return apply(nativeSubmit, this, arguments);
+            },
+            attachShadow() {
+                const root = apply(nativeAttachShadow, this, arguments);
+                apply(addEL, root, ["submit", onSubmit, true]);
+                if (fdGet) apply(addEL, root, ["formdata", onFormData, true]);
+                add(shadowRoots, root);
+                return root;
+            },
+        };
+        const wrap = (obj, name) => defProp(obj, name, { value: wrappers[name], writable: true, enumerable: true, configurable: true });
+        if (nativeSubmit) wrap(FP, "submit");
+        if (nativeAttachShadow) wrap(E, "attachShadow");
+    }
     const NON_TEXT = ["hidden", "submit", "button", "image", "reset", "checkbox", "radio", "file"];
     const fillCheck = (el, page, type, form) => {
-        if (L.origin !== page) return "ORIGIN_MISMATCH";
+        if (W.location.origin !== page) return "ORIGIN_MISMATCH";
         const tag = tagOf(el);
         const t = tag === "INPUT" ? (lower(attr(el, "type") || "") || "text") : apply(strLower, tag, []);
         if (t !== type) return "TYPE_MISMATCH";
@@ -335,67 +449,77 @@ pub const GUARD_BOOTSTRAP_JS: &str = r#"(function () {
         const f = owner(el);
         if (f) {
             if (target(f, null) !== form) return "ORIGIN_MISMATCH";
-            const fa = apply(qsa, D, ["[formaction]"]), n = len(fa);
+            const fa = apply(qsa, docOf(f), ["[formaction]"]), n = len(fa);
             for (let i = 0; i < n; i++) { const b = at(fa, i); if (owner(b) === f && target(f, b) !== form) return "FORMACTION_MISMATCH"; }
         }
         return null;
     };
-    defProp(W, K, { enumerable: false, writable: false, configurable: false, value: O.freeze({
+    const holds = (v) => typeof v === "string" && v !== "" && valueIn(everyone(), v).length > 0;
+    defProp(W, K, { enumerable: false, writable: false, configurable: false, value: freeze({
         __proto__: null,
         owner: owner,
         target: target,
         fillCheck: fillCheck,
+        peer: peer,
         record: (el, o, v) => { apply(wmSet, wm, [el, o]); add(filledEls, el); add(recs, { __proto__: null, o: Str(o), v: Str(v) }); },
         filled: () => { const out = list(); for (let i = 0; i < filledEls.length; i++) add(out, filledEls[i]); return out; },
         roots: () => { const out = list(); for (let i = 0; i < shadowRoots.length; i++) add(out, shadowRoots[i]); return out; },
-        textHoldsSecret: (t) => {
-            if (typeof t !== "string" || t === "") return false;
-            const v = apply(strTrim, t, []);
-            for (let j = 0; j < recs.length; j++) {
-                const r = recs[j];
-                if (v === r.v || (r.v.length >= 8 && apply(strIndexOf, t, [r.v]) !== -1)) return true;
-            }
-            return false;
-        },
+        // Isolated world only (unreachable by page script there): closed shadow roots
+        // browserd found over CDP, for masking.
+        addRoot: ISOLATED ? (r) => { add(shadowRoots, r); } : undefined,
+        textHoldsSecret: (t) => typeof t === "string" && (holds(t) || holds(apply(strTrim, t, []))),
         stash: (v) => { stashed = v; },
         stashed: () => stashed,
-        holdsSecret: (x) => {
-            if (apply(wmGet, wm, [x]) !== undefined) return true;
-            const v = valueOf(x);
-            if (typeof v !== "string" || v === "") return false;
-            for (let j = 0; j < recs.length; j++) {
-                const r = recs[j];
-                if (v === r.v || (r.v.length >= 8 && apply(strIndexOf, v, [r.v]) !== -1)) return true;
-            }
-            return false;
-        },
+        holdsSecret: (x) => originIn(everyone(), x) !== undefined || holds(valueOf(x)),
         check: (f, s) => check(f, s, false),
         submitAllowed: (f) => allowed(f, null, false),
         take: () => { const n = blocked; blocked = 0; return n; },
     }) });
-})();"#;
-
-/// Statements run at the start of every guarded fill / click / submit evaluation:
-/// install the guard if the init script didn't (engine without
-/// `addScriptToEvaluateOnNewDocument`, or a document that predates it) and bind it to `G`.
-fn guard_prelude() -> String {
-    format!(
-        "\n                {GUARD_BOOTSTRAP_JS}\n                const G = window[{GUARD_KEY:?}];"
-    )
+})();"#
+        )
+    };
 }
 
-/// Register [`GUARD_BOOTSTRAP_JS`] to run first in every new document of the page.
-/// Best-effort: engines lacking the method still get the guard lazily at fill time.
-pub async fn install_guard_bootstrap(client: &CdpClient, session_id: Option<&str>) {
+/// [`guard_bootstrap_js!`] for the page's own world ([`GuardWorld::Main`], Lightpanda).
+pub const GUARD_BOOTSTRAP_JS: &str = guard_bootstrap_js!("false");
+
+/// [`guard_bootstrap_js!`] for the [`GUARD_WORLD`] isolated world
+/// ([`GuardWorld::Isolated`], Chromium).
+pub const ISOLATED_GUARD_JS: &str = guard_bootstrap_js!("true");
+
+/// Statements run at the start of every guarded fill / click / submit evaluation, binding
+/// the guard to `G`. In the main world the guard is installed first if the init script
+/// didn't (engine without `addScriptToEvaluateOnNewDocument`, or a document that
+/// predates it). In the isolated world it never is: there the init script runs when the
+/// document's JS is first set up, before any page script, and a missing guard means
+/// something went wrong, so the action fails closed (`GUARD_UNAVAILABLE`).
+fn guard_prelude(world: GuardWorld) -> String {
+    match world {
+        GuardWorld::Main => format!(
+            "\n                {GUARD_BOOTSTRAP_JS}\n                const G = window[{GUARD_KEY:?}];"
+        ),
+        GuardWorld::Isolated => format!("\n                const G = window[{GUARD_KEY:?}];"),
+    }
+}
+
+/// Register the guard ([`GUARD_BOOTSTRAP_JS`], or [`ISOLATED_GUARD_JS`] in the
+/// [`GUARD_WORLD`] world) to run first in every new document of the page. Best-effort:
+/// without it, main-world engines get the guard lazily at fill time, and isolated-world
+/// actions fail closed.
+pub async fn install_guard_bootstrap(
+    client: &CdpClient,
+    session_id: Option<&str>,
+    world: GuardWorld,
+) {
+    let params = match world {
+        GuardWorld::Main => json!({ "source": GUARD_BOOTSTRAP_JS }),
+        GuardWorld::Isolated => json!({ "source": ISOLATED_GUARD_JS, "worldName": GUARD_WORLD }),
+    };
     if let Err(e) = client
-        .call_with_session(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": GUARD_BOOTSTRAP_JS }),
-            session_id,
-        )
+        .call_with_session("Page.addScriptToEvaluateOnNewDocument", params, session_id)
         .await
     {
-        tracing::warn!(error = %e, "guard bootstrap not registered; installing lazily at fill time");
+        tracing::warn!(error = %e, "guard bootstrap not registered");
     }
 }
 
@@ -408,7 +532,12 @@ pub async fn install_guard_bootstrap(client: &CdpClient, session_id: Option<&str
 /// approved target origin are then recorded with the in-page submission guard
 /// ([`GUARD_BOOTSTRAP_JS`]) before the value is set. Interpret the result with
 /// [`check_inject_result`].
-pub fn inject_value_js(idx: usize, value: &str, guard: Option<&SecretFillGuard>) -> Result<String> {
+pub fn inject_value_js(
+    idx: usize,
+    value: &str,
+    guard: Option<&SecretFillGuard>,
+    world: GuardWorld,
+) -> Result<String> {
     let val_json = serde_json::to_string(value)
         .map_err(|e| BrowserError::Internal(format!("serialize value failed: {e}")))?;
     let guard_json = match guard {
@@ -450,7 +579,7 @@ pub fn inject_value_js(idx: usize, value: &str, guard: Option<&SecretFillGuard>)
                 return "OK";
             }})()"#,
         selector = INTERACTIVE_SELECTOR,
-        prelude = guard_prelude(),
+        prelude = guard_prelude(world),
     ))
 }
 
@@ -460,7 +589,7 @@ pub fn inject_value_js(idx: usize, value: &str, guard: Option<&SecretFillGuard>)
 /// `submit`|`image`) is refused up front if the guard would block its submission; a
 /// submission the click still triggers (e.g. via page handlers) and the guard blocks is
 /// reported as `SUBMIT_BLOCKED`. Interpret with [`check_action_result`].
-pub fn click_js(idx: usize) -> String {
+pub fn click_js(idx: usize, world: GuardWorld) -> String {
     format!(
         r#"(function() {{
                 const els = document.querySelectorAll({selector:?});
@@ -478,13 +607,13 @@ pub fn click_js(idx: usize) -> String {
                 return G.take() ? "SUBMIT_BLOCKED" : "OK";
             }})()"#,
         selector = INTERACTIVE_SELECTOR,
-        prelude = guard_prelude(),
+        prelude = guard_prelude(world),
     )
 }
 
 /// JS that submits the form owning element `idx` (or the first form), with the same
 /// guard as [`click_js`]. Interpret with [`check_action_result`].
-pub fn submit_js(idx: Option<usize>) -> String {
+pub fn submit_js(idx: Option<usize>, world: GuardWorld) -> String {
     let find_form = match idx {
         Some(idx) => format!(
             r#"const els = document.querySelectorAll({INTERACTIVE_SELECTOR:?});
@@ -504,7 +633,7 @@ pub fn submit_js(idx: Option<usize>) -> String {
                 if (form.requestSubmit) form.requestSubmit(); else form.submit();
                 return G.take() ? "SUBMIT_BLOCKED" : "OK";
             }})()"#,
-        prelude = guard_prelude(),
+        prelude = guard_prelude(world),
     )
 }
 
@@ -705,9 +834,12 @@ const MASK_BODY_JS: &str = r###"
 ///   inputs of `maxlength` 1-2), or the nearest rendered ancestor of a filled field that
 ///   isn't visible itself (a hidden input behind per-digit boxes).
 ///
-/// Covers the main document, open and closed shadow roots (via the guard's `roots()`)
-/// and same-origin frames. Cross-origin frames are not reachable (browserd never fills
-/// secrets into them).
+/// Covers the main document, open and closed shadow roots (closed ones via the guard's
+/// `roots()`, handed to it over CDP first) and same-origin frames. Cross-origin frames
+/// are not reachable (browserd never fills secrets into them). Runs in the guard's
+/// isolated world ([`GUARD_WORLD`]), as do [`SCREENSHOT_VERIFY_JS`] and
+/// [`SCREENSHOT_UNMASK_JS`], so page script can't reach the stashed mask or fake the
+/// verify step.
 ///
 /// Each element gets inline `!important` styles that make its text, caret and dots
 /// transparent over an opaque grey box (plus a `::selection` override), verified with
@@ -728,7 +860,7 @@ pub fn screenshot_mask_js(secret_idxs: &[usize]) -> String {
         .replace("__GUARD_KEY__", &format!("{GUARD_KEY:?}"));
     format!(
         "(function() {{ /* {MASK_KEY} */{prelude}{body}}})()",
-        prelude = guard_prelude()
+        prelude = guard_prelude(GuardWorld::Isolated)
     )
 }
 
@@ -851,12 +983,13 @@ pub fn click_at_check_js(x: f64, y: f64) -> String {
         .replace("__GUARD_KEY__", &format!("{GUARD_KEY:?}"));
     format!(
         "(function() {{{prelude}{body}}})()",
-        prelude = guard_prelude()
+        prelude = guard_prelude(GuardWorld::Isolated)
     )
 }
 
 /// Like [`GUARD_VIOLATION_JS`], but also collects submissions blocked by the guards of
-/// same-origin frames (a click can land in one). Interpret with [`check_guard_violation`].
+/// same-origin frames (a click can land in one, or a filled field be moved into one).
+/// Interpret with [`check_guard_violation`].
 pub const FRAMES_GUARD_VIOLATION_JS: &str = r#"(function() {
     let n = 0;
     const walk = (w, depth) => {
@@ -964,35 +1097,47 @@ pub fn default_extra_headers_params(config: &Config) -> Value {
     json!({ "headers": Value::Object(hdr_map) })
 }
 
-/// Per-domain `headers` (beyond `[defaults]`) must only reach matching hosts, never
-/// third-party subresources: intercept requests with the Fetch domain and add them
-/// per request URL. Interception is scoped to the hosts that define headers, events
-/// arrive on a lossless dedicated stream, and every paused request is always
-/// resumed (concurrently, see [`resume_paused_request`]), so a slow or failing path
-/// can't stall a page load.
+/// Intercepts requests with the Fetch domain for two jobs:
 ///
-/// Returns `None` when no domain defines headers or the engine rejects `Fetch.enable`
-/// (in which case per-domain headers are simply not sent).
-pub async fn start_domain_header_interceptor(
+/// - Per-domain `headers` (beyond `[defaults]`) must only reach matching hosts, never
+///   third-party subresources, so they're added per request URL. Interception for them
+///   is scoped to the hosts that define headers.
+/// - With a [`NavGuard`] (Chromium), once it is armed by a secret fill (see
+///   [`enable_request_interception`]), every navigation request is checked and aborted
+///   if it would carry a filled secret elsewhere.
+///
+/// Events arrive on a lossless dedicated stream, and every paused request is always
+/// resumed or failed (concurrently, see [`resume_paused_request`]), so a slow or
+/// failing path can't stall a page load. `session_id` is `None` for browser-level
+/// interception, which covers every target (Chromium: popups included).
+///
+/// Returns `None` when there is nothing to intercept (no domain defines headers and no
+/// `nav` guard) or the engine rejects `Fetch.enable` (in which case per-domain headers
+/// are simply not sent).
+pub async fn start_request_interceptor(
     client: &Arc<CdpClient>,
     session_id: Option<String>,
     config: &Arc<Config>,
+    nav: Option<Arc<NavGuard>>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let patterns = fetch_patterns_for_header_domains(config);
-    if patterns.is_empty() {
+    if patterns.is_empty() && nav.is_none() {
         return None;
     }
     let mut paused = client.subscribe_fetch_paused();
-    if let Err(e) = client
-        .call_with_session(
-            "Fetch.enable",
-            json!({ "patterns": patterns }),
-            session_id.as_deref(),
-        )
-        .await
-    {
-        tracing::warn!(error = %e, "Fetch.enable failed; per-domain headers will not be sent");
-        return None;
+    if !patterns.is_empty() {
+        if let Err(e) = client
+            .call_with_session(
+                "Fetch.enable",
+                json!({ "patterns": patterns }),
+                session_id.as_deref(),
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "Fetch.enable failed; per-domain headers will not be sent");
+            // Without a navigation guard there is nothing else to intercept for.
+            nav.as_ref()?;
+        }
     }
     let client = Arc::clone(client);
     let config = Arc::clone(config);
@@ -1001,14 +1146,66 @@ pub async fn start_domain_header_interceptor(
             let Some(request_id) = ev.params.get("requestId").cloned() else {
                 continue;
             };
-            let params = continue_params(&config, request_id.clone(), &ev.params);
             let client = Arc::clone(&client);
             let sid = session_id.clone();
+            if let Some(nav) = nav.as_ref().filter(|n| n.is_armed()) {
+                let is_nav =
+                    ev.params.get("resourceType").and_then(Value::as_str) == Some("Document");
+                let url = ev
+                    .params
+                    .pointer("/request/url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if is_nav
+                    && nav.check(url, &nav_guard::Body::from_paused(&ev.params))
+                        != nav_guard::Verdict::Allow
+                {
+                    tokio::spawn(async move {
+                        abort_paused_request(&client, sid.as_deref(), request_id).await;
+                    });
+                    continue;
+                }
+            }
+            let params = continue_params(&config, request_id.clone(), &ev.params);
             tokio::spawn(async move {
                 resume_paused_request(&client, sid.as_deref(), request_id, params).await;
             });
         }
     }))
+}
+
+/// (Re-)enable Fetch interception with the per-domain header patterns plus, once a
+/// secret was filled, every navigation request ([`start_request_interceptor`] must be
+/// running for the same `session_id`). An error means navigations are not checked.
+pub async fn enable_request_interception(
+    client: &CdpClient,
+    session_id: Option<&str>,
+    config: &Config,
+) -> Result<()> {
+    let mut patterns = fetch_patterns_for_header_domains(config);
+    patterns
+        .push(json!({ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }));
+    client
+        .call_with_session("Fetch.enable", json!({ "patterns": patterns }), session_id)
+        .await
+        .map(|_| ())
+}
+
+/// Abort a paused navigation: `Aborted` cancels it without an error page, so the page
+/// that started it stays. Logs carry no URL.
+async fn abort_paused_request(client: &CdpClient, sid: Option<&str>, request_id: Value) {
+    tracing::warn!("navigation carrying a filled secret to an unapproved origin aborted");
+    if client
+        .call_with_session(
+            "Fetch.failRequest",
+            json!({ "requestId": request_id, "errorReason": "Aborted" }),
+            sid,
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!("Fetch.failRequest failed; the paused navigation stays paused");
+    }
 }
 
 /// Continue a paused request; never leaves it paused. If the engine rejects the
@@ -1179,11 +1376,11 @@ mod tests {
         let url = Url::parse("https://site.test/login").unwrap();
         let snap = snapshot(&url, r#"<form><input type="password"></form>"#);
         let g = SecretFillGuard::from_snapshot(&url, &snap, "@1").unwrap();
-        let js = inject_value_js(0, "pw", Some(&g)).unwrap();
+        let js = inject_value_js(0, "pw", Some(&g), GuardWorld::Main).unwrap();
         assert!(js.contains(
             r#"const g = {"form":"https://site.test","page":"https://site.test","type":"password"};"#
         ));
-        assert!(inject_value_js(0, "v", None)
+        assert!(inject_value_js(0, "v", None, GuardWorld::Isolated)
             .unwrap()
             .contains("const g = null;"));
 
@@ -1255,25 +1452,66 @@ mod tests {
                 Err(BrowserError::Internal(_))
             ));
         }
-        assert!(click_js(3).contains("const el = els[3];"));
-        assert!(submit_js(None).contains("document.forms[0]"));
+        assert!(click_js(3, GuardWorld::Main).contains("const el = els[3];"));
+        assert!(submit_js(None, GuardWorld::Isolated).contains("document.forms[0]"));
     }
 
     #[test]
-    fn guard_is_installed_by_every_guarded_action() {
+    fn guard_is_installed_lazily_only_in_the_main_world() {
         let url = Url::parse("https://site.test/login").unwrap();
         let snap = snapshot(&url, r#"<form><input type="password"></form>"#);
         let g = SecretFillGuard::from_snapshot(&url, &snap, "@1").unwrap();
-        let fill = inject_value_js(0, "pw", Some(&g)).unwrap();
-        for js in [
-            fill.as_str(),
-            &click_js(0),
-            &submit_js(Some(0)),
-            &submit_js(None),
-        ] {
-            assert!(js.contains(GUARD_BOOTSTRAP_JS));
+        let bind = format!("const G = window[{GUARD_KEY:?}];");
+        for world in [GuardWorld::Main, GuardWorld::Isolated] {
+            let fill = inject_value_js(0, "pw", Some(&g), world).unwrap();
+            for js in [
+                fill.as_str(),
+                &click_js(0, world),
+                &submit_js(Some(0), world),
+                &submit_js(None, world),
+            ] {
+                assert!(js.contains(&bind));
+                assert!(js.contains("if (!G) return \"GUARD_UNAVAILABLE\";"));
+                // Main world: installed if missing. Isolated world: never (fails closed).
+                assert_eq!(js.contains(GUARD_BOOTSTRAP_JS), world == GuardWorld::Main);
+                assert!(!js.contains(ISOLATED_GUARD_JS));
+                assert!(!js.contains("const ISOLATED = true"));
+            }
+            assert!(fill.contains(r#"G.record(el, g.form, "pw");"#));
         }
-        assert!(fill.contains(r#"G.record(el, g.form, "pw");"#));
+        // Chromium-only JS always runs in the isolated world.
+        for js in [screenshot_mask_js(&[]), click_at_check_js(1.0, 2.0)] {
+            assert!(js.contains(&bind) && !js.contains("const ISOLATED ="));
+        }
+    }
+
+    #[test]
+    fn guard_variants_differ_only_in_the_world_flag() {
+        assert!(GUARD_BOOTSTRAP_JS.starts_with("(function () {\n    const ISOLATED = false;"));
+        assert!(ISOLATED_GUARD_JS.starts_with("(function () {\n    const ISOLATED = true;"));
+        assert_eq!(
+            GUARD_BOOTSTRAP_JS.replacen("ISOLATED = false", "ISOLATED = true", 1),
+            ISOLATED_GUARD_JS
+        );
+        // Page-world wrappers only outside the isolated world; listeners in both.
+        assert!(GUARD_BOOTSTRAP_JS.contains("if (!ISOLATED) {"));
+        assert!(GUARD_BOOTSTRAP_JS.contains(r#"apply(addEL, W, ["submit", onSubmit, true]);"#));
+        assert!(GUARD_BOOTSTRAP_JS.contains(r#"apply(addEL, W, ["formdata", onFormData, true]);"#));
+        assert!(GUARD_BOOTSTRAP_JS.contains("addRoot: ISOLATED ?"));
+        // A refused `formdata` is emptied and marked for the navigation check.
+        assert!(GUARD_BOOTSTRAP_JS.contains(&format!("MARKER = {BLOCK_MARKER:?}")));
+        assert!(
+            GUARD_BOOTSTRAP_JS.contains("apply(fdAppend, fd, [popup ? REPORT : MARKER, \"1\"])")
+        );
+        assert!(GUARD_BOOTSTRAP_JS.contains(&format!("REPORT = {BLOCK_MARKER_REPORT:?}")));
+        assert!(BLOCK_MARKER_REPORT.starts_with(BLOCK_MARKER));
+        // Fills of same-origin ancestors and the opener count in every frame.
+        assert!(GUARD_BOOTSTRAP_JS.contains("W.parent") && GUARD_BOOTSTRAP_JS.contains("W.opener"));
+        // The document and location are read live (a reused window keeps the guard).
+        assert!(
+            !GUARD_BOOTSTRAP_JS.contains("D = document")
+                && !GUARD_BOOTSTRAP_JS.contains("L = location")
+        );
     }
 
     #[test]
@@ -1296,8 +1534,8 @@ mod tests {
     fn screenshot_mask_js_covers_secret_fields_and_fails_closed() {
         let js = screenshot_mask_js(&[1, 4]);
         assert!(
-            js.contains(GUARD_BOOTSTRAP_JS),
-            "installs the guard if missing"
+            !js.contains(GUARD_BOOTSTRAP_JS),
+            "never installs the guard (isolated world)"
         );
         assert!(js.contains("if (!G) return \"GUARD_UNAVAILABLE\";"));
         assert!(js.contains("const IDXS = [1,4], SELECTOR = "));
@@ -1370,12 +1608,13 @@ mod tests {
         assert!(GUARD_BOOTSTRAP_JS.contains("holdsSecret: (x) =>"));
         assert!(GUARD_BOOTSTRAP_JS.contains("textHoldsSecret: (t) =>"));
         assert!(GUARD_BOOTSTRAP_JS.contains("add(shadowRoots, root);"));
+        assert!(GUARD_BOOTSTRAP_JS.contains("add(shadowRoots, r);"));
     }
 
     #[test]
     fn click_at_check_js_guards_submitters_under_the_point() {
         let js = click_at_check_js(12.5, 300.0);
-        assert!(js.contains(GUARD_BOOTSTRAP_JS));
+        assert!(!js.contains(GUARD_BOOTSTRAP_JS));
         assert!(js.contains("let X = 12.5, Y = 300, doc = document, g = G"));
         assert!(js.contains("doc.elementFromPoint(X, Y)"));
         // Same-origin frames are descended and checked with their own guard.

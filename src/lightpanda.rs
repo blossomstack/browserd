@@ -11,7 +11,7 @@ use crate::cdp::{CdpClient, LightpandaProcessManager};
 use crate::cdp_page::{
     check_action_result, check_guard_violation, check_inject_result, click_js,
     default_extra_headers_params, inject_value_js, install_guard_bootstrap, parse_ref_index,
-    resource_types_to_blocked_patterns, start_domain_header_interceptor, submit_js,
+    resource_types_to_blocked_patterns, start_request_interceptor, submit_js, GuardWorld,
     SecretFillGuard, GUARD_VIOLATION_JS, INTERACTIVE_SELECTOR,
 };
 use crate::config::{Config, EffectiveDomainProfile};
@@ -127,7 +127,8 @@ impl LightpandaBackend {
         let _ = self.cdp_call("Runtime.enable", json!({})).await;
         // Secret submission guard first, so it runs before any page script.
         if let Some(client) = self.client.clone() {
-            install_guard_bootstrap(&client, self.cdp_session_id.as_deref()).await;
+            install_guard_bootstrap(&client, self.cdp_session_id.as_deref(), GuardWorld::Main)
+                .await;
         }
 
         // Global default headers go everywhere; per-domain headers are added only to
@@ -140,7 +141,7 @@ impl LightpandaBackend {
             .await;
         if let Some(client) = self.client.clone() {
             self.header_task =
-                start_domain_header_interceptor(&client, self.cdp_session_id.clone(), &self.config)
+                start_request_interceptor(&client, self.cdp_session_id.clone(), &self.config, None)
                     .await;
         }
 
@@ -394,7 +395,7 @@ impl LightpandaBackend {
         value: &str,
         guard: Option<&SecretFillGuard>,
     ) -> Result<()> {
-        let js = inject_value_js(parse_ref_index(ref_id)?, value, guard)?;
+        let js = inject_value_js(parse_ref_index(ref_id)?, value, guard, GuardWorld::Main)?;
         check_inject_result(ref_id, &self.eval_string(&js).await?)
     }
 
@@ -471,7 +472,7 @@ impl BrowserBackend for LightpandaBackend {
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
-        let res = self.eval_string(&click_js(idx)).await?;
+        let res = self.eval_string(&click_js(idx, GuardWorld::Main)).await?;
         check_action_result(Some(ref_id), &res)?;
 
         Self::wait_for_load_event(&mut events, 1_500).await;
@@ -556,7 +557,7 @@ impl BrowserBackend for LightpandaBackend {
         let mut events = client.subscribe();
 
         let idx = ref_id.map(parse_ref_index).transpose()?;
-        let res = self.eval_string(&submit_js(idx)).await?;
+        let res = self.eval_string(&submit_js(idx, GuardWorld::Main)).await?;
         check_action_result(ref_id, &res)?;
 
         Self::wait_for_load_event(&mut events, 2_000).await;

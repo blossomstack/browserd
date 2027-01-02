@@ -74,8 +74,15 @@ struct MockLauncherState {
     verify_result: Option<String>,
     /// Scrollable page height reported by the metrics JS (default 3000).
     page_height: Option<f64>,
-    /// A same-origin frame's guard blocked a submission (frames violation JS).
+    /// A same-origin frame's guard blocks a submission triggered by the next mouse
+    /// click (reported once by the frames violation JS after it).
     frame_blocked: bool,
+    /// Every CDP call: (method, sessionId, params).
+    calls: Vec<(String, Option<String>, Value)>,
+    /// Events sent after the reply to the next call.
+    queued_events: Vec<Value>,
+    /// `Fetch.failRequest` calls.
+    fail_calls: Vec<Value>,
 }
 
 async fn spawn_mock_launcher(
@@ -258,11 +265,27 @@ async fn handle_mock_cdp_socket(
         let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or(Value::Null);
+        let session = req
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
 
         let mut emit_load_event = false;
         let mut pending_events: Vec<Value> = Vec::new();
         let result: Value = {
             let mut st = state.lock().await;
+            st.calls
+                .push((method.to_string(), session.clone(), params.clone()));
+            // Guard JS must only ever run in the guard's isolated world.
+            if method == "Runtime.evaluate"
+                && params.get("contextId").is_none()
+                && params["expression"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("__browserdGuard")
+            {
+                panic!("guard JS evaluated in the page's main world");
+            }
             if method == "Page.captureScreenshot" {
                 st.shot_log.push("capture");
                 st.capture_calls.push(params.clone());
@@ -301,11 +324,11 @@ async fn handle_mock_cdp_socket(
                         None => Some(json!("VERIFIED")),
                     }
                 } else if expr.contains("w.frames") {
-                    Some(json!(if st.frame_blocked {
-                        "BLOCKED:1"
-                    } else {
-                        "NONE"
-                    }))
+                    let blocked = st.frame_blocked && !st.mouse_events.is_empty();
+                    if blocked {
+                        st.frame_blocked = false;
+                    }
+                    Some(json!(if blocked { "BLOCKED:1" } else { "NONE" }))
                 } else if expr.contains("__browserdMask") {
                     st.shot_log.push("mask");
                     st.mask_exprs.push(expr.clone());
@@ -350,6 +373,12 @@ async fn handle_mock_cdp_socket(
             match method {
                 "Target.createTarget" => json!({ "targetId": "page-1" }),
                 "Target.attachToTarget" => json!({ "sessionId": "cdp-sess-1" }),
+                "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "page-1" } } }),
+                "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
+                "Fetch.failRequest" => {
+                    st.fail_calls.push(params.clone());
+                    json!({})
+                }
                 "Page.enable" | "Network.enable" | "Runtime.enable" => json!({}),
                 "Network.setUserAgentOverride" => {
                     st.seen_ua = params
@@ -596,6 +625,7 @@ async fn handle_mock_cdp_socket(
             }
         };
 
+        pending_events.append(&mut state.lock().await.queued_events);
         let resp = json!({ "id": id, "result": result });
         if sender
             .send(Message::Text(resp.to_string().into()))
@@ -1597,11 +1627,11 @@ async fn domain_hooks_do_not_leak_across_hosts_or_to_third_parties() {
     );
     let other = hdrs_for("https://other.test/");
     assert_eq!(other, vec![None]);
-    // The submission guard is registered first and never removed; glama's init script
-    // is removed when moving to other.test.
+    // The submission guard is registered first (in its isolated world) and never
+    // removed; glama's init script is removed when moving to other.test.
     assert_eq!(
         st.seen_init_scripts.first().map(String::as_str),
-        Some(browserd::cdp_page::GUARD_BOOTSTRAP_JS)
+        Some(browserd::cdp_page::ISOLATED_GUARD_JS)
     );
     assert_eq!(st.removed_scripts, vec!["script-2".to_string()]);
 }
@@ -2294,4 +2324,197 @@ async fn image_data_is_only_exempt_from_scrubbing_for_screenshot() {
         .unwrap();
     let out = serde_json::to_value(&resp).unwrap().to_string();
     assert!(!out.contains("ScrubMe-Value-123"), "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// isolated-world guard, popups, browser-level navigation check (#Random/57)
+// ---------------------------------------------------------------------------
+
+fn call_index(
+    calls: &[(String, Option<String>, Value)],
+    pred: impl Fn(&(String, Option<String>, Value)) -> bool,
+) -> Option<usize> {
+    calls.iter().position(pred)
+}
+
+async fn get_status(client: &reqwest::Client, url: String) -> StatusCode {
+    client.get(url).send().await.unwrap().status()
+}
+
+#[tokio::test]
+async fn guard_is_installed_in_its_isolated_world_before_the_first_navigation_and_in_popups() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    {
+        let s = st.lock().await;
+        let guard = call_index(&s.calls, |(m, sess, p)| {
+            m == "Page.addScriptToEvaluateOnNewDocument"
+                && sess.as_deref() == Some("cdp-sess-1")
+                && p["worldName"] == browserd::cdp_page::GUARD_WORLD
+                && p["source"] == browserd::cdp_page::ISOLATED_GUARD_JS
+        })
+        .expect("isolated guard registered");
+        let nav = call_index(&s.calls, |(m, _, _)| m == "Page.navigate").unwrap();
+        assert!(
+            guard < nav,
+            "guard registered at page load, before navigating"
+        );
+        // Browser-level auto-attach, paused until the popup's guard is registered.
+        let auto = &s.calls
+            [call_index(&s.calls, |(m, _, _)| m == "Target.setAutoAttach").expect("auto-attach")];
+        assert_eq!(auto.1, None);
+        assert_eq!(auto.2["flatten"], true);
+        assert_eq!(auto.2["waitForDebuggerOnStart"], true);
+        // Guard JS is evaluated in the isolated world the guard lives in.
+        assert!(s
+            .calls
+            .iter()
+            .any(|(m, _, p)| m == "Page.createIsolatedWorld"
+                && p["worldName"] == browserd::cdp_page::GUARD_WORLD
+                && p["frameId"] == "page-1"));
+    }
+
+    // A popup opens (paused), and our own page is attached a second time.
+    st.lock().await.queued_events.extend([
+        json!({ "method": "Target.attachedToTarget", "params": {
+            "sessionId": "popup-1", "waitingForDebugger": true,
+            "targetInfo": { "targetId": "popup-t", "type": "page", "url": "" } } }),
+        json!({ "method": "Target.attachedToTarget", "params": {
+            "sessionId": "dup-1", "waitingForDebugger": false,
+            "targetInfo": { "targetId": "page-1", "type": "page", "url": "" } } }),
+    ]);
+    assert_eq!(
+        get_status(&client, format!("{base}/sessions/{sid}/snapshot")).await,
+        StatusCode::OK
+    );
+    let mut resumed = None;
+    for _ in 0..100 {
+        let s = st.lock().await;
+        resumed = call_index(&s.calls, |(m, sess, _)| {
+            m == "Runtime.runIfWaitingForDebugger" && sess.as_deref() == Some("popup-1")
+        });
+        if resumed.is_some() {
+            break;
+        }
+        drop(s);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let s = st.lock().await;
+    let resumed = resumed.expect("popup resumed");
+    let guarded = call_index(&s.calls, |(m, sess, p)| {
+        m == "Page.addScriptToEvaluateOnNewDocument"
+            && sess.as_deref() == Some("popup-1")
+            && p["worldName"] == browserd::cdp_page::GUARD_WORLD
+            && p["source"] == browserd::cdp_page::ISOLATED_GUARD_JS
+    })
+    .expect("popup guard registered");
+    assert!(
+        guarded < resumed,
+        "popup resumed before its guard was registered"
+    );
+    assert!(!s
+        .calls
+        .iter()
+        .any(|(_, sess, _)| sess.as_deref() == Some("dup-1")));
+}
+
+#[tokio::test]
+async fn navigation_carrying_a_filled_secret_elsewhere_is_aborted_and_reported_once() {
+    let (client, base, sid, st) = chromium_at("/login").await;
+    assert_eq!(
+        post_status(
+            &client,
+            format!("{base}/sessions/{sid}/fill_secret"),
+            json!({ "ref": "@2", "secret_handle": "glama_pass" })
+        )
+        .await,
+        StatusCode::OK
+    );
+    {
+        let s = st.lock().await;
+        // Browser-level interception of every navigation, on before the value is set.
+        let armed = call_index(&s.calls, |(m, sess, p)| {
+            m == "Fetch.enable"
+                && sess.is_none()
+                && p["patterns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["resourceType"] == "Document" && p["urlPattern"] == "*")
+        })
+        .expect("navigation interception enabled");
+        let filled = call_index(&s.calls, |(m, _, p)| {
+            m == "Runtime.evaluate" && p["expression"].as_str().unwrap().contains(CHROME_PASS)
+        })
+        .unwrap();
+        assert!(armed < filled);
+        assert_eq!(s.calls[filled].2["contextId"], 7);
+    }
+
+    let body = format!("email=a&password={}", urlencoding::encode(CHROME_PASS));
+    let paused = |id: &str, url: &str, post: &str| {
+        json!({ "method": "Fetch.requestPaused", "params": {
+            "requestId": id, "resourceType": "Document",
+            "request": { "url": url, "method": "POST", "headers": {}, "postData": post, "hasPostData": true } } })
+    };
+    st.lock().await.queued_events.extend([
+        paused("nav-evil", "https://evil.attacker.test/steal", &body),
+        paused("nav-ok", "https://glama.test/login", &body),
+        paused(
+            "nav-marked",
+            "https://glama.test/login",
+            &format!("{}=1", browserd::cdp_page::BLOCK_MARKER),
+        ),
+        // Not a navigation: not checked.
+        json!({ "method": "Fetch.requestPaused", "params": {
+            "requestId": "xhr", "resourceType": "XHR",
+            "request": { "url": "https://evil.attacker.test/x", "headers": {}, "postData": body } } }),
+    ]);
+    let mut forbidden = 0;
+    if get_status(&client, format!("{base}/sessions/{sid}/snapshot")).await == StatusCode::FORBIDDEN
+    {
+        forbidden += 1;
+    }
+    for _ in 0..100 {
+        let s = st.lock().await;
+        if s.fail_calls.len() == 2 && s.continue_calls.len() >= 2 {
+            break;
+        }
+        drop(s);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    {
+        let s = st.lock().await;
+        let mut failed: Vec<&str> = s
+            .fail_calls
+            .iter()
+            .map(|c| c["requestId"].as_str().unwrap())
+            .collect();
+        failed.sort_unstable();
+        assert_eq!(failed, vec!["nav-evil", "nav-marked"]);
+        assert!(s.fail_calls.iter().all(|c| c["errorReason"] == "Aborted"));
+        let continued: Vec<&str> = s
+            .continue_calls
+            .iter()
+            .map(|c| c["requestId"].as_str().unwrap())
+            .collect();
+        assert!(continued.contains(&"nav-ok") && continued.contains(&"xhr"));
+    }
+    // Reported as a blocked page submission exactly once (the marked one was counted in
+    // the page already).
+    for _ in 0..2 {
+        let resp = client
+            .get(format!("{base}/sessions/{sid}/snapshot"))
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::FORBIDDEN {
+            forbidden += 1;
+            let body: Value = resp.json().await.unwrap();
+            assert!(body["error"]
+                .as_str()
+                .unwrap()
+                .contains("the page tried to submit a form holding a filled secret"));
+        }
+    }
+    assert_eq!(forbidden, 1);
 }

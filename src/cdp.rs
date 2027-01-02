@@ -27,11 +27,17 @@ pub struct CdpEvent {
     pub params: Value,
 }
 
-/// Pure-Rust Chrome DevTools Protocol (CDP) client over WebSocket (`tokio-tungstenite`).
-type FetchSink = Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<CdpEvent>>>>;
+/// Events that must never be dropped, routed to their own unbounded stream instead of
+/// the lossy broadcast: a lost `Fetch.requestPaused` would stall a request forever, and
+/// a lost `Target.attachedToTarget` would leave a new popup paused without its guard.
+const LOSSLESS_EVENTS: [&str; 2] = ["Fetch.requestPaused", "Target.attachedToTarget"];
 
+type LosslessSinks =
+    Arc<std::sync::Mutex<HashMap<&'static str, tokio::sync::mpsc::UnboundedSender<CdpEvent>>>>;
+
+/// Pure-Rust Chrome DevTools Protocol (CDP) client over WebSocket (`tokio-tungstenite`).
 pub struct CdpClient {
-    fetch_tx: FetchSink,
+    lossless: LosslessSinks,
     sink: Arc<Mutex<WsSink>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     events_tx: broadcast::Sender<CdpEvent>,
@@ -80,11 +86,11 @@ impl CdpClient {
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (events_tx, _) = broadcast::channel(128);
-        let fetch_tx: FetchSink = Arc::new(std::sync::Mutex::new(None));
+        let lossless: LosslessSinks = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
         let pending_reader = Arc::clone(&pending);
         let events_reader = events_tx.clone();
-        let fetch_reader = Arc::clone(&fetch_tx);
+        let lossless_reader = Arc::clone(&lossless);
 
         let reader_handle = tokio::spawn(async move {
             while let Some(msg_res) = stream.next().await {
@@ -114,17 +120,15 @@ impl CdpClient {
                                     method: method.to_string(),
                                     params,
                                 };
-                                // Paused requests must never be dropped (a lagging broadcast
-                                // receiver would stall them forever): route them losslessly.
-                                let ev = if ev.method == "Fetch.requestPaused" {
-                                    let sink =
-                                        fetch_reader.lock().unwrap_or_else(|p| p.into_inner());
-                                    match sink.as_ref() {
+                                // See `LOSSLESS_EVENTS`: never through the lossy broadcast
+                                // when someone subscribed to them.
+                                let ev = {
+                                    let sinks =
+                                        lossless_reader.lock().unwrap_or_else(|p| p.into_inner());
+                                    match sinks.get(ev.method.as_str()) {
                                         Some(tx) => tx.send(ev).err().map(|e| e.0),
                                         None => Some(ev),
                                     }
-                                } else {
-                                    Some(ev)
                                 };
                                 if let Some(ev) = ev {
                                     let _ = events_reader.send(ev);
@@ -147,7 +151,7 @@ impl CdpClient {
         });
 
         Ok(Self {
-            fetch_tx,
+            lossless,
             sink: Arc::new(Mutex::new(sink)),
             pending,
             events_tx,
@@ -165,8 +169,27 @@ impl CdpClient {
     /// Lossless, unbounded stream of `Fetch.requestPaused` events (diverted from the
     /// lossy broadcast). Only one subscriber; a new call replaces the previous one.
     pub fn subscribe_fetch_paused(&self) -> tokio::sync::mpsc::UnboundedReceiver<CdpEvent> {
+        self.subscribe_lossless("Fetch.requestPaused")
+    }
+
+    /// Lossless stream of `Target.attachedToTarget` events (same rules as
+    /// [`Self::subscribe_fetch_paused`]).
+    pub fn subscribe_attached_targets(&self) -> tokio::sync::mpsc::UnboundedReceiver<CdpEvent> {
+        self.subscribe_lossless("Target.attachedToTarget")
+    }
+
+    /// `method` must be one of [`LOSSLESS_EVENTS`]. Only one subscriber per method; a new
+    /// call replaces the previous one.
+    fn subscribe_lossless(
+        &self,
+        method: &'static str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<CdpEvent> {
+        debug_assert!(LOSSLESS_EVENTS.contains(&method));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self.fetch_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        self.lossless
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(method, tx);
         rx
     }
 

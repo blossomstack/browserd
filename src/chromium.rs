@@ -15,14 +15,16 @@ use crate::cdp::CdpClient;
 use crate::cdp_page::{
     check_action_result, check_guard_violation, check_inject_result, check_mask_result,
     check_verify_result, click_at_check_js, click_js, default_extra_headers_params,
-    inject_value_js, install_guard_bootstrap, parse_ref_index, resource_types_to_blocked_patterns,
-    screenshot_mask_js, start_domain_header_interceptor, submit_js, SecretFillGuard,
-    FRAMES_GUARD_VIOLATION_JS, GUARD_VIOLATION_JS, INTERACTIVE_SELECTOR, MAX_CAPTURE_PIXELS,
-    PAGE_METRICS_JS, SCREENSHOT_UNMASK_JS, SCREENSHOT_VERIFY_JS,
+    enable_request_interception, inject_value_js, install_guard_bootstrap, parse_ref_index,
+    resource_types_to_blocked_patterns, screenshot_mask_js, start_request_interceptor, submit_js,
+    GuardWorld, SecretFillGuard, FRAMES_GUARD_VIOLATION_JS, GUARD_KEY, GUARD_WORLD,
+    INTERACTIVE_SELECTOR, MAX_CAPTURE_PIXELS, PAGE_METRICS_JS, SCREENSHOT_UNMASK_JS,
+    SCREENSHOT_VERIFY_JS,
 };
 use crate::config::{ChromiumConfig, Config, EffectiveDomainProfile};
 use crate::distiller::{distill_html, DomSnapshot};
 use crate::error::{BrowserError, Result};
+use crate::nav_guard::NavGuard;
 use crate::secrets::{canonical_origin, SecretBroker};
 use crate::session_jar::{normalize_same_site, SessionJar, StoredCookie};
 
@@ -338,8 +340,15 @@ pub struct ChromiumBackend {
     client: Option<Arc<CdpClient>>,
     launcher_session_id: Option<String>,
     cdp_session_id: Option<String>,
-    /// Background `Fetch.requestPaused` handler adding per-origin headers.
+    /// Background browser-level `Fetch.requestPaused` handler: adds per-origin headers
+    /// and, once a secret was filled, checks every navigation with `nav_guard`.
     header_task: Option<tokio::task::JoinHandle<()>>,
+    /// Background handler installing the guard in auto-attached popups.
+    attach_task: Option<tokio::task::JoinHandle<()>>,
+    /// Secrets filled in this Chromium instance, for the browser-level navigation check.
+    nav_guard: Arc<NavGuard>,
+    /// Whether navigations are intercepted for `nav_guard` yet (from the first fill).
+    nav_interception: bool,
     current_url: Option<Url>,
     current_snapshot: Option<DomSnapshot>,
     filled_values: HashMap<String, String>,
@@ -371,6 +380,9 @@ impl ChromiumBackend {
             launcher_session_id: None,
             cdp_session_id: None,
             header_task: None,
+            attach_task: None,
+            nav_guard: Arc::new(NavGuard::new()),
+            nav_interception: false,
             current_url: None,
             current_snapshot: None,
             filled_values: HashMap::new(),
@@ -395,9 +407,15 @@ impl ChromiumBackend {
 
     /// Drop the CDP connection + sidecar session and all per-instance state.
     async fn teardown_instance(&mut self) {
-        if let Some(task) = self.header_task.take() {
+        for task in [self.header_task.take(), self.attach_task.take()]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
         }
+        // A new instance starts without fills (the page is reloaded, never refilled).
+        self.nav_guard = Arc::new(NavGuard::new());
+        self.nav_interception = false;
         if let Some(client) = self.client.take() {
             client.close().await;
         }
@@ -449,11 +467,13 @@ impl ChromiumBackend {
         // If connected directly to a page-level endpoint (or mock CDP server), these are
         // best-effort and fall back to root-level CDP calls.
         let mut cdp_session_id = None;
+        let mut main_target_id = None;
         if let Ok(target_res) = client
             .call("Target.createTarget", json!({ "url": "about:blank" }))
             .await
         {
             if let Some(tid) = target_res.get("targetId").and_then(|v| v.as_str()) {
+                main_target_id = Some(tid.to_string());
                 if let Ok(attach_res) = client
                     .call(
                         "Target.attachToTarget",
@@ -476,9 +496,16 @@ impl ChromiumBackend {
         // signal and `Runtime.evaluate` works without it.
         let _ = self.cdp_call("Page.enable", json!({})).await;
         let _ = self.cdp_call("Network.enable", json!({})).await;
-        // Secret submission guard first, so it runs before any page script.
+        // Secret submission guard first, so it runs before any page script: registered
+        // before the first navigation, in its own isolated world.
         if let Some(client) = self.client.clone() {
-            install_guard_bootstrap(&client, self.cdp_session_id.as_deref()).await;
+            install_guard_bootstrap(
+                &client,
+                self.cdp_session_id.as_deref(),
+                GuardWorld::Isolated,
+            )
+            .await;
+            self.attach_task = start_popup_guard(&client, main_target_id).await;
         }
 
         // Global default headers go everywhere; per-domain headers are added only to
@@ -489,10 +516,15 @@ impl ChromiumBackend {
                 default_extra_headers_params(&self.config),
             )
             .await;
+        // Browser-level (no session): covers every target, popups included.
         if let Some(client) = self.client.clone() {
-            self.header_task =
-                start_domain_header_interceptor(&client, self.cdp_session_id.clone(), &self.config)
-                    .await;
+            self.header_task = start_request_interceptor(
+                &client,
+                None,
+                &self.config,
+                Some(Arc::clone(&self.nav_guard)),
+            )
+            .await;
         }
 
         // Carry over existing cookies from SessionJar (e.g. encrypted profile or 1-click extension handoff)
@@ -669,7 +701,15 @@ impl ChromiumBackend {
 
     async fn eval_string(&self, expression: &str) -> Result<String> {
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
-        eval_on(client, self.cdp_session_id.as_deref(), expression).await
+        eval_on(client, self.cdp_session_id.as_deref(), expression, None).await
+    }
+
+    /// Evaluate guard JS in the main frame's guard world (see [`guard_context`]).
+    async fn eval_guard(&self, expression: &str) -> Result<String> {
+        let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
+        let sid = self.cdp_session_id.as_deref();
+        let ctx = guard_context(client, sid).await?;
+        eval_on(client, sid, expression, Some(ctx)).await
     }
 
     async fn fetch_html(&self) -> Result<String> {
@@ -808,8 +848,8 @@ impl ChromiumBackend {
         value: &str,
         guard: Option<&SecretFillGuard>,
     ) -> Result<()> {
-        let js = inject_value_js(parse_ref_index(ref_id)?, value, guard)?;
-        check_inject_result(ref_id, &self.eval_string(&js).await?)
+        let js = inject_value_js(parse_ref_index(ref_id)?, value, guard, GuardWorld::Isolated)?;
+        check_inject_result(ref_id, &self.eval_guard(&js).await?)
     }
 
     /// Wait after a coordinate click: briefly (most clicks, e.g. CAPTCHA tiles, don't
@@ -866,29 +906,224 @@ impl ChromiumBackend {
         .map_err(|_| BrowserError::Internal("screenshot task failed".to_string()))?
     }
 
-    /// Report (as a 403) any submission the in-page guard blocked since the last check;
-    /// it was already cancelled in the page. Evaluation errors are ignored (nothing to
-    /// report from a page that can't be reached).
+    /// Report (as a 403) any submission blocked since the last check, by the in-page
+    /// guard of the main document or of a same-origin frame, or by the browser-level
+    /// navigation check; it was already cancelled. Evaluation errors are ignored
+    /// (nothing to report from a page that can't be reached).
     async fn report_guard_violation(&self) -> Result<()> {
-        match self.eval_string(GUARD_VIOLATION_JS).await {
+        let in_page = match self.eval_guard(FRAMES_GUARD_VIOLATION_JS).await {
             Ok(res) => check_guard_violation(&res),
             Err(_) => Ok(()),
+        };
+        if self.nav_guard.take_blocked() > 0 {
+            return check_guard_violation("BLOCKED:1");
+        }
+        in_page
+    }
+
+    /// Record a secret about to be filled with the browser-level navigation check, and
+    /// start intercepting navigations for it if that's not on yet. Fails closed: no
+    /// interception, no fill.
+    async fn arm_nav_guard(&mut self, value: &str, guard: &SecretFillGuard) -> Result<()> {
+        let mut origins = vec![guard.page_origin.clone()];
+        origins.extend(guard.form_origin.clone());
+        self.nav_guard.record(value, origins);
+        if self.nav_interception {
+            return Ok(());
+        }
+        let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
+        if self.header_task.is_none() {
+            return Err(BrowserError::SecurityViolation(
+                "navigation check unavailable; secret not filled".to_string(),
+            ));
+        }
+        enable_request_interception(client, None, &self.config)
+            .await
+            .map_err(|_| {
+                BrowserError::SecurityViolation(
+                    "could not start the navigation check; secret not filled".to_string(),
+                )
+            })?;
+        self.nav_interception = true;
+        Ok(())
+    }
+}
+
+/// Auto-attach to every page the browser opens (popups from `window.open`, links with
+/// `target=_blank`, ...), each paused before it runs, and register the isolated-world
+/// guard in it before resuming it. A popup's initial `about:blank` document can be
+/// scripted by its opener before this runs (it is created synchronously), so that one
+/// document may lack the guard; the browser-level navigation check covers it.
+async fn start_popup_guard(
+    client: &Arc<CdpClient>,
+    main_target_id: Option<String>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let mut attached = client.subscribe_attached_targets();
+    if let Err(e) = client
+        .call(
+            "Target.setAutoAttach",
+            json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": true,
+                "flatten": true,
+                "filter": [{ "type": "page", "exclude": false }],
+            }),
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "Target.setAutoAttach failed; popups get no in-page guard");
+        return None;
+    }
+    let client = Arc::clone(client);
+    Some(tokio::spawn(async move {
+        while let Some(ev) = attached.recv().await {
+            let Some(sid) = ev.params.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            let target = ev
+                .params
+                .pointer("/targetInfo/targetId")
+                .and_then(Value::as_str);
+            if target.is_some() && target == main_target_id.as_deref() {
+                // Our own page (already guarded), attached a second time.
+                continue;
+            }
+            let (client, sid) = (Arc::clone(&client), sid.to_string());
+            tokio::spawn(async move {
+                install_guard_bootstrap(&client, Some(&sid), GuardWorld::Isolated).await;
+                let _ = client
+                    .call_with_session("Runtime.runIfWaitingForDebugger", json!({}), Some(&sid))
+                    .await;
+            });
+        }
+    }))
+}
+
+/// The execution context of the guard's isolated world ([`GUARD_WORLD`]) in the main
+/// frame's current document.
+///
+/// Chromium runs an isolated world's init script when the document's main-world context
+/// is created, and creates that lazily: a page without script has none yet. So the main
+/// world is touched first; the guard is then in place (or the document is broken and
+/// the guard JS fails closed with `GUARD_UNAVAILABLE`).
+async fn guard_context(client: &CdpClient, sid: Option<&str>) -> Result<i64> {
+    eval_on(client, sid, "0", None).await?;
+    let tree = client
+        .call_with_session("Page.getFrameTree", json!({}), sid)
+        .await?;
+    let frame_id = tree
+        .pointer("/frameTree/frame/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BrowserError::Internal("Page.getFrameTree returned no frame".into()))?;
+    client
+        .call_with_session(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": frame_id, "worldName": GUARD_WORLD }),
+            sid,
+        )
+        .await?
+        .get("executionContextId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| BrowserError::Internal("no guard execution context".into()))
+}
+
+/// Hand the closed shadow roots of the page (and its same-process frames) to the
+/// guard's `addRoot`, so the mask JS reaches into them: the isolated world can't wrap
+/// the page's `attachShadow` to see them created. Best-effort (the DOM is read to a
+/// bounded depth, so a reply stays parseable).
+async fn hand_closed_shadow_roots(client: &CdpClient, sid: Option<&str>, ctx: i64) {
+    let Ok(doc) = client
+        .call_with_session(
+            "DOM.getDocument",
+            json!({ "depth": 48, "pierce": true }),
+            sid,
+        )
+        .await
+    else {
+        return;
+    };
+    let mut roots = Vec::new();
+    collect_closed_shadow_roots(&doc["root"], &mut roots);
+    for backend_id in roots {
+        let Ok(node) = client
+            .call_with_session(
+                "DOM.resolveNode",
+                json!({ "backendNodeId": backend_id, "executionContextId": ctx, "objectGroup": "browserd-mask" }),
+                sid,
+            )
+            .await
+        else {
+            continue;
+        };
+        let Some(object_id) = node.pointer("/object/objectId").and_then(Value::as_str) else {
+            continue;
+        };
+        let _ = client
+            .call_with_session(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": format!(
+                        "function () {{ const G = window[{GUARD_KEY:?}]; if (G && G.addRoot) G.addRoot(this); }}"
+                    ),
+                }),
+                sid,
+            )
+            .await;
+    }
+    let _ = client
+        .call_with_session(
+            "Runtime.releaseObjectGroup",
+            json!({ "objectGroup": "browserd-mask" }),
+            sid,
+        )
+        .await;
+}
+
+/// `backendNodeId`s of the closed shadow roots in a `DOM.getDocument` (pierce) tree.
+fn collect_closed_shadow_roots(node: &Value, out: &mut Vec<i64>) {
+    if let Some(roots) = node.get("shadowRoots").and_then(Value::as_array) {
+        for r in roots {
+            if r.get("shadowRootType").and_then(Value::as_str) == Some("closed") {
+                out.extend(r.get("backendNodeId").and_then(Value::as_i64));
+            }
+        }
+    }
+    for key in ["children", "shadowRoots"] {
+        for child in node
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            collect_closed_shadow_roots(child, out);
+        }
+    }
+    for key in ["contentDocument", "templateContent"] {
+        if let Some(child) = node.get(key) {
+            collect_closed_shadow_roots(child, out);
         }
     }
 }
 
-/// `Runtime.evaluate` of `expression`, returning its string value.
-async fn eval_on(client: &CdpClient, sid: Option<&str>, expression: &str) -> Result<String> {
+/// `Runtime.evaluate` of `expression` (in `context`, else the main world), returning its
+/// string value.
+async fn eval_on(
+    client: &CdpClient,
+    sid: Option<&str>,
+    expression: &str,
+    context: Option<i64>,
+) -> Result<String> {
+    let mut params = json!({
+        "expression": expression,
+        "returnByValue": true,
+        "awaitPromise": true
+    });
+    if let Some(ctx) = context {
+        params["contextId"] = json!(ctx);
+    }
     let res = client
-        .call_with_session(
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "returnByValue": true,
-                "awaitPromise": true
-            }),
-            sid,
-        )
+        .call_with_session("Runtime.evaluate", params, sid)
         .await?;
 
     if let Some(exc) = res.get("exceptionDetails") {
@@ -916,7 +1151,21 @@ async fn masked_capture(
     secret_idxs: &[usize],
     params: Value,
 ) -> Result<(Value, u64)> {
-    let masked = match eval_on(client, sid, &screenshot_mask_js(secret_idxs)).await {
+    // Mask, verify and unmask all run in the guard's isolated world of the same
+    // document: if the page navigates in between, the verify step fails (discarded).
+    let ctx = match guard_context(client, sid).await {
+        Ok(ctx) => ctx,
+        // Fails closed like a mask JS failure: no capture.
+        Err(_) => return check_mask_result("").map(|_| (Value::Null, 0)),
+    };
+    // A popup opened by page script can put this tab in the background, where
+    // Page.captureScreenshot may hang and time out. Bring it forward before masking
+    // so nothing extra sits between the mask and the capture.
+    let _ = client
+        .call_with_session("Page.bringToFront", json!({}), sid)
+        .await;
+    hand_closed_shadow_roots(client, sid, ctx).await;
+    let masked = match eval_on(client, sid, &screenshot_mask_js(secret_idxs), Some(ctx)).await {
         Ok(res) => check_mask_result(&res),
         Err(_) => check_mask_result(""),
     };
@@ -926,7 +1175,7 @@ async fn masked_capture(
             .await
         {
             Ok(capture) => {
-                let verified = match eval_on(client, sid, SCREENSHOT_VERIFY_JS).await {
+                let verified = match eval_on(client, sid, SCREENSHOT_VERIFY_JS, Some(ctx)).await {
                     Ok(res) => check_verify_result(&res),
                     Err(_) => check_verify_result(""),
                 };
@@ -937,7 +1186,10 @@ async fn masked_capture(
         Err(e) => Err(e),
     };
     // Always restore, even if masking, the capture or the verify step failed.
-    if eval_on(client, sid, SCREENSHOT_UNMASK_JS).await.is_err() {
+    if eval_on(client, sid, SCREENSHOT_UNMASK_JS, Some(ctx))
+        .await
+        .is_err()
+    {
         tracing::warn!("screenshot: restoring masked field styles failed");
     }
     outcome
@@ -1059,7 +1311,10 @@ fn ua_override_params(ua: &str) -> Value {
 
 impl Drop for ChromiumBackend {
     fn drop(&mut self) {
-        if let Some(task) = self.header_task.take() {
+        for task in [self.header_task.take(), self.attach_task.take()]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
         }
         if let Some(session_id) = self.launcher_session_id.take() {
@@ -1121,7 +1376,9 @@ impl BrowserBackend for ChromiumBackend {
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
 
-        let res = self.eval_string(&click_js(idx)).await?;
+        let res = self
+            .eval_guard(&click_js(idx, GuardWorld::Isolated))
+            .await?;
         check_action_result(Some(ref_id), &res)?;
 
         Self::wait_for_load_event(&mut events, 2_000).await;
@@ -1194,6 +1451,8 @@ impl BrowserBackend for ChromiumBackend {
             &guard.page_origin,
             guard.form_origin.as_deref(),
         )?;
+        // Navigations are checked before the value is in the page.
+        self.arm_nav_guard(secret.expose(), &guard).await?;
         self.inject_value_via_cdp(ref_id, secret.expose(), Some(&guard))
             .await?;
         self.filled_values.remove(ref_id);
@@ -1210,7 +1469,9 @@ impl BrowserBackend for ChromiumBackend {
         let mut events = client.subscribe();
 
         let idx = ref_id.map(parse_ref_index).transpose()?;
-        let res = self.eval_string(&submit_js(idx)).await?;
+        let res = self
+            .eval_guard(&submit_js(idx, GuardWorld::Isolated))
+            .await?;
         check_action_result(ref_id, &res)?;
 
         Self::wait_for_load_event(&mut events, 3_000).await;
@@ -1324,11 +1585,14 @@ impl BrowserBackend for ChromiumBackend {
         }
         self.report_guard_violation().await?;
         let label = format!("({x}, {y})");
-        let res = self.eval_string(&click_at_check_js(x, y)).await?;
+        let res = self.eval_guard(&click_at_check_js(x, y)).await?;
         check_action_result(Some(&label), &res)?;
 
         let client = self.client.as_ref().ok_or(BrowserError::NoActivePage)?;
         let mut events = client.subscribe();
+        // A popup opened by page script (window.open) takes focus in headed Chromium;
+        // Input.dispatchMouseEvent on a backgrounded tab can stall and drop the click.
+        let _ = self.cdp_call("Page.bringToFront", json!({})).await;
         for (kind, button, buttons) in [
             ("mouseMoved", "none", 0),
             ("mousePressed", "left", 1),
@@ -1348,10 +1612,8 @@ impl BrowserBackend for ChromiumBackend {
         let _ = self.refresh_live_snapshot().await;
         self.reapply_hooks_if_host_changed().await;
         // A submission the click triggered and the guard of the main document or of a
-        // same-origin frame blocked.
-        if let Ok(res) = self.eval_string(FRAMES_GUARD_VIOLATION_JS).await {
-            check_guard_violation(&res)?;
-        }
+        // same-origin frame, or the navigation check, blocked.
+        self.report_guard_violation().await?;
         Ok(ClickAtResult {
             ok: true,
             url: self
