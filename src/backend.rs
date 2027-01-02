@@ -798,7 +798,9 @@ impl HybridBackend {
                 Arc::clone(&self.chromium_launcher),
                 Arc::clone(&self.session_jar),
                 Arc::clone(&self.secrets),
-                self.engine_policy.profile.clone(),
+                // Passkeys are scoped to the profile this session actually loaded, not the
+                // caller's policy (admin/takeover sessions use an unrestricted policy).
+                self.profile.as_ref().map(|p| p.profile_name.clone()),
                 allowed_profiles,
             ));
         }

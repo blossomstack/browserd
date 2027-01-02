@@ -200,9 +200,10 @@ impl AppState {
         profile: Option<String>,
         engine: Option<EngineMode>,
         owner_client: Option<String>,
-        engine_policy: SessionEnginePolicy,
+        mut engine_policy: SessionEnginePolicy,
         grant: Option<SessionGrant>,
     ) -> Result<String> {
+        engine_policy.profile = profile.clone();
         if engine == Some(EngineMode::Chromium) && !self.chromium_launcher.is_configured() {
             return Err(BrowserError::ServiceUnavailable(
                 "chromium engine is not configured (set [chromium].launcher_url or BROWSERD_CHROMIUM_URL)".to_string(),

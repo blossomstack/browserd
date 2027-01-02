@@ -526,10 +526,7 @@ impl SecretBroker {
             .label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let clean_profile = input
-            .profile
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
+        let clean_profile = clean_passkey_profile(input.profile)?;
 
         let now = Utc::now();
         let mut guard = self.data.write().unwrap();
@@ -632,9 +629,7 @@ impl SecretBroker {
         id: &str,
         profile: Option<String>,
     ) -> Result<Option<PasskeyMetadata>> {
-        let clean_profile = profile
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
+        let clean_profile = clean_passkey_profile(profile)?;
         let mut guard = self.data.write().unwrap();
         let Some(entry) = guard.passkeys.get_mut(id) else {
             return Ok(None);
@@ -1241,6 +1236,20 @@ fn load_vault_payload(path: &Path, passphrase: &str) -> Result<VaultPayload> {
     let payload: VaultPayload = serde_json::from_slice(&plaintext)
         .map_err(|e| BrowserError::Vault(format!("corrupted vault payload: {e}")))?;
     Ok(payload)
+}
+
+/// Normalize a passkey profile scope: trims, maps empty to `None` (unassigned) and
+/// rejects names that are not valid session profile names.
+fn clean_passkey_profile(profile: Option<String>) -> Result<Option<String>> {
+    let Some(p) = profile
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+    else {
+        return Ok(None);
+    };
+    crate::session_jar::validate_profile_name(&p)
+        .map_err(|e| BrowserError::InvalidArgument(format!("passkey profile: {e}")))?;
+    Ok(Some(p))
 }
 
 #[cfg(test)]

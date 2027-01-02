@@ -691,3 +691,243 @@ async fn chromium_webauthn_isolates_profiles_and_ephemeral_sessions() {
     let reopened = SecretBroker::open_vault(vault_path, "pw".into()).unwrap();
     assert_eq!(reopened.list_passkeys().len(), 3);
 }
+
+fn test_passkey(rp_id: &str, cred: &[u8], user: &str, profile: Option<&str>) -> NewPasskey {
+    NewPasskey {
+        rp_id: rp_id.into(),
+        credential_id: B64_STD.encode(cred),
+        private_key_pkcs8: Zeroizing::new(B64_STD.encode(b"test-pkcs8-key")),
+        user_handle: Some(B64_STD.encode(b"test-uh")),
+        user_name: Some(user.into()),
+        label: None,
+        sign_count: 1,
+        backup_eligibility: None,
+        backup_state: None,
+        profile: profile.map(str::to_string),
+    }
+}
+
+/// Regression: sessions created via `POST /admin/sessions` run with an unrestricted engine
+/// policy, so the passkey scope must come from the profile the session actually loaded.
+#[tokio::test]
+async fn admin_created_named_session_injects_and_persists_its_profile_passkeys() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_path = dir.path().join("secrets.vault.json");
+    let secrets = Arc::new(SecretBroker::open_vault(vault_path.clone(), "pw".into()).unwrap());
+    secrets
+        .put_passkey(test_passkey(
+            "github.com",
+            b"gh-cred-id-bytes",
+            "octocat",
+            Some("work"),
+        ))
+        .unwrap();
+    secrets
+        .put_passkey(test_passkey(
+            "github.com",
+            b"gh-other-cred",
+            "mallory",
+            Some("other"),
+        ))
+        .unwrap();
+
+    let cdp_state = Arc::new(Mutex::new(MockWebAuthnCdpState::default()));
+    let mock = Router::new()
+        .route(
+            "/sessions",
+            post(|| async { (StatusCode::CREATED, Json(json!({ "id": "va-sess-admin" }))) }),
+        )
+        .route(
+            "/sessions/{id}",
+            delete(|| async { Json(json!({ "ok": true })) }),
+        )
+        .route(
+            "/cdp/{id}",
+            get(
+                |ws: WebSocketUpgrade, State(s): State<Arc<Mutex<MockWebAuthnCdpState>>>| async move {
+                    ws.on_upgrade(move |socket| handle_mock_cdp_ws(socket, s))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&cdp_state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+
+    let mut cfg = Config::default();
+    cfg.server.admin_token = Some("admin-tok".to_string());
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.mcp.mode = McpAuthMode::Off;
+    cfg.chromium = ChromiumConfig {
+        launcher_url: Some(format!("http://{addr}")),
+        ..ChromiumConfig::default()
+    };
+    let state = AppState::new(
+        Arc::new(cfg),
+        Arc::clone(&secrets),
+        Some("admin-tok".to_string()),
+    );
+    let app = build_router(state.clone());
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/sessions")
+                .header(header::AUTHORIZATION, "Bearer admin-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "profile": "work",
+                        "engine": "chromium",
+                        "url": "https://github.com/login"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let sid = json_body(resp).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    {
+        let st = cdp_state.lock().await;
+        assert_eq!(
+            st.added_creds.len(),
+            1,
+            "admin-created 'work' session must get exactly its own profile's passkey"
+        );
+        assert_eq!(
+            st.added_creds[0]["credentialId"],
+            B64_STD.encode(b"gh-cred-id-bytes")
+        );
+    }
+
+    // A passkey registered in this session (e.g. during takeover) is saved under "work".
+    cdp_state.lock().await.emit_added_on_next_eval = true;
+    {
+        let sess = state.get_session(&sid).await.unwrap();
+        let mut guard = sess.lock().await;
+        guard.navigate("https://github.com/settings").await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    state.close_session(&sid).await.unwrap();
+    server_task.abort();
+
+    let reopened = SecretBroker::open_vault(vault_path, "pw".into()).unwrap();
+    let pks = reopened.list_passkeys();
+    assert_eq!(pks.len(), 3, "new registration must be persisted");
+    let new_pk = pks.iter().find(|p| p.user_name.is_none()).unwrap();
+    assert_eq!(new_pk.profile.as_deref(), Some("work"));
+}
+
+#[tokio::test]
+async fn passkey_profile_writes_reject_invalid_profile_names() {
+    let secrets = Arc::new(SecretBroker::new_in_memory());
+    let meta = secrets
+        .put_passkey(test_passkey("github.com", b"cred-x", "alice", Some("good")))
+        .unwrap();
+    let app = make_app(Arc::clone(&secrets), McpAuthMode::Off, vec![]);
+
+    async fn send(app: &Router, method: &str, uri: String, body: Value) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    let too_long = "a".repeat(65);
+    for bad in ["../etc", "has space", "a/b", "x.y", too_long.as_str()] {
+        let put = json!({
+            "action": "put",
+            "rp_id": "github.com",
+            "credential_id": B64_URL.encode(b"cred-new"),
+            "private_key_pkcs8": B64_STD.encode(b"pk"),
+            "profile": bad
+        });
+        assert_eq!(
+            send(&app, "POST", "/admin/passkeys".into(), put).await,
+            StatusCode::BAD_REQUEST,
+            "put with profile {bad:?}"
+        );
+        let set = json!({ "action": "setprofile", "id": meta.id, "profile": bad });
+        assert_eq!(
+            send(&app, "POST", "/admin/passkeys".into(), set).await,
+            StatusCode::BAD_REQUEST,
+            "setprofile with profile {bad:?}"
+        );
+        assert_eq!(
+            send(
+                &app,
+                "PATCH",
+                format!("/admin/passkeys/{}", meta.id),
+                json!({ "profile": bad })
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "patch with profile {bad:?}"
+        );
+    }
+    // Nothing was written.
+    assert_eq!(secrets.list_passkeys().len(), 1);
+    assert_eq!(
+        secrets
+            .get_passkey_metadata(&meta.id)
+            .unwrap()
+            .profile
+            .as_deref(),
+        Some("good")
+    );
+
+    // null still unassigns; valid names are accepted.
+    assert_eq!(
+        send(
+            &app,
+            "PATCH",
+            format!("/admin/passkeys/{}", meta.id),
+            json!({ "profile": null })
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        secrets.get_passkey_metadata(&meta.id).unwrap().profile,
+        None
+    );
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/admin/passkeys".into(),
+            json!({ "action": "setprofile", "id": meta.id, "profile": "new_prof-1" })
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        secrets
+            .get_passkey_metadata(&meta.id)
+            .unwrap()
+            .profile
+            .as_deref(),
+        Some("new_prof-1")
+    );
+    assert!(secrets
+        .set_passkey_profile(&meta.id, Some("bad name".into()))
+        .is_err());
+}
