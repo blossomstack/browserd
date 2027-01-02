@@ -379,6 +379,11 @@ impl ChromiumLauncherManager {
 
     /// Fetch a static noVNC asset from the sidecar launcher.
     pub async fn fetch_novnc_asset(&self, rel_path: &str) -> Result<(String, Vec<u8>)> {
+        if !is_safe_novnc_relpath(rel_path) {
+            return Err(BrowserError::InvalidArgument(
+                "invalid noVNC asset path".to_string(),
+            ));
+        }
         let base = self.base_url()?;
         let mut req = self.ctl_http.get(format!("{base}/novnc/{rel_path}"));
         if let Some(tok) = self.bearer_token() {
@@ -532,6 +537,20 @@ impl ChromiumLauncherManager {
         })?;
         Ok(parsed.deleted)
     }
+}
+
+fn is_safe_novnc_relpath(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains('?')
+        || rel.contains('#')
+        || rel.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    rel.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !seg.starts_with('.'))
 }
 
 fn is_valid_session_id(id: &str) -> bool {
@@ -2019,5 +2038,20 @@ mod tests {
             build_ws_url("https://chromium.internal/", "cdp/xyz").unwrap(),
             "wss://chromium.internal/cdp/xyz"
         );
+    }
+
+    #[test]
+    fn validates_novnc_relpath() {
+        assert!(is_safe_novnc_relpath("core/rfb.js"));
+        assert!(is_safe_novnc_relpath("vendor/pako/lib/zlib/inflate.js"));
+        assert!(!is_safe_novnc_relpath(""));
+        assert!(!is_safe_novnc_relpath("/core/rfb.js"));
+        assert!(!is_safe_novnc_relpath("../secret"));
+        assert!(!is_safe_novnc_relpath("core/../secret"));
+        assert!(!is_safe_novnc_relpath("core\\rfb.js"));
+        assert!(!is_safe_novnc_relpath("core/rfb.js?x=1"));
+        assert!(!is_safe_novnc_relpath("core/rfb.js#frag"));
+        assert!(!is_safe_novnc_relpath("core/rfb\0.js"));
+        assert!(!is_safe_novnc_relpath(".hidden"));
     }
 }

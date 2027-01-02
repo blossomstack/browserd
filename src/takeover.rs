@@ -335,19 +335,23 @@ impl TakeoverManager {
         let entry = inner.entries.get_mut(&hash).unwrap();
         match entry.phase {
             TakeoverPhase::Pending => {
-                // Allow direct WS upgrade only if not yet claimed; still bind immediately.
-                entry.phase = TakeoverPhase::Connected;
+                return Err(TakeoverLookupError::Gone(
+                    "takeover page must be claimed before opening WebSocket",
+                ));
             }
             TakeoverPhase::Claimed => {
-                if let Some(expected_hash) = entry.claim_nonce_hash {
-                    let matches = claim_nonce
-                        .map(|n| constant_time_eq(&sha256_bytes(n), &expected_hash))
-                        .unwrap_or(false);
-                    if !matches {
-                        return Err(TakeoverLookupError::Gone(
-                            "takeover session claimed by another client",
-                        ));
-                    }
+                let Some(expected_hash) = entry.claim_nonce_hash else {
+                    return Err(TakeoverLookupError::Gone(
+                        "takeover session missing claim nonce",
+                    ));
+                };
+                let matches = claim_nonce
+                    .map(|n| constant_time_eq(&sha256_bytes(n), &expected_hash))
+                    .unwrap_or(false);
+                if !matches {
+                    return Err(TakeoverLookupError::Gone(
+                        "takeover session claimed by another client",
+                    ));
                 }
                 entry.phase = TakeoverPhase::Connected;
             }
@@ -882,6 +886,12 @@ mod tests {
         assert!(matches!(
             mgr.claim_page(&unknown).await,
             Err(TakeoverLookupError::NotFound)
+        ));
+
+        // Direct WS upgrade before claiming the page is rejected (must claim first).
+        assert!(matches!(
+            mgr.claim_ws(&issued.token, None).await,
+            Err(TakeoverLookupError::Gone(_))
         ));
 
         // First page claim succeeds and returns a claim nonce.

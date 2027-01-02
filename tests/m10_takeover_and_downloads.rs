@@ -254,6 +254,7 @@ async fn takeover_lifecycle_single_use_mobile_ui_and_blocks_agent() {
     let rel = structured["relative_url"].as_str().unwrap().to_string();
     let full = structured["takeover_url"].as_str().unwrap().to_string();
     assert!(full.starts_with("https://browserd.lan.tthh.ca/takeover/"));
+    assert_eq!(structured["reason"].as_str(), Some("CAPTCHA"));
     assert_eq!(mock.lock().await.vnc_started, vec!["launch-test-1"]);
 
     // While takeover is active, agent REST actions return 409 Conflict (TAKEOVER_ACTIVE).
@@ -389,13 +390,30 @@ async fn takeover_lifecycle_single_use_mobile_ui_and_blocks_agent() {
         .unwrap();
     assert_eq!(bad_ws.status(), StatusCode::FORBIDDEN);
 
-    // /done without claim cookie is rejected.
+    // /done cross-origin request is rejected with 403.
+    let done_cross_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{rel}done"))
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done_cross_origin.status(), StatusCode::FORBIDDEN);
+
+    // /done without claim cookie (even same-origin) is rejected with 410 Gone.
     let done_bad = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri(format!("{rel}done"))
+                .header(header::ORIGIN, "https://browserd.lan.tthh.ca")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -403,13 +421,14 @@ async fn takeover_lifecycle_single_use_mobile_ui_and_blocks_agent() {
         .unwrap();
     assert_eq!(done_bad.status(), StatusCode::GONE);
 
-    // /done with claim cookie succeeds, stops x11vnc, and invalidates token.
+    // /done with claim cookie and matching Origin succeeds, stops x11vnc, and invalidates token.
     let done_ok = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri(format!("{rel}done"))
+                .header(header::ORIGIN, "https://browserd.lan.tthh.ca")
                 .header(header::COOKIE, cookie_kv)
                 .body(Body::empty())
                 .unwrap(),

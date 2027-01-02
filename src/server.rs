@@ -521,6 +521,7 @@ impl AppState {
     pub async fn start_human_takeover(
         &self,
         session_id: &str,
+        reason: Option<&str>,
         req_headers: Option<&HeaderMap>,
     ) -> Result<Value> {
         let backend = {
@@ -555,21 +556,30 @@ impl AppState {
 
         let relative_url = format!("/takeover/{}/", issued.token);
         let takeover_url = build_takeover_url(&self.config, req_headers, &relative_url);
+        let clean_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(200).collect::<String>());
         tracing::info!(
             session_id = %session_id,
             idle_timeout_secs = issued.idle_timeout_secs,
             max_ttl_secs = issued.max_ttl_secs,
+            has_reason = clean_reason.is_some(),
             "issued single-use human takeover token"
         );
 
-        Ok(json!({
+        let mut resp = json!({
             "session_id": session_id,
             "takeover_url": takeover_url,
             "relative_url": relative_url,
             "idle_timeout_secs": issued.idle_timeout_secs,
             "max_ttl_secs": issued.max_ttl_secs,
             "message": "Open takeover_url in a browser to take manual control. Agent actions on this session are paused until you click 'Done — Resume Agent' or the token expires."
-        }))
+        });
+        if let Some(r) = clean_reason {
+            resp["reason"] = json!(r);
+        }
+        Ok(resp)
     }
 
     pub async fn session_count(&self) -> usize {
@@ -1366,7 +1376,7 @@ async fn admin_start_takeover_handler(
     if let Err(e) = verify_admin_auth(&state, &headers) {
         return scrubbed_error(&state, e);
     }
-    match state.start_human_takeover(&id, Some(&headers)).await {
+    match state.start_human_takeover(&id, None, Some(&headers)).await {
         Ok(val) => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, "no-store")],
@@ -1389,7 +1399,7 @@ async fn takeover_redirect_handler(Path(token): Path<String>) -> Response {
         .into_response()
 }
 
-fn verify_ws_origin(headers: &HeaderMap) -> bool {
+fn verify_ws_origin(config: &Config, headers: &HeaderMap) -> bool {
     let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return false;
     };
@@ -1399,20 +1409,72 @@ fn verify_ws_origin(headers: &HeaderMap) -> bool {
     if !matches!(origin_url.scheme(), "http" | "https") {
         return false;
     }
+    if !origin_url.username().is_empty()
+        || origin_url.password().is_some()
+        || origin_url.query().is_some()
+        || origin_url.fragment().is_some()
+    {
+        return false;
+    }
     let Some(origin_host) = origin_url.host_str() else {
         return false;
     };
-    let origin_authority = match origin_url.port() {
-        Some(p) => format!("{origin_host}:{p}"),
-        None => origin_host.to_string(),
+    let Some(origin_port) = origin_url.port_or_known_default() else {
+        return false;
     };
+
+    // Prefer explicitly configured public_url (scheme + host + normalized port).
+    if let Some(ref public_url) = config.server.public_url {
+        let trimmed = public_url.trim();
+        if !trimmed.is_empty() {
+            let Ok(expected_url) = url::Url::parse(trimmed) else {
+                return false;
+            };
+            if !matches!(expected_url.scheme(), "http" | "https") {
+                return false;
+            }
+            let Some(expected_host) = expected_url.host_str() else {
+                return false;
+            };
+            let Some(expected_port) = expected_url.port_or_known_default() else {
+                return false;
+            };
+            return origin_url
+                .scheme()
+                .eq_ignore_ascii_case(expected_url.scheme())
+                && origin_host.eq_ignore_ascii_case(expected_host)
+                && origin_port == expected_port;
+        }
+    }
+
+    // Fallback when public_url is unset: compare against the Host header only
+    // (never unvalidated X-Forwarded-Host / X-Forwarded-Proto).
     let req_host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
+        .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
-    !req_host.is_empty() && origin_authority.eq_ignore_ascii_case(req_host)
+    if req_host.is_empty()
+        || req_host.contains('/')
+        || req_host.contains('@')
+        || req_host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Ok(expected_url) = url::Url::parse(&format!("http://{req_host}")) else {
+        return false;
+    };
+    let Some(expected_host) = expected_url.host_str() else {
+        return false;
+    };
+    let Some(expected_port) = expected_url.port_or_known_default() else {
+        return false;
+    };
+    origin_url.scheme().eq_ignore_ascii_case("http")
+        && origin_host.eq_ignore_ascii_case(expected_host)
+        && origin_port == expected_port
 }
 
 async fn takeover_page_handler(
@@ -1486,7 +1548,7 @@ async fn takeover_ws_handler(
     req: axum::extract::Request,
 ) -> Response {
     use axum::extract::FromRequestParts;
-    if !verify_ws_origin(req.headers()) {
+    if !verify_ws_origin(&state.config, req.headers()) {
         return (
             StatusCode::FORBIDDEN,
             [
@@ -1629,6 +1691,17 @@ async fn takeover_done_handler(
 ) -> Response {
     let claim = extract_claim_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()));
     let is_admin = state.admin_token.is_some() && verify_admin_auth(&state, &headers).is_ok();
+    if !is_admin && !verify_ws_origin(&state.config, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::REFERRER_POLICY, "no-referrer"),
+            ],
+            Json(json!({ "error": "cross-origin takeover done request rejected" })),
+        )
+            .into_response();
+    }
     match state
         .takeover
         .finish_by_token(&token, claim.as_deref(), is_admin)
@@ -1669,6 +1742,15 @@ async fn session_launcher_id(state: &AppState, session_id: &str) -> Result<Strin
         })
 }
 
+fn scrubbed_error_no_store(state: &AppState, err: BrowserError) -> Response {
+    let mut resp = scrubbed_error(state, err);
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
 async fn admin_get_download_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1676,7 +1758,7 @@ async fn admin_get_download_handler(
 ) -> Response {
     // SECURITY: Admin-only (never accepts ordinary MCP client bearer tokens).
     if let Err(e) = verify_admin_auth(&state, &headers) {
-        return scrubbed_error(&state, e);
+        return scrubbed_error_no_store(&state, e);
     }
     if let Err(e) = validate_download_filename(&filename) {
         return (
@@ -1688,7 +1770,7 @@ async fn admin_get_download_handler(
     }
     let launcher_id = match session_launcher_id(&state, &id).await {
         Ok(l) => l,
-        Err(e) => return scrubbed_error(&state, e),
+        Err(e) => return scrubbed_error_no_store(&state, e),
     };
     match state
         .chromium_launcher
@@ -1725,7 +1807,7 @@ async fn admin_delete_download_handler(
 ) -> Response {
     // SECURITY: Admin-only (never accepts ordinary MCP client bearer tokens).
     if let Err(e) = verify_admin_auth(&state, &headers) {
-        return scrubbed_error(&state, e);
+        return scrubbed_error_no_store(&state, e);
     }
     if let Err(e) = validate_download_filename(&filename) {
         return (
@@ -1737,7 +1819,7 @@ async fn admin_delete_download_handler(
     }
     let launcher_id = match session_launcher_id(&state, &id).await {
         Ok(l) => l,
-        Err(e) => return scrubbed_error(&state, e),
+        Err(e) => return scrubbed_error_no_store(&state, e),
     };
     match state
         .chromium_launcher
@@ -2761,8 +2843,9 @@ async fn dispatch_mcp_tool(
         }
         "request_human_takeover" => {
             let sid = req_str(args, "session_id")?;
+            let reason = args.get("reason").and_then(|v| v.as_str());
             let _ = state.get_session_for_client(sid, client).await?;
-            state.start_human_takeover(sid, req_headers).await
+            state.start_human_takeover(sid, reason, req_headers).await
         }
         "list_downloads" => {
             let sid = req_str(args, "session_id")?;
@@ -2979,4 +3062,127 @@ fn mcp_tool_definitions() -> Value {
             }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_with_public_url(url: Option<&str>) -> Config {
+        let mut cfg = Config::default();
+        cfg.server.public_url = url.map(str::to_string);
+        cfg
+    }
+
+    fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            map.insert(
+                axum::http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn verify_ws_origin_valid_public_url_and_default_port_normalization() {
+        let cfg = cfg_with_public_url(Some("https://browserd.lan.tthh.ca"));
+        assert!(verify_ws_origin(
+            &cfg,
+            &hdrs(&[("origin", "https://browserd.lan.tthh.ca")])
+        ));
+        assert!(verify_ws_origin(
+            &cfg,
+            &hdrs(&[("origin", "https://browserd.lan.tthh.ca:443")])
+        ));
+
+        let cfg_port = cfg_with_public_url(Some("https://browserd.lan.tthh.ca:443"));
+        assert!(verify_ws_origin(
+            &cfg_port,
+            &hdrs(&[("origin", "https://browserd.lan.tthh.ca")])
+        ));
+
+        let cfg_http = cfg_with_public_url(Some("http://localhost"));
+        assert!(verify_ws_origin(
+            &cfg_http,
+            &hdrs(&[("origin", "http://localhost:80")])
+        ));
+    }
+
+    #[test]
+    fn verify_ws_origin_rejects_scheme_and_port_mismatch() {
+        let cfg = cfg_with_public_url(Some("https://browserd.lan.tthh.ca"));
+        // Scheme mismatch: http origin against https public_url
+        assert!(!verify_ws_origin(
+            &cfg,
+            &hdrs(&[("origin", "http://browserd.lan.tthh.ca")])
+        ));
+        // Port mismatch
+        assert!(!verify_ws_origin(
+            &cfg,
+            &hdrs(&[("origin", "https://browserd.lan.tthh.ca:8443")])
+        ));
+        // Missing Origin
+        assert!(!verify_ws_origin(&cfg, &hdrs(&[])));
+
+        // Unset public_url: scheme mismatch (https origin against plain http Host)
+        let cfg_unset = cfg_with_public_url(None);
+        assert!(verify_ws_origin(
+            &cfg_unset,
+            &hdrs(&[
+                ("host", "127.0.0.1:8420"),
+                ("origin", "http://127.0.0.1:8420")
+            ])
+        ));
+        assert!(!verify_ws_origin(
+            &cfg_unset,
+            &hdrs(&[
+                ("host", "127.0.0.1:8420"),
+                ("origin", "https://127.0.0.1:8420")
+            ])
+        ));
+        // Unset public_url: port mismatch
+        assert!(!verify_ws_origin(
+            &cfg_unset,
+            &hdrs(&[
+                ("host", "127.0.0.1:8420"),
+                ("origin", "http://127.0.0.1:9999")
+            ])
+        ));
+    }
+
+    #[test]
+    fn verify_ws_origin_ignores_spoofed_x_forwarded_host() {
+        // When public_url is unset, X-Forwarded-Host must NOT override Host.
+        let cfg_unset = cfg_with_public_url(None);
+        assert!(!verify_ws_origin(
+            &cfg_unset,
+            &hdrs(&[
+                ("host", "127.0.0.1:8420"),
+                ("x-forwarded-host", "evil.example"),
+                ("origin", "http://evil.example"),
+            ])
+        ));
+        assert!(!verify_ws_origin(
+            &cfg_unset,
+            &hdrs(&[
+                ("host", "127.0.0.1:8420"),
+                ("x-forwarded-host", "browserd.lan.tthh.ca"),
+                ("x-forwarded-proto", "https"),
+                ("origin", "https://browserd.lan.tthh.ca"),
+            ])
+        ));
+
+        // When public_url is configured, spoofed X-Forwarded-Host / Host cannot bypass it.
+        let cfg = cfg_with_public_url(Some("https://browserd.lan.tthh.ca"));
+        assert!(!verify_ws_origin(
+            &cfg,
+            &hdrs(&[
+                ("host", "evil.example"),
+                ("x-forwarded-host", "evil.example"),
+                ("origin", "https://evil.example"),
+            ])
+        ));
+    }
 }
